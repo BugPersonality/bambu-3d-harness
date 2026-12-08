@@ -1,0 +1,99 @@
+{
+  "schema_version": "1.0",
+  "printer_model": "Bambu Lab P2S Combo (EU)",
+  "ams_model": "AMS 2 Pro",
+  "firmware_target": "01.03.00.00",
+  "nozzle_diameter_mm": 0.4,
+  "nozzle_material": "hardened_steel",
+  "plate_type": "textured_pei",
+  "build_volume_mm": [256.0, 256.0, 256.0],
+  "safe_ams_envelope_mm": [245.0, 245.0, 250.0],
+  "cutter_exclusion_zone_mm": [18.0, 28.0],
+  "xy_hole_compensation_mm": 0.0,
+  "xy_contour_compensation_mm": 0.0,
+  "elefant_foot_compensation_mm": 0.15,
+  "default_infill_pattern": "gyroid",
+  "default_infill_density_pct": 20,
+  "flush_multiplier": 0.75,
+  "ams_flush_warn_ratio": 0.25,
+  "ams_pla_max_dry_temp_c": 48.0,
+  "has_external_24v_adapter": false,
+  "materials": {
+    "pla_basic": {
+      "material_id": "pla_basic",
+      "display_name": "Bambu Lab PLA Basic",
+      "clearances": {
+        "press_mm": 0.12,
+        "snug_mm": 0.18,
+        "sliding_mm": 0.28
+      },
+      "min_wall_target_mm": 1.2,
+      "overhang_safe_deg": 45.0,
+      "overhang_warn_max_deg": 55.0,
+      "bridge_max_mm": 25.0,
+      "nozzle_temp_c": 220,
+      "bed_temp_c": 55,
+      "max_safe_drying_temp_c": 48.0,
+      "recommended_drying_temp_c": 45.0,
+      "recommended_drying_hours": 6.0,
+      "requires_drying_before_print": false,
+      "softening_temp_vicat_c": 57.0,
+      "ams_compatible": true,
+      "notes": "Default low-emission material for 15 m² home office. Softens at 57 °C Vicat — remove from AMS 2 Pro before any >48 °C dry cycle."
+    },
+    "petg_cf": {
+      "material_id": "petg_cf",
+      "display_name": "Bambu Lab PETG-CF",
+      "clearances": {
+        "press_mm": 0.15,
+        "snug_mm": 0.20,
+        "sliding_mm": 0.30
+      },
+      "min_wall_target_mm": 1.6,
+      "overhang_safe_deg": 40.0,
+      "overhang_warn_max_deg": 50.0,
+      "bridge_max_mm": 20.0,
+      "nozzle_temp_c": 260,
+      "bed_temp_c": 70,
+      "max_safe_drying_temp_c": 65.0,
+      "recommended_drying_temp_c": 65.0,
+      "recommended_drying_hours": 8.0,
+      "requires_drying_before_print": true,
+      "softening_temp_vicat_c": 75.0,
+      "ams_compatible": true,
+      "notes": "Mandatory drying 65 °C / 8–12 h with all PLA spools physically removed. Never fuse monolithically with PLA; wet-sand outdoors only; crack window + HEPA H13."
+    }
+  },
+  "ams_slots": [
+    {
+      "slot": 1,
+      "material_id": "pla_basic",
+      "color_name": "Yellow",
+      "color_hex": "#F4D03F",
+      "finish": "satin"
+    },
+    {
+      "slot": 2,
+      "material_id": "pla_basic",
+      "color_name": "White",
+      "color_hex": "#F8F9FA",
+      "finish": "satin"
+    },
+    {
+      "slot": 3,
+      "material_id": "pla_basic",
+      "color_name": "Red",
+      "color_hex": "#DC2626",
+      "finish": "satin"
+    },
+    {
+      "slot": 4,
+      "material_id": "petg_cf",
+      "color_name": "Black",
+      "color_hex": "#1F2937",
+      "finish": "matte_carbon"
+    }
+  ],
+  "calibrated_at": "2026-12-09",
+  "calibration_source": "initial_p2s_baseline"
+}

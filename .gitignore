@@ -1,0 +1,47 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Local caches & SQLite FTS5 indexes
+.harness_cache/
+*.sqlite
+*.sqlite3
+*.db
+
+# macOS
+.DS_Store
+
+# Node / Studio (Stage M3)
+node_modules/
+studio/dist/
+studio/.vite/
+tests/artifacts/
+
+# Project heavy binaries (keep code, specs, JSON metrics, JSONL ledgers in Git!)
+# Scoped strictly under projects/ so workshop/p2s_base_template.3mf and tests/fixtures/ stay tracked.
+projects/**/*.step
+projects/**/*.stp
+projects/**/*.stl
+projects/**/*.3mf
+projects/**/*.glb
+projects/**/*.gltf
+projects/**/*.usdz
+projects/**/*.gcode
+projects/**/*.png
+projects/**/*.PNG
+projects/**/*.jpg
+projects/**/*.JPG
+projects/**/*.jpeg
+projects/**/*.JPEG
+projects/**/*.webp
+projects/**/*.WEBP

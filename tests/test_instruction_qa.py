@@ -1,0 +1,281 @@
+"""Instruction QA, adapter parity, installed plugin bundle, and doc-to-code contract tests."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from harness.cad_lib.coupons import build_fit_test_coupon
+from harness.cad_lib.joints import apply_bottom_chamfer
+from harness.config import AGENTS_MD_MAX_LINES, SKILL_MD_MAX_LINES
+from harness.contracts import VqaCheckItem
+from harness.validators.instruction_qa import (
+    ALLOWED_PLUGIN_JSON_KEYS,
+    EXPECTED_ROLES,
+    EXPECTED_SKILLS,
+    run_instruction_qa,
+    sync_adapters,
+)
+from tests.factories import REPO_ROOT
+
+
+def _copy_instruction_tree(dst: Path) -> Path:
+    """Create a self-contained temp copy of all files inspected by instruction_qa."""
+    for rel_file in ("pyproject.toml", "AGENTS.md", "CLAUDE.md", ".mcp.json"):
+        src_file = REPO_ROOT / rel_file
+        target = dst / rel_file
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_file, target)
+
+    for rel_dir in ("workshop", ".agents", ".claude", ".codex", "plugin"):
+        shutil.copytree(REPO_ROOT / rel_dir, dst / rel_dir)
+    return dst
+
+
+def test_instruction_qa_passes_on_repo() -> None:
+    report = run_instruction_qa(REPO_ROOT)
+    assert report.ok, f"instruction_qa errors: {report.errors}"
+    assert report.errors == []
+    assert report.line_counts["AGENTS.md"] <= AGENTS_MD_MAX_LINES
+    assert report.line_counts["CLAUDE.md"] == 1
+
+    for skill in EXPECTED_SKILLS:
+        key = f".agents/skills/{skill}/SKILL.md"
+        assert key in report.line_counts
+        assert report.line_counts[key] < SKILL_MD_MAX_LINES
+
+    # Verify CLI invocation with --json
+    proc = subprocess.run(
+        [sys.executable, "-m", "harness.validators.instruction_qa", "--json"],
+        cwd=str(REPO_ROOT),
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_data = json.loads(proc.stdout)
+    assert cli_data["ok"] is True
+    assert cli_data["errors"] == []
+
+
+def test_sync_adapters_check_mode_and_drift_recovery(tmp_path: Path) -> None:
+    # Live repo must pass sync_adapters.py --check
+    proc = subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts" / "sync_adapters.py"), "--check"],
+        cwd=str(REPO_ROOT),
+        text=True,
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # Simulate drift & stale extra file on an isolated temp copy
+    repo_copy = _copy_instruction_tree(tmp_path / "repo")
+    claude_skill = repo_copy / ".claude" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
+    claude_skill.write_text("# drifted\n", encoding="utf-8")
+    stale_file = repo_copy / ".claude" / "skills" / "stale-orphan.md"
+    stale_file.write_text("stale\n", encoding="utf-8")
+
+    check_res = sync_adapters(repo_copy, check=True)
+    assert not check_res.ok
+    assert any("dfam-bambu-p2s/SKILL.md" in d for d in check_res.drifted)
+    assert any("stale-orphan.md" in d for d in check_res.drifted)
+
+    qa_drifted = run_instruction_qa(repo_copy)
+    assert not qa_drifted.ok
+    assert any("Adapter parity drift" in e for e in qa_drifted.errors)
+
+    # Re-sync restores exact parity and removes stale files
+    fix_res = sync_adapters(repo_copy, check=False)
+    assert fix_res.ok
+    assert not stale_file.exists()
+    assert run_instruction_qa(repo_copy).ok
+
+
+def test_instruction_qa_rejects_orphan_reference_and_agents_violations(tmp_path: Path) -> None:
+    repo_copy = _copy_instruction_tree(tmp_path / "repo_orphan")
+
+    # 1. Drop an unreferenced orphan file in references/ (even if bare filename appears in prose)
+    orphan = repo_copy / ".agents" / "skills" / "dfam-bambu-p2s" / "references" / "orphan.md"
+    orphan.write_text("# Unlinked reference\n", encoding="utf-8")
+    skill_md = repo_copy / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
+    orig_skill = skill_md.read_text(encoding="utf-8")
+    skill_md.write_text(
+        orig_skill + "\nNote: mentions bare orphan.md without path.\n", encoding="utf-8"
+    )
+    sync_adapters(repo_copy, check=False)
+
+    res_orphan = run_instruction_qa(repo_copy)
+    assert not res_orphan.ok
+    assert any("Orphan reference file" in e for e in res_orphan.errors)
+    orphan.unlink()
+    skill_md.write_text(orig_skill, encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    assert run_instruction_qa(repo_copy).ok
+
+    # 1b. Invalid regex matcher in plugin/hooks.json must fail instruction_qa
+    hooks_file = repo_copy / "plugin" / "hooks.json"
+    orig_hooks = hooks_file.read_text(encoding="utf-8")
+    bad_hooks = json.loads(orig_hooks)
+    bad_hooks["3d-harness-safety-guard"]["PreToolUse"][0]["matcher"] = "[unclosed"
+    hooks_file.write_text(json.dumps(bad_hooks, indent=2) + "\n", encoding="utf-8")
+    res_regex = run_instruction_qa(repo_copy)
+    assert not res_regex.ok
+    assert any("invalid regex matcher" in e for e in res_regex.errors)
+    hooks_file.write_text(orig_hooks, encoding="utf-8")
+    assert run_instruction_qa(repo_copy).ok
+
+    # 2. Direct link into references/ inside AGENTS.md must fail
+    agents_file = repo_copy / "AGENTS.md"
+    original_agents = agents_file.read_text(encoding="utf-8")
+    agents_file.write_text(
+        original_agents
+        + "\nSee `.agents/skills/dfam-bambu-p2s/references/p2s-hardware-specs.md`\n",
+        encoding="utf-8",
+    )
+    sync_adapters(repo_copy, check=False)
+    res_ref = run_instruction_qa(repo_copy)
+    assert not res_ref.ok
+    assert any("references/" in e for e in res_ref.errors)
+
+    # 3. Over-budget AGENTS.md (> 100 lines) must fail
+    agents_file.write_text(original_agents + ("\n- extra line" * 60) + "\n", encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    res_len = run_instruction_qa(repo_copy)
+    assert not res_len.ok
+    assert any("100-line budget" in e for e in res_len.errors)
+
+
+def test_instruction_qa_rejects_unknown_plugin_key_and_calibration_drift(tmp_path: Path) -> None:
+    repo_copy = _copy_instruction_tree(tmp_path / "repo_cal")
+
+    # 1. Unknown top-level key in plugin/plugin.json must fail
+    pjson = repo_copy / "plugin" / "plugin.json"
+    manifest = json.loads(pjson.read_text(encoding="utf-8"))
+    manifest["keywords"] = ["3d", "cad"]
+    pjson.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    res_key = run_instruction_qa(repo_copy)
+    assert not res_key.ok
+    assert any("disallowed top-level key" in e for e in res_key.errors)
+
+    # Restore valid plugin.json
+    del manifest["keywords"]
+    pjson.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    assert run_instruction_qa(repo_copy).ok
+
+    # 2. Numeric drift in workshop/printer-calibration.json must be caught dynamically
+    cal_path = repo_copy / "workshop" / "printer-calibration.json"
+    cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
+    cal_data["ams_pla_max_dry_temp_c"] = 46.0
+    cal_data["materials"]["pla_basic"]["clearances"]["snug_mm"] = 0.24
+    cal_path.write_text(json.dumps(cal_data, indent=2) + "\n", encoding="utf-8")
+
+    res_drift = run_instruction_qa(repo_copy)
+    assert not res_drift.ok
+    assert any("46 °C" in e for e in res_drift.errors)
+    assert any("0.24 mm" in e for e in res_drift.errors)
+
+
+def test_installed_antigravity_plugin_bundle_is_valid() -> None:
+    installed_dir = Path.home() / ".gemini" / "config" / "plugins" / "3d-harness"
+    if not installed_dir.is_dir():
+        pytest.skip("Antigravity plugin not installed on this host")
+
+    manifest_path = installed_dir / "plugin.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert set(manifest.keys()) <= ALLOWED_PLUGIN_JSON_KEYS
+    assert manifest["name"] == "3d-harness"
+    assert manifest["displayName"] == "3D Harness"
+    assert manifest.get("disabled", False) is False
+    assert (installed_dir / manifest["logo"]).is_file()
+    assert len(manifest["suggestedPrompts"]) == 3
+
+    assert (installed_dir / "hooks.json").read_bytes() == (
+        REPO_ROOT / "plugin" / "hooks.json"
+    ).read_bytes()
+    assert (installed_dir / "hooks" / "pre_tool_guard.py").read_bytes() == (
+        REPO_ROOT / "plugin" / "hooks" / "pre_tool_guard.py"
+    ).read_bytes()
+    assert (installed_dir / "mcp_config.json").read_bytes() == (
+        REPO_ROOT / "plugin" / "mcp_config.json"
+    ).read_bytes()
+    assert (installed_dir / "assets" / "logo.svg").read_bytes() == (
+        REPO_ROOT / "plugin" / "assets" / "logo.svg"
+    ).read_bytes()
+    assert (installed_dir / "rules" / "AGENTS.md").read_bytes() == (
+        REPO_ROOT / "AGENTS.md"
+    ).read_bytes()
+
+    for skill in EXPECTED_SKILLS:
+        assert (installed_dir / "skills" / skill / "SKILL.md").read_bytes() == (
+            REPO_ROOT / ".agents" / "skills" / skill / "SKILL.md"
+        ).read_bytes()
+        repo_refs = REPO_ROOT / ".agents" / "skills" / skill / "references"
+        if repo_refs.is_dir():
+            for ref_file in sorted(repo_refs.rglob("*")):
+                if ref_file.is_file():
+                    rel = ref_file.relative_to(repo_refs)
+                    assert (installed_dir / "skills" / skill / "references" / rel).read_bytes() == (
+                        ref_file.read_bytes()
+                    )
+
+    for role in EXPECTED_ROLES:
+        assert (installed_dir / "agents" / f"{role}.md").read_bytes() == (
+            REPO_ROOT / "plugin" / "agents" / f"{role}.md"
+        ).read_bytes()
+
+
+def test_documented_cad_and_vqa_contracts_match_live_code() -> None:
+    """Prevent doc/code drift for VqaCheckItem and key harness.cad_lib signatures."""
+    vqa_doc = (
+        REPO_ROOT / ".agents" / "skills" / "visual-critic-review" / "references" / "vqa-rubric.md"
+    ).read_text(encoding="utf-8")
+    for required_field in (
+        '"question"',
+        '"expected"',
+        '"observed"',
+        '"status"',
+        '"evidence_sheet"',
+        "`blind_read_description`",
+        "`recommended_actions`",
+    ):
+        assert required_field in vqa_doc
+
+    # Verify documented VqaCheckItem shape passes strict extra="forbid" validation
+    sample = VqaCheckItem.model_validate(
+        {
+            "question": "Does cutout pass through front wall?",
+            "expected": "Through-slot 12.6 mm wide",
+            "observed": "Through-slot visible on sheet2 and sheet3",
+            "status": "PASS",
+            "evidence_sheet": "sheet2_ortho_dims.png",
+        }
+    )
+    assert sample.status == "PASS"
+
+    cad_doc = (
+        REPO_ROOT
+        / ".agents"
+        / "skills"
+        / "parametric-cad-build123d"
+        / "references"
+        / "cad-lib-api.md"
+    ).read_text(encoding="utf-8")
+    cad_skill = (
+        REPO_ROOT / ".agents" / "skills" / "parametric-cad-build123d" / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "chamfer_mm" in inspect.signature(apply_bottom_chamfer).parameters
+    assert "chamfer_mm=" in cad_doc and "chamfer_mm=" in cad_skill
+    assert "size_mm=" not in cad_doc and "size_mm=" not in cad_skill
+    assert "crop_bbox_mm" in inspect.signature(build_fit_test_coupon).parameters
+    assert "crop_bbox_mm" in cad_doc and "crop_bbox_mm" in cad_skill

@@ -336,6 +336,8 @@ class TestSandboxHelpersAndSubprocessWorker:
 
 def test_mcp_tool_handlers_are_directly_callable_plain_functions(tmp_path: Path) -> None:
     """Verify tool handlers are top-level functions (not closures trapped in create_mcp_server)."""
+    from mcp.server.lowlevel.server import Server as LowLevelMCPServer
+
     from harness.mcp.tools_project import handle_list_projects
     from harness.mcp_server import create_mcp_server
     from harness.printer.p2s_adapter import MockP2SAdapter
@@ -349,8 +351,9 @@ def test_mcp_tool_handlers_are_directly_callable_plain_functions(tmp_path: Path)
         adapter=MockP2SAdapter(),
         studio_html_path=html_file,
     ) as server:
-        # Public mcp_server property mirrors _mcp_server for Wave 3 test cleanup
-        assert server.mcp_server is server._mcp_server
+        # Public mcp_server property exposes the low-level MCP Server instance cleanly
+        assert isinstance(server.mcp_server, LowLevelMCPServer)
+        assert server.mcp_server.name == "3d-harness"
         # Direct call without spawning an MCP client session
         result = handle_list_projects(server)
         assert not result.isError

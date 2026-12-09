@@ -1,0 +1,513 @@
+"""Adversarial print_guard tests (SHA-256 tamper, preflight gates, AMS >48 C PLA-melt locks)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from harness.config import IterationFiles
+from harness.contracts import (
+    AmsTrayInfo,
+    CriticReviewRecord,
+    GeometryQAReport,
+    HmsAlert,
+    MaterialId,
+    PrinterRunState,
+    ReviewEvidenceHashes,
+    ReviewVerdict,
+    Severity,
+    StagedPrintTicket,
+)
+from harness.guards import (
+    PrintGuardError,
+    log_review,
+    stage_ams_dry,
+    stage_print_job,
+    validate_ams_drying,
+    verify_print_execution,
+)
+from harness.printer import default_p2s_ams_trays
+from harness.project import create_project, next_iteration
+from tests.factories import full_checklist_ack, idle_telemetry, populate_valid_iteration
+
+
+@pytest.fixture
+def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], StagedPrintTicket]:
+    """Create a project with verified PETG-CF v001 artifacts and a staged ``p001`` ticket."""
+    proj_dir = create_project(
+        slug="tamper-test",
+        goal="Adversarial SHA-256 print guard check",
+        projects_dir=tmp_path / "projects",
+        date_str="2026-12-09",
+    )
+    v1 = next_iteration(proj_dir, summary="Verified print", repo_root=tmp_path)
+    art = populate_valid_iteration(proj_dir, v1, include_slice=True, material=MaterialId.PETG_CF)
+
+    log_review(
+        proj_dir,
+        CriticReviewRecord(
+            iteration="v001",
+            verdict=ReviewVerdict.PASS,
+            summary="Verified PETG-CF bracket",
+            evidence=ReviewEvidenceHashes(
+                model_sha256=art["model_sha"],
+                qa_geometry_sha256=art["geom_sha"],
+                qa_slice_sha256=art["slice_sha"],
+                plate_sha256=art["plate_sha"],
+                render_sha256={IterationFiles.SHEET1_ISO: art["render_sha"]},
+            ),
+        ),
+        slicer_available=True,
+    )
+    ticket = stage_print_job(proj_dir, "v001", {"material_ids": [MaterialId.PETG_CF]})
+    return proj_dir, v1, art, ticket
+
+
+def test_print_guard_happy_path_and_one_byte_plate_tamper(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+
+    assert ticket.ticket_id == "p001"
+    assert ticket.plate_sha256 == art["plate_sha"]
+    assert "15 m²" in ticket.air_quality_advisory
+    assert "wet-sand outdoors" in ticket.air_quality_advisory
+
+    # Happy path passes
+    ok_res = verify_print_execution(
+        ticket, art["plate_path"], full_checklist_ack(), idle_telemetry()
+    )
+    assert ok_res.allowed is True
+
+    # ADVERSARIAL 1: Modify plate.gcode.3mf by 1 single byte after staging -> HARD BLOCK!
+    original_bytes = art["plate_path"].read_bytes()
+    tampered_bytes = original_bytes[:-1] + bytes([original_bytes[-1] ^ 0x01])
+    art["plate_path"].write_bytes(tampered_bytes)
+    tamper_res = verify_print_execution(
+        ticket, art["plate_path"], full_checklist_ack(), idle_telemetry()
+    )
+    assert tamper_res.allowed is False
+    assert any("SHA-256 mismatch" in r for r in tamper_res.reasons)
+
+
+@pytest.mark.parametrize(
+    "unchecked_field",
+    [
+        "bed_clear_confirmed",
+        "plate_clean_and_correct",
+        "material_and_ventilation_ok",
+        "nozzle_and_preview_verified",
+    ],
+)
+def test_print_guard_blocks_partial_checklist(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+    unchecked_field: str,
+) -> None:
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+    partial_ack = full_checklist_ack().model_copy(update={unchecked_field: False})
+    res = verify_print_execution(ticket, art["plate_path"], partial_ack, idle_telemetry())
+    assert res.allowed is False
+    assert any(unchecked_field in r for r in res.reasons)
+
+
+@pytest.mark.parametrize(
+    ("telemetry_overrides", "expected_reason_fragment"),
+    [
+        ({"state": PrinterRunState.RUNNING}, None),
+        ({"nozzle_diameter_mm": 0.6}, None),
+        ({"plate_type": "smooth_pei"}, None),
+        (
+            {
+                "hms_alerts": [
+                    HmsAlert(
+                        code="0300_0200_0001_0001",
+                        module="mc",
+                        severity=Severity.CRITICAL,
+                        message="Thermal fault",
+                    )
+                ]
+            },
+            None,
+        ),
+        ({"ams_trays": []}, "Required AMS slot"),
+    ],
+    ids=["printer_running", "nozzle_0_6", "smooth_pei", "critical_hms", "empty_ams_trays"],
+)
+def test_print_guard_blocks_preflight_telemetry_violations(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+    telemetry_overrides: dict[str, Any],
+    expected_reason_fragment: str | None,
+) -> None:
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+    res = verify_print_execution(
+        ticket,
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(**telemetry_overrides),
+    )
+    assert res.allowed is False
+    if expected_reason_fragment is not None:
+        assert any(expected_reason_fragment in r for r in res.reasons)
+
+
+def test_print_guard_blocks_bad_tickets_mixed_materials_and_adversarial_staging(
+    tmp_path: Path,
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+
+    # ADVERSARIAL 4: Staging monolithic mixed PLA + PETG-CF -> BLOCKED
+    with pytest.raises(PrintGuardError, match="Incompatible materials"):
+        stage_print_job(
+            proj_dir,
+            "v001",
+            {"material_ids": [MaterialId.PLA_BASIC, MaterialId.PETG_CF]},
+        )
+
+    # ADVERSARIAL 5 (W2): verify_print_execution blocks FAIL tier3 verdict and 0-byte plate
+    failed_review_ticket = ticket.model_copy(update={"tier3_review_verdict": ReviewVerdict.FAIL})
+    assert (
+        verify_print_execution(
+            failed_review_ticket, art["plate_path"], full_checklist_ack(), idle_telemetry()
+        ).allowed
+        is False
+    )
+    assert (
+        verify_print_execution(
+            ticket, art["plate_path"], full_checklist_ack(), idle_telemetry(), plate_bytes=b""
+        ).allowed
+        is False
+    )
+
+    # ADVERSARIAL 6 (W2): stage_print_job rejects 0-byte plate, copied wrong-iteration review,
+    # fake qa_geometry_sha256 in review, and escaping geom.model_path
+    v2 = next_iteration(proj_dir, summary="W2 adversarial staging", repo_root=tmp_path)
+    art2 = populate_valid_iteration(proj_dir, v2, include_slice=True)
+
+    # 6a. 0-byte plate -> REJECT
+    art2["plate_path"].write_bytes(b"")
+    with pytest.raises(PrintGuardError, match=r"Empty \(0-byte\)"):
+        stage_print_job(proj_dir, "v002", require_tier3_pass=False)
+
+    # 6b. Copied review.json from another iteration + fake qa_geometry_sha256 -> REJECT
+    art2 = populate_valid_iteration(proj_dir, v2, include_slice=True)
+    copied_review = CriticReviewRecord(
+        iteration="v001",
+        verdict=ReviewVerdict.PASS,
+        summary="Copied from v001",
+        evidence=ReviewEvidenceHashes(
+            model_sha256=art2["model_sha"],
+            qa_geometry_sha256="0" * 64,
+            qa_slice_sha256="0" * 64,
+            render_sha256={IterationFiles.SHEET1_ISO: art2["render_sha"]},
+        ),
+    )
+    (v2 / IterationFiles.REVIEW_JSON).write_text(
+        copied_review.model_dump_json(indent=2), encoding="utf-8"
+    )
+    with pytest.raises(PrintGuardError, match="iteration mismatch"):
+        stage_print_job(proj_dir, "v002", require_tier3_pass=True)
+
+    # 6c. Escaping geom.model_path must NOT fall back to default model.3mf -> REJECT
+    bad_geom = GeometryQAReport(
+        ok=True,
+        status="pass",
+        model_path="../../outside.3mf",
+        model_sha256=art2["model_sha"],
+        bbox_mm=(40.0, 30.0, 20.0),
+    )
+    (v2 / IterationFiles.QA_GEOMETRY).write_text(
+        bad_geom.model_dump_json(indent=2), encoding="utf-8"
+    )
+    with pytest.raises(PrintGuardError, match="escapes v002"):
+        stage_print_job(proj_dir, "v002", require_tier3_pass=False)
+
+
+# ---------------------------------------------------------------------------
+# Parametrized AMS 2 Pro >48 C PLA-melt, power, rotation, and boundary tests
+# ---------------------------------------------------------------------------
+def _petg_only_trays() -> list[AmsTrayInfo]:
+    return [
+        AmsTrayInfo(slot=1, present=False),
+        AmsTrayInfo(slot=2, present=False),
+        AmsTrayInfo(slot=3, present=False),
+        AmsTrayInfo(slot=4, present=True, material_type="PETG-CF", tray_sub_brands="PETG-CF"),
+    ]
+
+
+@pytest.mark.parametrize(
+    (
+        "temp_c",
+        "duration_h",
+        "trays",
+        "human_confirmed",
+        "has_24v",
+        "printer_state",
+        "rotate_tray",
+        "expected_allowed",
+        "reason_fragments",
+    ),
+    [
+        # 1. 65 C with PLA in slot 1 -> HARD BLOCK (even if human confirms!)
+        (
+            65.0,
+            8.0,
+            default_p2s_ams_trays(),
+            True,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            False,
+            ("Slot 1", "HARD BLOCK"),
+        ),
+        # 2. 65 C with TPU in slot 2 -> HARD BLOCK
+        (
+            65.0,
+            8.0,
+            [AmsTrayInfo(slot=2, present=True, material_type="TPU", tray_sub_brands="TPU 95A")],
+            True,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            False,
+            (),
+        ),
+        # 3. 65 C with unknown/non-RFID spool loaded -> HARD BLOCK
+        (
+            65.0,
+            8.0,
+            [
+                AmsTrayInfo(slot=1, present=True, material_type=""),
+                AmsTrayInfo(slot=4, present=True, material_type="PETG-CF"),
+            ],
+            True,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            False,
+            ("unknown material",),
+        ),
+        # 4. 65 C with EMPTY slots, BUT human_pla_removed_confirmed=False -> HARD BLOCK
+        (
+            65.0,
+            8.0,
+            [],
+            False,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            False,
+            ("human_pla_removed_confirmed=True",),
+        ),
+        # 5. 65 C with ONLY PETG-CF AND confirmed AND IDLE -> ALLOWED
+        (
+            65.0,
+            8.0,
+            _petg_only_trays(),
+            True,
+            False,
+            PrinterRunState.IDLE,
+            True,
+            True,
+            (),
+        ),
+        # 6. 45 C routine dry with all 4 spools (including PLA) while IDLE -> ALLOWED
+        (
+            45.0,
+            8.0,
+            default_p2s_ams_trays(),
+            False,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            True,
+            (),
+        ),
+        # 7. Drying while RUNNING without external 24V/4A adapter -> HARD BLOCK
+        (
+            45.0,
+            6.0,
+            default_p2s_ams_trays(),
+            False,
+            False,
+            PrinterRunState.RUNNING,
+            False,
+            False,
+            ("24V/4A",),
+        ),
+        # 8. Drying while RUNNING WITH 24V/4A adapter and rotate_tray=True -> HARD BLOCK
+        (
+            45.0,
+            6.0,
+            default_p2s_ams_trays(),
+            False,
+            True,
+            PrinterRunState.RUNNING,
+            True,
+            False,
+            ("rotate_tray",),
+        ),
+        # 9. Drying while RUNNING WITH 24V/4A adapter and rotate_tray=False at 45 C -> ALLOWED
+        (
+            45.0,
+            6.0,
+            default_p2s_ams_trays(),
+            False,
+            True,
+            PrinterRunState.RUNNING,
+            False,
+            True,
+            (),
+        ),
+        # 13a. B2: Generic/Generic unidentified spool BLOCKED at 65 C
+        (
+            65.0,
+            8.0,
+            [AmsTrayInfo(slot=1, present=True, material_type="Generic", tray_sub_brands="Generic")],
+            True,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            False,
+            (),
+        ),
+        # 13b. B2: Generic PETG ALLOWED at 65 C w/ confirm
+        (
+            65.0,
+            8.0,
+            [
+                AmsTrayInfo(
+                    slot=4, present=True, material_type="PETG", tray_sub_brands="Generic PETG"
+                )
+            ],
+            True,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            True,
+            (),
+        ),
+        # 14a. N3: Boundary 48.0 C allowed with PLA loaded
+        (
+            48.0,
+            6.0,
+            default_p2s_ams_trays(),
+            False,
+            False,
+            PrinterRunState.IDLE,
+            False,
+            True,
+            (),
+        ),
+    ],
+    ids=[
+        "65c_pla_loaded_blocked",
+        "65c_tpu_loaded_blocked",
+        "65c_unknown_non_rfid_blocked",
+        "65c_empty_trays_unconfirmed_blocked",
+        "65c_petg_only_confirmed_idle_allowed",
+        "45c_all_spools_idle_allowed",
+        "45c_running_no_24v_adapter_blocked",
+        "45c_running_24v_rotate_blocked",
+        "45c_running_24v_no_rotate_allowed",
+        "65c_generic_unidentified_blocked",
+        "65c_generic_petg_allowed",
+        "48c_boundary_allowed",
+    ],
+)
+def test_validate_ams_drying_safety_interlocks(
+    temp_c: float,
+    duration_h: float,
+    trays: list[AmsTrayInfo],
+    human_confirmed: bool,
+    has_24v: bool,
+    printer_state: PrinterRunState,
+    rotate_tray: bool,
+    expected_allowed: bool,
+    reason_fragments: tuple[str, ...],
+) -> None:
+    res = validate_ams_drying(
+        temp_c=temp_c,
+        duration_h=duration_h,
+        trays=trays,
+        human_pla_removed_confirmed=human_confirmed,
+        has_external_24v_adapter=has_24v,
+        printer_state=printer_state,
+        rotate_tray=rotate_tray,
+    )
+    assert res.allowed is expected_allowed
+    for fragment in reason_fragments:
+        assert any(fragment in r for r in res.reasons), (
+            f"Expected {fragment!r} in {res.reasons!r}"
+        )
+
+
+def test_validate_ams_drying_edge_types_boundary_48_01_and_stage_ticket() -> None:
+    default_trays = default_p2s_ams_trays()
+
+    # 10. Stage ticket helper enforces requires_pla_removal=True for >48 C
+    staged_dry = stage_ams_dry("petg_cf", temp_c=65.0, duration_h=8.0)
+    assert staged_dry.requires_pla_removal is True
+    assert staged_dry.human_pla_removed_confirmed is False
+
+    # 11. NaN / Inf / None / string inputs on temp_c & duration_h -> HARD BLOCK (no TypeError!)
+    for bad_temp in (float("nan"), float("inf"), None, "65"):
+        res_bad = validate_ams_drying(
+            temp_c=bad_temp,  # type: ignore[arg-type]
+            duration_h=8.0,
+            trays=default_trays,
+            human_pla_removed_confirmed=True,
+            has_external_24v_adapter=True,
+            printer_state=PrinterRunState.IDLE,
+        )
+        assert res_bad.allowed is False
+
+    res_nan_dur = validate_ams_drying(
+        temp_c=45.0,
+        duration_h=float("nan"),
+        trays=default_trays,
+        human_pla_removed_confirmed=True,
+        has_external_24v_adapter=True,
+        printer_state=PrinterRunState.IDLE,
+    )
+    assert res_nan_dur.allowed is False
+
+    # 12. B2: Non-bool truthy bypasses (rotate_tray=1, has_external_24v_adapter="false") -> BLOCK
+    res_rot_int = validate_ams_drying(
+        temp_c=45.0,
+        duration_h=6.0,
+        trays=default_trays,
+        human_pla_removed_confirmed=False,
+        has_external_24v_adapter=True,
+        printer_state=PrinterRunState.RUNNING,
+        rotate_tray=1,  # type: ignore[arg-type]
+    )
+    assert res_rot_int.allowed is False
+    assert any("rotate_tray" in r for r in res_rot_int.reasons)
+
+    res_str_adapter = validate_ams_drying(
+        temp_c=45.0,
+        duration_h=6.0,
+        trays=default_trays,
+        human_pla_removed_confirmed=False,
+        has_external_24v_adapter="false",  # type: ignore[arg-type]
+        printer_state=PrinterRunState.RUNNING,
+        rotate_tray=False,
+    )
+    assert res_str_adapter.allowed is False
+    assert any("24V/4A" in r for r in res_str_adapter.reasons)
+
+    # 14b. N3: 48.01 C blocked with precise formatting & empty-tray warning
+    res_4801 = validate_ams_drying(
+        temp_c=48.01,
+        duration_h=6.0,
+        trays=[],
+        human_pla_removed_confirmed=False,
+        has_external_24v_adapter=False,
+        printer_state=PrinterRunState.IDLE,
+    )
+    assert res_4801.allowed is False
+    assert any("48.01" in r for r in res_4801.reasons)
+    assert any("No AMS tray telemetry" in w for w in res_4801.warnings)

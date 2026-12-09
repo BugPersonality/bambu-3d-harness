@@ -93,3 +93,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
+markers = [
+    "e2e: full-lifecycle end-to-end tests including live Playwright 3D Studio verification",
+    "slow: slower tests (CAD subprocess builds, render packs, or headless Chromium runs)",
+]

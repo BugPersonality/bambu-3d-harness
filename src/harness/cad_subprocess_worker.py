@@ -1,0 +1,224 @@
+"""Isolated CAD subprocess worker with runtime ``sys.addaudithook`` sandbox.
+
+Executed via ``python -B -m harness.cad_subprocess_worker`` by
+:func:`harness.cad_sandbox.run_cad_subprocess`.
+
+Importing this module has NO side effects (it does NOT install audit hooks or
+read environment variables at import time) so unit tests can directly exercise
+:func:`_path_is_allowed_write`, :func:`make_cad_audit_hook`, and
+:func:`_cad_audit_hook` in-process.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import runpy
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Final
+
+_BLOCKED_NET_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "socket.connect",
+        "socket.bind",
+        "socket.sendto",
+        "socket.sendmsg",
+    }
+)
+_BLOCKED_PROC_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "subprocess.Popen",
+        "os.system",
+        "os.posix_spawn",
+        "os.posix_spawnp",
+        "os.exec",
+        "os.fork",
+        "os.forkpty",
+    }
+)
+_MUTATING_FS_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "os.remove",
+        "os.unlink",
+        "os.rmdir",
+        "os.rename",
+        "os.replace",
+        "os.truncate",
+        "os.chmod",
+        "os.symlink",
+        "os.link",
+        "shutil.rmtree",
+        "shutil.move",
+        "shutil.copyfile",
+        "shutil.copytree",
+    }
+)
+_WRITE_FLAGS: Final[int] = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_DEVNULL_REALPATH: Final[str] = os.path.realpath(os.devnull)
+
+# Populated by run_worker() immediately before registering _cad_audit_hook.
+_ALLOWED_ROOTS: tuple[str, ...] = ()
+
+
+def _path_is_allowed_write(
+    raw_path: Any,
+    allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+) -> bool:
+    """Return True iff ``raw_path`` resolves inside ``allowed_roots`` (or ``/dev/null``)."""
+    if isinstance(raw_path, int):
+        return True
+    try:
+        p_str = os.fsdecode(raw_path)
+    except TypeError:
+        return False
+    if "\x00" in p_str:
+        return False
+    resolved = os.path.realpath(p_str)
+    if resolved == "/dev/null" or resolved == _DEVNULL_REALPATH:
+        return True
+
+    roots = allowed_roots if allowed_roots is not None else _ALLOWED_ROOTS
+    for root_raw in roots:
+        root = os.path.realpath(os.fsdecode(root_raw))
+        if resolved == root or resolved.startswith(root + os.sep):
+            return True
+    return False
+
+
+def _enforce_cad_audit_event(
+    event: str,
+    args: tuple[Any, ...],
+    allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+) -> None:
+    """Enforce fail-closed CAD sandbox policies for a single Python audit event."""
+    if event in _BLOCKED_NET_EVENTS:
+        raise PermissionError(f"CAD sandbox denied network operation: {event}")
+    if event in _BLOCKED_PROC_EVENTS:
+        raise PermissionError(f"CAD sandbox denied process execution: {event}")
+    if event == "open":
+        path_arg = args[0] if len(args) > 0 else None
+        mode_arg = args[1] if len(args) > 1 else None
+        flags_arg = args[2] if len(args) > 2 else None
+        is_write = (
+            isinstance(mode_arg, str) and any(ch in mode_arg for ch in ("w", "a", "x", "+"))
+        ) or (isinstance(flags_arg, int) and bool(flags_arg & _WRITE_FLAGS))
+        if (
+            is_write
+            and path_arg is not None
+            and not _path_is_allowed_write(path_arg, allowed_roots)
+        ):
+            raise PermissionError(f"CAD sandbox denied write outside iteration dir: {path_arg!r}")
+    elif event in _MUTATING_FS_EVENTS:
+        for arg in args:
+            if isinstance(arg, (str, bytes, os.PathLike)) and not _path_is_allowed_write(
+                arg, allowed_roots
+            ):
+                raise PermissionError(
+                    f"CAD sandbox denied {event} outside iteration dir: {arg!r}"
+                )
+
+
+def make_cad_audit_hook(
+    allowed_roots: Sequence[str | os.PathLike[str]],
+) -> Callable[[str, tuple[Any, ...]], None]:
+    """Create a standalone audit hook bound to ``allowed_roots``."""
+    normalized_roots = tuple(os.path.realpath(os.fsdecode(r)) for r in allowed_roots)
+
+    def _hook(event: str, args: tuple[Any, ...]) -> None:
+        _enforce_cad_audit_event(event, args, normalized_roots)
+
+    return _hook
+
+
+def _cad_audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    """Module-level audit hook enforcing writes strictly inside ``_ALLOWED_ROOTS``."""
+    _enforce_cad_audit_event(event, args, _ALLOWED_ROOTS)
+
+
+def run_worker() -> int:
+    """Execute ``HARNESS_MODEL_PY`` inside the runtime sandbox and export CAD artifacts."""
+    global _ALLOWED_ROOTS
+
+    from harness.cad_lib.export import export_iteration_artifacts
+    from harness.config import IterationFiles
+
+    iter_dir = Path(os.environ["HARNESS_ITER_DIR"]).resolve()
+    model_py = Path(os.environ["HARNESS_MODEL_PY"]).resolve()
+    cad_tmpdir = Path(os.environ.get("HARNESS_CAD_TMPDIR") or tempfile.gettempdir()).resolve()
+    tempfile.tempdir = str(cad_tmpdir)
+    material = os.environ.get("HARNESS_MATERIAL", "pla_basic")
+    part_materials: list[str] | None = json.loads(
+        os.environ.get("HARNESS_PART_MATERIALS", "null")
+    )
+    part_slots: list[int] | None = json.loads(os.environ.get("HARNESS_PART_SLOTS", "null"))
+
+    _ALLOWED_ROOTS = (
+        os.path.realpath(str(iter_dir)),
+        os.path.realpath(str(cad_tmpdir)),
+    )
+    sys.addaudithook(_cad_audit_hook)
+
+    ns = runpy.run_path(str(model_py), run_name="__main__")
+
+    has_3mf = (iter_dir / IterationFiles.MODEL_3MF).is_file()
+    has_glb = (iter_dir / IterationFiles.PREVIEW_GLB).is_file()
+    has_step = (iter_dir / IterationFiles.MODEL_STEP).is_file()
+
+    if not (has_3mf and has_glb and has_step):
+        candidate: Any = None
+        for fn_name in ("build_part", "build", "create_part"):
+            fn = ns.get(fn_name)
+            if callable(fn):
+                try:
+                    candidate = fn(material=material)
+                except TypeError:
+                    candidate = fn()
+                break
+        if candidate is None:
+            for var_name in ("PART", "RESULT", "MODEL", "part", "result", "model"):
+                val = ns.get(var_name)
+                if val is not None and hasattr(val, "wrapped"):
+                    candidate = val
+                    break
+        if candidate is None:
+            raise RuntimeError(
+                "CAD script neither wrote model.step/model.3mf/preview.glb nor defined "
+                "build_part()/build()/part"
+            )
+        res = export_iteration_artifacts(
+            candidate,
+            iter_dir,
+            material=material,
+            part_materials=part_materials,
+            part_slots=part_slots,
+        )
+        summary = {
+            "bbox_mm": list(res.bbox_mm),
+            "solid_count": res.solid_count,
+            "triangle_count": res.triangle_count,
+            "step_sha256": res.step_sha256,
+            "stl_sha256": res.stl_sha256,
+            "threemf_sha256": res.threemf_sha256,
+            "glb_sha256": res.glb_sha256,
+        }
+        print(json.dumps(summary))
+
+    return 0
+
+
+__all__ = [
+    "_BLOCKED_NET_EVENTS",
+    "_BLOCKED_PROC_EVENTS",
+    "_MUTATING_FS_EVENTS",
+    "_WRITE_FLAGS",
+    "_cad_audit_hook",
+    "_path_is_allowed_write",
+    "make_cad_audit_hook",
+    "run_worker",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(run_worker())

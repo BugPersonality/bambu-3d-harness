@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "3d-harness"
+name = "bambu-3d-harness"
 version = "0.1.0"
-description = "Antigravity-first personal agentic 3D CAD, QA, and Bambu Lab P2S printing harness"
+description = "Antigravity-first personal agentic 3D CAD, DfAM QA, 3D Studio MCP App, and Bambu Lab P2S + AMS 2 Pro printing harness"
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "build123d>=0.14.0,<0.15.0",

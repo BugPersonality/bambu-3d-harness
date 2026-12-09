@@ -3,6 +3,8 @@
   "displayName": "3D Harness",
   "version": "0.1.0",
   "description": "Personal Antigravity-first 3D CAD, DfAM QA, 3D Studio MCP App, and Bambu Lab P2S Combo + AMS 2 Pro printing harness.",
+  "homepage": "https://github.com/BugPersonality/bambu-3d-harness",
+  "repository": "https://github.com/BugPersonality/bambu-3d-harness",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Спроектируй инженерную деталь под Bambu P2S: подстольный держатель для зарядки ноутбука с кабель-каналом",

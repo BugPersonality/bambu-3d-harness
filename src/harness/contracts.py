@@ -7,6 +7,7 @@ All domain models use ``extra="forbid"`` to catch field-name drift early.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
@@ -22,6 +23,7 @@ from harness.config import (
     DEFAULT_PLATE_TYPE,
     GLB_UNITS,
     GLB_UP_AXIS,
+    INCOMPATIBLE_MONOLITHIC_PAIRS,
     NOZZLE_DIAMETER_MM,
     OVERHANG_PLA_SAFE_DEG,
     OVERHANG_PLA_WARN_MAX_DEG,
@@ -97,6 +99,36 @@ class MaterialId(StrEnum):
     PETG_CF = "petg_cf"
     PLA_PLUS = "pla_plus"
     TPU = "tpu"
+
+
+def normalize_material_id(raw: str | MaterialId) -> str:
+    """Normalize a material label (e.g. ``'PLA Basic'`` -> ``'pla_basic'``)."""
+    cleaned = "_".join(str(raw).strip().lower().replace("-", "_").split())
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    aliases = {
+        "pla": str(MaterialId.PLA_BASIC),
+        "pla_basic": str(MaterialId.PLA_BASIC),
+        "pla+": str(MaterialId.PLA_PLUS),
+        "pla_plus": str(MaterialId.PLA_PLUS),
+        "petg_cf": str(MaterialId.PETG_CF),
+        "petgcf": str(MaterialId.PETG_CF),
+        "tpu": str(MaterialId.TPU),
+    }
+    return aliases.get(cleaned, cleaned)
+
+
+def has_incompatible_monolithic_materials(materials: Sequence[str | MaterialId]) -> bool:
+    """Return True if ``materials`` mixes incompatible polymers (e.g. PLA + PETG-CF)."""
+    normalized = {normalize_material_id(m) for m in materials if str(m).strip()}
+    raw_lower = {str(m).strip().lower() for m in materials if str(m).strip()}
+    tokens = normalized | raw_lower
+    for pair in INCOMPATIBLE_MONOLITHIC_PAIRS:
+        if pair.issubset(tokens):
+            return True
+    has_pla = any("pla" in t for t in tokens)
+    has_petg = any("petg" in t for t in tokens)
+    return has_pla and has_petg
 
 
 class FitClass(StrEnum):
@@ -778,7 +810,7 @@ class AmsTrayInfo(HarnessModel):
         """Return True if a spool is loaded but neither RFID nor profile identifies it."""
         if not self.present:
             return False
-        unknown_tokens = {"", "unknown", "none", "?", "n/a"}
+        unknown_tokens = {"", "unknown", "none", "?", "n/a", "generic", "custom", "other"}
         mat = self.material_type.strip().lower()
         sub = self.tray_sub_brands.strip().lower()
         return mat in unknown_tokens and sub in unknown_tokens
@@ -799,6 +831,15 @@ class AmsTrayInfo(HarnessModel):
             if "pla" in text or "tpu" in text:
                 return True
         return False
+
+    def is_low_temp_meltable(self) -> bool:
+        """Return True if this loaded slot contains PLA, TPU, PVA, or BVOH (unsafe > 48 C)."""
+        if not self.present:
+            return False
+        if self.is_pla_or_tpu():
+            return True
+        combined = f"{self.material_type.strip().lower()} {self.tray_sub_brands.strip().lower()}"
+        return "pva" in combined or "bvoh" in combined
 
 
 class HmsAlert(HarnessModel):
@@ -968,6 +1009,61 @@ class LedgerEntry(HarnessModel):
     details: dict[str, Any] = Field(default_factory=dict)
 
 
+# ---------------------------------------------------------------------------
+# 3D Studio Wire State Contract (open_studio / app_get_studio_state / HTTP)
+# ---------------------------------------------------------------------------
+class StudioProjectSummary(HarnessModel):
+    """Compact project list entry serialized inside :class:`StudioStatePayload`."""
+
+    project_id: str = Field(min_length=1)
+    slug: str = Field(min_length=1)
+    title: str = ""
+    phase: ProjectPhase
+    active_iteration: VersionTag | None = None
+    updated_at: datetime
+
+
+class StudioRenderLink(HarnessModel):
+    """Single diagnostic render PNG link inside :class:`StudioArtifacts`."""
+
+    name: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+
+
+class StudioArtifacts(HarnessModel):
+    """Loopback URLs for the active iteration's renderable and printable artifacts."""
+
+    preview_glb_url: str | None = None
+    prev_preview_glb_url: str | None = None
+    model_stl_url: str | None = None
+    model_3mf_url: str | None = None
+    plate_gcode_3mf_url: str | None = None
+    renders: list[StudioRenderLink] = Field(default_factory=list)
+
+
+class StudioStatePayload(HarnessModel):
+    """Canonical state snapshot shared by MCP ``open_studio`` and ``/api/studio-state``."""
+
+    asset_base_url: str
+    projects: list[StudioProjectSummary] = Field(default_factory=list)
+    active_project_id: str | None = None
+    active_iteration: VersionTag | None = None
+    prev_iteration: VersionTag | None = None
+    state: ProjectState | None = None
+    artifacts: StudioArtifacts = Field(default_factory=StudioArtifacts)
+    qa_geometry: GeometryQAReport | None = None
+    qa_slice: SlicerQAReport | None = None
+    review: CriticReviewRecord | None = None
+    decisions: list[DecisionCard] = Field(default_factory=list)
+    feedback_pins: list[FeedbackPin] = Field(default_factory=list)
+    staged_print: StagedPrintTicket | None = None
+    staged_ams_dry: StagedAmsDryTicket | None = None
+    telemetry: PrinterTelemetrySnapshot | None = None
+    calibration: CalibrationProfile | None = None
+    bambu_studio_available: bool = False
+    studio_mode: Literal["phase0_offline", "phase1_lan"] = "phase0_offline"
+
+
 __all__ = [
     "AmsSpoolSlotConfig",
     "AmsTrayInfo",
@@ -1018,10 +1114,16 @@ __all__ = [
     "StabilitySummary",
     "StagedAmsDryTicket",
     "StagedPrintTicket",
+    "StudioArtifacts",
+    "StudioProjectSummary",
+    "StudioRenderLink",
+    "StudioStatePayload",
     "TrackType",
     "Vec3",
     "VersionTag",
     "VqaCheckItem",
     "WallThicknessSummary",
+    "has_incompatible_monolithic_materials",
+    "normalize_material_id",
     "utc_now",
 ]

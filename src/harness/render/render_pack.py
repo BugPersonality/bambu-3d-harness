@@ -39,12 +39,10 @@ import shapely
 import trimesh
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import ValidationError
-from shapely.geometry import GeometryCollection, LineString, MultiPolygon, Polygon
+from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
-from shapely.ops import polygonize
 
 from harness.asset_server import LoopbackAssetServer
-from harness.cad_lib.export import gltf_to_cad_points, load_mesh_file
 from harness.cad_lib.profiles import (
     get_min_wall_mm,
     get_overhang_thresholds,
@@ -76,7 +74,21 @@ from harness.contracts import (
     RenderSheetArtifact,
 )
 from harness.guards.lock_guard import assert_path_unlocked
-from harness.project import get_iteration_dir, sha256_file
+from harness.io_atomic import sha256_file
+from harness.mesh.io import load_mesh_cad_mm
+from harness.mesh.slicing import (
+    build_manifold_safe as _build_manifold_safe,
+)
+from harness.mesh.slicing import (
+    iter_polygons as _iter_polygons,
+)
+from harness.mesh.slicing import (
+    morphological_thin_overlay as _morphological_thin_overlay,
+)
+from harness.mesh.slicing import (
+    slice_plane_to_shapely as _slice_plane_to_shapely,
+)
+from harness.project import get_iteration_dir
 
 RENDER_SHEET_NAMES: Final[tuple[str, str, str, str]] = (
     IterationFiles.SHEET1_ISO,
@@ -616,180 +628,6 @@ def _draw_dimension_callouts(
     draw.text((vx, vy), vert_label, fill=_TEXT_PRIMARY, font=font)
 
 
-def _iter_polygons(geom: BaseGeometry) -> list[Polygon]:
-    if geom.is_empty:
-        return []
-    if isinstance(geom, Polygon):
-        return [geom] if geom.area > 1e-9 else []
-    if isinstance(geom, (MultiPolygon, GeometryCollection)):
-        out: list[Polygon] = []
-        for sub in geom.geoms:
-            out.extend(_iter_polygons(sub))
-        return out
-    return []
-
-
-def _cross_section_to_shapely(cs: manifold3d.CrossSection) -> BaseGeometry:
-    raw_rings = cs.to_polygons()
-    if not raw_rings:
-        return Polygon()
-    rings: list[tuple[float, Polygon]] = []
-    for ring in raw_rings:
-        if len(ring) < 3:
-            continue
-        arr = np.asarray(ring, dtype=np.float64)
-        x, y = arr[:, 0], arr[:, 1]
-        area = abs(0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)))
-        if area <= 1e-9:
-            continue
-        poly = Polygon(arr)
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        if not poly.is_empty and poly.area > 1e-9:
-            rings.append((area, poly))
-    if not rings:
-        return Polygon()
-    rings.sort(key=lambda item: item[0], reverse=True)
-    geom: BaseGeometry = rings[0][1]
-    for _, poly in rings[1:]:
-        geom = geom.symmetric_difference(poly)
-    if not geom.is_valid:
-        geom = geom.buffer(0)
-    return geom
-
-
-def _build_manifold_safe(mesh: trimesh.Trimesh) -> manifold3d.Manifold | None:
-    try:
-        m = manifold3d.Manifold(
-            manifold3d.Mesh(
-                vert_properties=np.asarray(mesh.vertices, dtype=np.float32),
-                tri_verts=np.asarray(mesh.faces, dtype=np.uint32),
-            )
-        )
-        if m.status() == manifold3d.Error.NoError and m.num_tri() > 0:
-            return m
-    except Exception:
-        pass
-    try:
-        fixed = mesh.copy()
-        fixed.merge_vertices()
-        m = manifold3d.Manifold(
-            manifold3d.Mesh(
-                vert_properties=np.asarray(fixed.vertices, dtype=np.float32),
-                tri_verts=np.asarray(fixed.faces, dtype=np.uint32),
-            )
-        )
-        if m.status() == manifold3d.Error.NoError and m.num_tri() > 0:
-            return m
-    except Exception:
-        return None
-    return None
-
-
-def _slice_plane_to_shapely(
-    mesh: trimesh.Trimesh,
-    manifold: manifold3d.Manifold | None,
-    *,
-    axis: Literal["x", "y", "z"],
-    value: float,
-) -> BaseGeometry:
-    """Slice ``mesh`` by an axis-aligned plane via ``manifold3d`` or ``shapely.ops.polygonize``.
-
-    Avoids ``trimesh.Path3D.discrete`` (which requires optional ``networkx``) by rotating
-    meshes with proper ``det=+1`` axis permutations for C++ ``manifold3d.slice(...)`` and
-    falling back to ``trimesh.intersections.mesh_plane`` + ``shapely.ops.polygonize``.
-    """
-    if axis == "z" and manifold is not None:
-        try:
-            return _cross_section_to_shapely(manifold.slice(value))
-        except Exception:
-            pass
-
-    if axis in {"x", "y"}:
-        # Proper right-handed axis permutations (det = +1) mapping slice axis -> +Z
-        verts = np.asarray(mesh.vertices, dtype=np.float32)
-        faces = np.asarray(mesh.faces, dtype=np.uint32)
-        if axis == "x":
-            # (x, y, z) -> (y, z, x): slice(x_val) yields exact (Y, Z) 2D coordinates
-            perm_verts = np.ascontiguousarray(verts[:, [1, 2, 0]])
-            slice_val = value
-        else:
-            # (x, y, z) -> (x, z, -y): slice(-y_val) yields exact (X, Z) 2D coordinates
-            perm_verts = np.ascontiguousarray(
-                np.column_stack([verts[:, 0], verts[:, 2], -verts[:, 1]]),
-                dtype=np.float32,
-            )
-            slice_val = -value
-        try:
-            rot_mesh = trimesh.Trimesh(vertices=perm_verts, faces=faces, process=False)
-            rot_manifold = _build_manifold_safe(rot_mesh)
-            if rot_manifold is not None:
-                return _cross_section_to_shapely(rot_manifold.slice(slice_val))
-        except Exception:
-            pass
-
-    if axis == "x":
-        origin = np.array([value, 0.0, 0.0], dtype=np.float64)
-        normal = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        idx_h, idx_v = 1, 2
-    elif axis == "y":
-        origin = np.array([0.0, value, 0.0], dtype=np.float64)
-        normal = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-        idx_h, idx_v = 0, 2
-    else:
-        origin = np.array([0.0, 0.0, value], dtype=np.float64)
-        normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        idx_h, idx_v = 0, 1
-
-    try:
-        segments = trimesh.intersections.mesh_plane(
-            mesh, plane_normal=normal, plane_origin=origin
-        )
-    except Exception:
-        return Polygon()
-    if segments is None or len(segments) == 0:
-        return Polygon()
-
-    lines = [
-        LineString(
-            [
-                (round(float(seg[0, idx_h]), 4), round(float(seg[0, idx_v]), 4)),
-                (round(float(seg[1, idx_h]), 4), round(float(seg[1, idx_v]), 4)),
-            ]
-        )
-        for seg in segments
-    ]
-    polys: list[tuple[float, Polygon]] = []
-    for raw_poly in polygonize(lines):
-        poly = raw_poly if raw_poly.is_valid else raw_poly.buffer(0)
-        if isinstance(poly, Polygon) and not poly.is_empty and poly.area > 1e-6:
-            polys.append((float(poly.area), poly))
-
-    if not polys:
-        return Polygon()
-    polys.sort(key=lambda item: item[0], reverse=True)
-    geom: BaseGeometry = polys[0][1]
-    for _, poly in polys[1:]:
-        geom = geom.symmetric_difference(poly)
-    if not geom.is_valid:
-        geom = geom.buffer(0)
-    return geom
-
-
-def _morphological_thin_overlay(geom: BaseGeometry, width_mm: float) -> BaseGeometry:
-    if geom.is_empty or width_mm <= 0.02:
-        return Polygon()
-    half = max(0.005, (width_mm - 0.005) / 2.0)
-    try:
-        eroded = geom.buffer(-half, join_style="mitre", mitre_limit=2.0)
-        if eroded.is_empty:
-            return geom
-        opened = eroded.buffer(half, join_style="mitre", mitre_limit=2.0)
-        return geom.difference(opened)
-    except Exception:
-        return Polygon()
-
-
 def _render_2d_section_panel(
     geom: BaseGeometry,
     *,
@@ -952,14 +790,15 @@ def _render_bed_footprint_panel(
     cx1, cy0 = plate_to_px(CUTTER_EXCLUSION_X_MM, CUTTER_EXCLUSION_Y_MM)
     draw.rectangle([cx0, cy0, cx1, cy1], fill=(120, 32, 36), outline=_ACCENT_RED, width=2)
 
-    # XY projection footprint + bed contact slice
+    # XY projection footprint + bed contact slice (only mark bed contact when z_min <= 0.15 mm)
     z_min = float(bmin[2])
     z_span = max(float(bmax[2] - z_min), 0.1)
-    foot_geom = _slice_plane_to_shapely(
+    low_geom = _slice_plane_to_shapely(
         mesh, manifold, axis="z", value=z_min + min(0.10, max(0.02, z_span * 0.2))
     )
+    foot_geom = low_geom if z_min <= BED_FOOTPRINT_Z_MAX_MM else Polygon()
     mid_geom = _slice_plane_to_shapely(mesh, manifold, axis="z", value=z_min + z_span * 0.5)
-    env_geom = shapely.unary_union([g for g in (foot_geom, mid_geom) if not g.is_empty])
+    env_geom = shapely.unary_union([g for g in (low_geom, mid_geom) if not g.is_empty])
 
     def _draw_plate_poly(
         geom: BaseGeometry,
@@ -1323,11 +1162,7 @@ def _try_playwright_captures(
 
 
 def _load_mesh_cad_mm(model_file: Path) -> trimesh.Trimesh:
-    mesh = load_mesh_file(model_file, process=False)
-    if model_file.suffix.lower() == ".glb":
-        verts_cad = gltf_to_cad_points(np.asarray(mesh.vertices, dtype=np.float64))
-        return trimesh.Trimesh(vertices=verts_cad, faces=np.asarray(mesh.faces), process=False)
-    return mesh
+    return load_mesh_cad_mm(model_file, process=False)
 
 
 def _resolve_iteration_model(iter_dir: Path, explicit: Path | str | None) -> Path:

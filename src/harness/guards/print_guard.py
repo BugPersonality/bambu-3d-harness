@@ -27,9 +27,9 @@ from harness.config import (
     AMS_FLUSH_WARN_RATIO,
     AMS_PLA_DRYING_MAX_TEMP_C,
     DEFAULT_PLATE_TYPE,
-    INCOMPATIBLE_MONOLITHIC_PAIRS,
     NOZZLE_DIAMETER_MM,
     PETG_CF_DRYING_HOURS_MIN,
+    PRINT_ID_RE,
     ROOM_AREA_M2,
     IterationFiles,
     PrintFiles,
@@ -50,18 +50,17 @@ from harness.contracts import (
     SlicerQAReport,
     StagedAmsDryTicket,
     StagedPrintTicket,
+    has_incompatible_monolithic_materials,
+    normalize_material_id,
 )
+from harness.io_atomic import atomic_write_text, flock_directory, sha256_bytes, sha256_file
 from harness.project import (
-    _atomic_write_text,
-    _flock_directory,
     append_ledger,
     get_iteration_dir,
     load_project_state,
-    sha256_bytes,
-    sha256_file,
 )
 
-_PRINT_ID_RE: Final[re.Pattern[str]] = re.compile(r"^p(\d{3})$")
+_PRINT_ID_RE: Final[re.Pattern[str]] = PRINT_ID_RE
 _ACTIVE_PRINT_STATES: Final[frozenset[PrinterRunState]] = frozenset(
     {
         PrinterRunState.RUNNING,
@@ -73,18 +72,6 @@ _SAFE_START_STATES: Final[frozenset[PrinterRunState]] = frozenset(
     {
         PrinterRunState.IDLE,
         PrinterRunState.FINISH,
-    }
-)
-_UNKNOWN_OR_GENERIC_TOKENS: Final[frozenset[str]] = frozenset(
-    {
-        "",
-        "unknown",
-        "none",
-        "?",
-        "n/a",
-        "generic",
-        "custom",
-        "other",
     }
 )
 
@@ -152,14 +139,12 @@ def build_air_quality_advisory(
 
 
 def _check_incompatible_materials(material_ids: Sequence[str]) -> list[str]:
-    normalized = {m.strip().lower() for m in material_ids if m.strip()}
-    issues: list[str] = []
-    for pair in INCOMPATIBLE_MONOLITHIC_PAIRS:
-        if pair.issubset(normalized):
-            issues.append(
-                f"Incompatible materials {sorted(pair)} cannot be fused in one monolithic body"
-            )
-    return issues
+    if not has_incompatible_monolithic_materials(material_ids):
+        return []
+    normalized = sorted({normalize_material_id(m) for m in material_ids if str(m).strip()})
+    return [
+        f"Incompatible materials {normalized} cannot be fused in one monolithic body"
+    ]
 
 
 def _allocate_next_print_dir(project_dir: Path) -> tuple[str, Path]:
@@ -411,7 +396,7 @@ def stage_print_job(
         material_ids, estimated_time_s=slice_report.estimated_time_s
     )
 
-    with _flock_directory(resolved_project):
+    with flock_directory(resolved_project):
         ticket_id, print_dir = _allocate_next_print_dir(resolved_project)
         ticket = StagedPrintTicket(
             ticket_id=ticket_id,
@@ -435,7 +420,7 @@ def stage_print_job(
             warnings=warnings,
             status="staged",
         )
-        _atomic_write_text(
+        atomic_write_text(
             print_dir / PrintFiles.STAGED_JSON,
             ticket.model_dump_json(indent=2) + "\n",
         )
@@ -678,25 +663,14 @@ def validate_ams_drying(
                 "physical human confirmation that all PLA/TPU spools were removed."
             )
         for tray in trays:
-            mat_field = tray.material_type.strip().lower()
-            sub_field = tray.tray_sub_brands.strip().lower()
-            mat_combined = f"{mat_field} {sub_field}".strip()
-            is_low_temp_extra = tray.present and any(
-                tok in mat_combined for tok in ("pva", "bvoh")
-            )
-            is_generic_unidentified = (
-                tray.present
-                and mat_field in _UNKNOWN_OR_GENERIC_TOKENS
-                and sub_field in _UNKNOWN_OR_GENERIC_TOKENS
-            )
-            if tray.is_pla_or_tpu() or is_low_temp_extra:
+            if tray.is_low_temp_meltable():
                 mat_label = tray.tray_sub_brands or tray.material_type or "PLA/TPU"
                 reasons.append(
                     f"HARD BLOCK: Slot {tray.slot} contains low-temp material ({mat_label}); "
                     f"drying at {temp_label} °C (> {AMS_PLA_DRYING_MAX_TEMP_C:g} °C) will "
                     "soften/melt PLA/TPU spools (57 °C Vicat) inside the shared AMS 2 Pro chamber."
                 )
-            elif tray.is_unknown_material() or is_generic_unidentified:
+            elif tray.is_unknown_material():
                 reasons.append(
                     f"HARD BLOCK: Slot {tray.slot} holds a spool with unknown material "
                     f"(unidentified/generic); refusing > {AMS_PLA_DRYING_MAX_TEMP_C:g} °C "

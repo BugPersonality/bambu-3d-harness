@@ -14,22 +14,14 @@ from pathlib import Path
 from typing import Literal
 
 import build123d as bd
-import manifold3d
 import numpy as np
 import shapely
 import trimesh
 from OCP.BRepCheck import BRepCheck_Analyzer
 from PIL import Image, ImageDraw
-from shapely.geometry import (
-    GeometryCollection,
-    MultiPolygon,
-    Point,
-    Polygon,
-    box,
-)
+from shapely.geometry import Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 
-from harness.cad_lib.export import compute_file_sha256, gltf_to_cad_points, load_mesh_file
 from harness.cad_lib.profiles import (
     get_bridge_limit_mm,
     get_min_wall_mm,
@@ -67,100 +59,23 @@ from harness.contracts import (
     Vec3,
     WallThicknessSummary,
 )
-
-# Minimum area thresholds to filter sub-pixel numerical slivers and 45-deg wedge tips
-_MIN_THIN_AREA_MM2 = 0.10
-_MIN_THIN_CORE_AREA_MM2 = 0.04
-_MIN_STANDALONE_THIN_AREA_MM2 = 0.02
-_THIN_CORE_EROSION_MM = 0.02
-_WALL_EPS_MM = 0.005
-
-
-def _iter_polygons(geom: BaseGeometry) -> list[Polygon]:
-    """Extract all non-empty ``Polygon`` components from any Shapely geometry."""
-    if geom.is_empty:
-        return []
-    if isinstance(geom, Polygon):
-        return [geom] if geom.area > 1e-9 else []
-    if isinstance(geom, (MultiPolygon, GeometryCollection)):
-        out: list[Polygon] = []
-        for sub in geom.geoms:
-            out.extend(_iter_polygons(sub))
-        return out
-    return []
-
-
-def _cross_section_to_shapely(cs: manifold3d.CrossSection) -> BaseGeometry:
-    """Convert a ``manifold3d.CrossSection`` (CCW outers, CW holes) into a valid Shapely area.
-
-    Sorting contours from largest to smallest absolute signed area and folding with
-    ``symmetric_difference`` handles arbitrary nested holes and islands-inside-holes.
-    """
-    raw_rings = cs.to_polygons()
-    if not raw_rings:
-        return Polygon()
-
-    rings_with_area: list[tuple[float, Polygon]] = []
-    for ring in raw_rings:
-        if len(ring) < 3:
-            continue
-        arr = np.asarray(ring, dtype=np.float64)
-        x = arr[:, 0]
-        y = arr[:, 1]
-        signed_area = 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
-        if abs(signed_area) <= 1e-9:
-            continue
-        poly = Polygon(arr)
-        if not poly.is_valid:
-            poly = poly.buffer(0)
-        if poly.is_empty or poly.area <= 1e-9:
-            continue
-        rings_with_area.append((abs(signed_area), poly))
-
-    if not rings_with_area:
-        return Polygon()
-
-    rings_with_area.sort(key=lambda item: item[0], reverse=True)
-    geom: BaseGeometry = rings_with_area[0][1]
-    for _, poly in rings_with_area[1:]:
-        geom = geom.symmetric_difference(poly)
-    if not geom.is_valid:
-        geom = geom.buffer(0)
-    # 5-micron topology-preserving simplification dramatically speeds up shapely mitre
-    # openings on finely tessellated curves/text while remaining 80x finer than 0.4 mm nozzle.
-    simplified = geom.simplify(0.005, preserve_topology=True)
-    if not simplified.is_empty and simplified.is_valid:
-        return simplified
-    return geom
-
-
-def _morphological_thin_regions(geom: BaseGeometry, width_mm: float) -> list[Polygon]:
-    """Return genuinely thin polygon regions (width < ``width_mm``) via mitre opening."""
-    if geom.is_empty or width_mm <= 0.02:
-        return []
-    half = max(0.005, (width_mm - _WALL_EPS_MM) / 2.0)
-
-    thin_polys: list[Polygon] = []
-    # Check standalone components that vanish completely under erosion (e.g. Ø 0.30 mm pin)
-    for src_comp in _iter_polygons(geom):
-        if src_comp.area < _MIN_STANDALONE_THIN_AREA_MM2:
-            continue
-        comp_eroded = src_comp.buffer(-half, join_style="mitre", mitre_limit=2.0)
-        if comp_eroded.is_empty:
-            thin_polys.append(src_comp)
-            continue
-        comp_opened = comp_eroded.buffer(half, join_style="mitre", mitre_limit=2.0)
-        lost = src_comp.difference(comp_opened)
-        if lost.is_empty:
-            continue
-        for comp in _iter_polygons(lost):
-            if comp.area < _MIN_THIN_AREA_MM2:
-                continue
-            core = comp.buffer(-_THIN_CORE_EROSION_MM)
-            if core.area < _MIN_THIN_CORE_AREA_MM2:
-                continue
-            thin_polys.append(comp)
-    return thin_polys
+from harness.io_atomic import sha256_file as compute_file_sha256
+from harness.mesh.io import load_mesh_cad_mm
+from harness.mesh.slicing import (
+    MIN_STANDALONE_THIN_AREA_MM2 as _MIN_STANDALONE_THIN_AREA_MM2,
+)
+from harness.mesh.slicing import (
+    build_manifold_with_repair as _build_manifold_with_repair,
+)
+from harness.mesh.slicing import (
+    cross_section_to_shapely as _cross_section_to_shapely,
+)
+from harness.mesh.slicing import (
+    iter_polygons as _iter_polygons,
+)
+from harness.mesh.slicing import (
+    morphological_thin_regions as _morphological_thin_regions,
+)
 
 
 def _estimate_min_wall_mm(
@@ -225,146 +140,7 @@ def _estimate_min_wall_mm(
 
 def _load_mesh(model_path: Path) -> trimesh.Trimesh:
     """Load an STL/3MF/OBJ/GLB/GLTF file as a single ``trimesh.Trimesh`` in CAD Z-up mm."""
-    mesh = load_mesh_file(model_path, process=True)
-    if model_path.suffix.lower() in {".glb", ".gltf"}:
-        cad_verts = gltf_to_cad_points(np.asarray(mesh.vertices, dtype=np.float64))
-        mesh = trimesh.Trimesh(
-            vertices=cad_verts,
-            faces=np.asarray(mesh.faces, dtype=np.int64),
-            process=True,
-        )
-    return mesh
-
-
-def _fill_triangular_pinholes(tm: trimesh.Trimesh) -> bool:
-    """Close simple 3-edge triangular pinholes without requiring optional ``networkx``."""
-    faces = np.asarray(tm.faces, dtype=np.int64)
-    if len(faces) == 0:
-        return False
-    # Directed half-edges (u, v): boundary half-edges have no opposite (v, u)
-    half_edges: set[tuple[int, int]] = set()
-    for a, b, c in faces:
-        half_edges.add((int(a), int(b)))
-        half_edges.add((int(b), int(c)))
-        half_edges.add((int(c), int(a)))
-    boundary_next: dict[int, list[int]] = {}
-    for u, v in half_edges:
-        if (v, u) not in half_edges:
-            # Missing cap face needs opposite direction (v -> u)
-            boundary_next.setdefault(v, []).append(u)
-
-    if not boundary_next:
-        return False
-
-    new_tris: list[tuple[int, int, int]] = []
-    visited: set[tuple[int, int]] = set()
-    for start_v, nexts in boundary_next.items():
-        if len(nexts) != 1:
-            continue
-        v1 = nexts[0]
-        if (start_v, v1) in visited:
-            continue
-        n2 = boundary_next.get(v1, [])
-        if len(n2) != 1:
-            continue
-        v2 = n2[0]
-        n3 = boundary_next.get(v2, [])
-        if len(n3) == 1 and n3[0] == start_v and len({start_v, v1, v2}) == 3:
-            new_tris.append((start_v, v1, v2))
-            visited.update({(start_v, v1), (v1, v2), (v2, start_v)})
-
-    if not new_tris:
-        return False
-
-    combined_faces = np.vstack([faces, np.asarray(new_tris, dtype=np.int64)])
-    tm.faces = combined_faces
-    return True
-
-
-def _build_manifold_with_repair(
-    mesh: trimesh.Trimesh,
-) -> tuple[trimesh.Trimesh, manifold3d.Manifold | None, bool, bool, list[str]]:
-    """Verify watertightness/manifoldness and run a trimesh -> manifold3d repair cascade."""
-    repairs: list[str] = []
-    tm = mesh.copy()
-
-    def _try_manifold(
-        candidate: trimesh.Trimesh, *, merge_mesh: bool = False
-    ) -> manifold3d.Manifold:
-        m_mesh = manifold3d.Mesh(
-            vert_properties=np.asarray(candidate.vertices, dtype=np.float32),
-            tri_verts=np.asarray(candidate.faces, dtype=np.uint32),
-        )
-        if merge_mesh:
-            m_mesh.merge()
-        return manifold3d.Manifold(m_mesh)
-
-    manifold = _try_manifold(tm)
-    is_valid_manifold = (
-        manifold.status() == manifold3d.Error.NoError
-        and not manifold.is_empty()
-        and float(manifold.volume()) > 0.0
-    )
-
-    if not tm.is_watertight or not is_valid_manifold:
-        # Step 1: trimesh cleanup (degenerate faces, duplicate vertices/faces)
-        orig_v = len(tm.vertices)
-        orig_f = len(tm.faces)
-        tm.merge_vertices()
-        tm.update_faces(tm.nondegenerate_faces())
-        tm.update_faces(tm.unique_faces())
-        tm.remove_unreferenced_vertices()
-        if len(tm.vertices) != orig_v or len(tm.faces) != orig_f:
-            repairs.append("trimesh_deduplicate_and_clean")
-
-        # Step 2: winding / inversion / normals
-        orig_vol = float(tm.volume)
-        trimesh.repair.fix_winding(tm)
-        trimesh.repair.fix_inversion(tm)
-        trimesh.repair.fix_normals(tm)
-        if orig_vol < 0.0 and float(tm.volume) > 0.0:
-            repairs.append("trimesh_fix_inversion")
-        elif not is_valid_manifold:
-            repairs.append("trimesh_fix_normals")
-
-        # Step 3: hole filling (guard optional networkx dependency, fallback to pinhole filler)
-        if not tm.is_watertight:
-            try:
-                filled = bool(trimesh.repair.fill_holes(tm))
-                if filled or tm.is_watertight:
-                    repairs.append("trimesh_fill_holes")
-            except (ImportError, ModuleNotFoundError):
-                if _fill_triangular_pinholes(tm):
-                    repairs.append("pinhole_fill")
-
-        # Retry manifold3d directly
-        manifold = _try_manifold(tm, merge_mesh=False)
-        is_valid_manifold = (
-            manifold.status() == manifold3d.Error.NoError
-            and not manifold.is_empty()
-            and float(manifold.volume()) > 0.0
-        )
-
-        # Step 4: manifold3d vertex merge cascade
-        if not is_valid_manifold:
-            merged_manifold = _try_manifold(tm, merge_mesh=True)
-            if (
-                merged_manifold.status() == manifold3d.Error.NoError
-                and not merged_manifold.is_empty()
-                and float(merged_manifold.volume()) > 0.0
-            ):
-                manifold = merged_manifold
-                is_valid_manifold = True
-                repairs.append("manifold3d_merge")
-                m_out = manifold.to_mesh()
-                tm = trimesh.Trimesh(
-                    vertices=np.asarray(m_out.vert_properties[:, :3], dtype=np.float64),
-                    faces=np.asarray(m_out.tri_verts, dtype=np.int64),
-                    process=False,
-                )
-
-    is_watertight = bool(tm.is_watertight or is_valid_manifold)
-    return tm, (manifold if is_valid_manifold else None), is_watertight, is_valid_manifold, repairs
+    return load_mesh_cad_mm(model_path, process=True)
 
 
 def _build_slice_heights(

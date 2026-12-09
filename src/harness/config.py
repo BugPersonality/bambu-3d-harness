@@ -8,6 +8,7 @@ and M4 (Plugin/Agents/Hooks).
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Final, Literal
 
@@ -17,6 +18,13 @@ from typing import Final, Literal
 ENV_REPO_ROOT: Final[str] = "HARNESS_REPO_ROOT"
 ENV_STUDIO_HTML: Final[str] = "HARNESS_STUDIO_HTML"
 ENV_BAMBU_STUDIO_CLI: Final[str] = "HARNESS_BAMBU_STUDIO_CLI"
+ENV_BAMBU_STUDIO_APP: Final[str] = "HARNESS_BAMBU_STUDIO_APP"
+
+# ---------------------------------------------------------------------------
+# Canonical identifier regexes
+# ---------------------------------------------------------------------------
+VERSION_RE: Final[re.Pattern[str]] = re.compile(r"\Av(\d{3})\Z")
+PRINT_ID_RE: Final[re.Pattern[str]] = re.compile(r"\Ap(\d{3})\Z")
 
 # ---------------------------------------------------------------------------
 # Bambu Lab P2S Combo (EU) + AMS 2 Pro hardware & room constants
@@ -148,8 +156,11 @@ P2S_RTSPS_PORT: Final[int] = 322
 
 MCP_STUDIO_RESOURCE_URI: Final[str] = "ui://3d-harness/studio.html"
 MCP_APP_MIME_TYPE: Final[str] = "text/html;profile=mcp-app"
-STUDIO_BUNDLE_MAX_BYTES: Final[int] = 8 * 1024 * 1024  # 8 MiB target (< 10 MiB AGY cap)
+STUDIO_BUNDLE_TARGET_MAX_BYTES: Final[int] = 8 * 1024 * 1024  # 8 MiB build target
+STUDIO_BUNDLE_MAX_BYTES: Final[int] = STUDIO_BUNDLE_TARGET_MAX_BYTES  # Backwards-compat alias
+STUDIO_HTML_HARD_CAP_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB Antigravity resource hard cap
 STUDIO_LOOPBACK_HOST: Final[str] = "127.0.0.1"
+STAGED_AMS_DRY_FILENAME: Final[str] = "staged_ams_dry.json"
 
 DEFAULT_BAMBU_STUDIO_CLI: Final[Path] = Path(
     "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio"
@@ -206,6 +217,7 @@ class PrintFiles:
     """Canonical file and directory names inside prints/pNNN/."""
 
     STAGED_JSON: Final[str] = "staged.json"
+    STAGED_AMS_DRY: Final[str] = STAGED_AMS_DRY_FILENAME
     TELEMETRY_JSON: Final[str] = "telemetry.json"
     POSTMORTEM_DIR: Final[str] = "postmortem"
 

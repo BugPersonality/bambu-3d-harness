@@ -19,7 +19,6 @@ import ast
 import base64
 import binascii
 import contextlib
-import io
 import json
 import logging
 import os
@@ -29,12 +28,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
 from mcp import types
 from mcp.server.fastmcp import FastMCP
-from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
 from harness.asset_server import (
@@ -46,9 +45,14 @@ from harness.asset_server import (
 )
 from harness.cad_lib.profiles import load_calibration_profile
 from harness.config import (
+    ENV_BAMBU_STUDIO_APP,
     MCP_APP_MIME_TYPE,
     MCP_STUDIO_RESOURCE_URI,
+    PRINT_ID_RE,
+    STAGED_AMS_DRY_FILENAME,
+    STUDIO_HTML_HARD_CAP_BYTES,
     STUDIO_LOOPBACK_HOST,
+    VERSION_RE,
     IterationFiles,
     PrintFiles,
     ProjectFiles,
@@ -69,6 +73,7 @@ from harness.contracts import (
     PrintChecklistAck,
     PrinterRunState,
     ProjectPhase,
+    ProjectState,
     StagedAmsDryTicket,
     StagedPrintTicket,
     utc_now,
@@ -86,12 +91,18 @@ from harness.guards.print_guard import (
     stage_print_job as guard_stage_print_job,
 )
 from harness.guards.review_guard import ReviewGuardError, log_review
+from harness.io_atomic import (
+    atomic_write_bytes,
+    atomic_write_text,
+    flock_directory,
+    sha256_bytes,
+    sha256_file,
+    validate_png_bytes,
+)
 from harness.printer.keychain import MacOSKeychainStore
 from harness.printer.p2s_adapter import BambuP2SLanAdapter, MockP2SAdapter, PrinterAdapter
 from harness.project import (
     ProjectError,
-    _atomic_write_text,
-    _flock_directory,
     append_decision,
     append_ledger,
     get_iteration_dir,
@@ -100,8 +111,7 @@ from harness.project import (
     next_iteration,
     read_decisions,
     set_project_phase,
-    sha256_bytes,
-    sha256_file,
+    update_project_state,
 )
 from harness.project import (
     create_project as ledger_create_project,
@@ -156,11 +166,11 @@ APP_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
 
 _MAX_MODEL_TOOL_RESULT_BYTES: Final[int] = 950_000  # Strictly below Antigravity's 1 MiB cap
 _MAX_ARTIFACT_B64_RAW_BYTES: Final[int] = 6 * 1024 * 1024  # 6 MiB raw binary cap
-_MAX_STUDIO_HTML_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB Antigravity resource cap
-_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v\d{3}$")
-_PRINT_ID_RE: Final[re.Pattern[str]] = re.compile(r"^p\d{3}$")
+_MAX_STUDIO_HTML_BYTES: Final[int] = STUDIO_HTML_HARD_CAP_BYTES
+_VERSION_RE: Final[re.Pattern[str]] = VERSION_RE
+_PRINT_ID_RE: Final[re.Pattern[str]] = PRINT_ID_RE
 _SAFE_CAD_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_STAGED_AMS_DRY_FILENAME: Final[str] = "staged_ams_dry.json"
+_STAGED_AMS_DRY_FILENAME: Final[str] = STAGED_AMS_DRY_FILENAME
 
 _FALLBACK_STUDIO_HTML: Final[str] = """<!doctype html>
 <html lang="en">
@@ -623,18 +633,7 @@ def _decode_validated_png_b64(raw_b64: str) -> bytes:
         raise ValueError(
             f"PNG screenshot exceeds {_MAX_ARTIFACT_B64_RAW_BYTES} byte limit ({len(raw)} bytes)"
         )
-    try:
-        with Image.open(io.BytesIO(raw)) as img:
-            if img.format != "PNG":
-                raise ValueError(f"Expected PNG image, got {img.format!r}")
-            w, h = img.size
-            if w <= 0 or h <= 0:
-                raise ValueError("PNG image has non-positive dimensions")
-            img.verify()
-        with Image.open(io.BytesIO(raw)) as img_load:
-            img_load.load()
-    except (OSError, UnidentifiedImageError, ValueError, SyntaxError) as exc:
-        raise ValueError(f"Corrupt or non-PNG screenshot payload: {exc}") from None
+    validate_png_bytes(raw)
     return raw
 
 
@@ -647,25 +646,20 @@ def _update_iteration_ref(
     allowed_prior_phases: set[ProjectPhase] | None = None,
 ) -> None:
     """Atomically update fields on one ``IterationRef`` inside ``state.json``."""
-    with _flock_directory(project_dir):
-        state = load_project_state(project_dir)
+
+    def _mutate(state: ProjectState) -> ProjectState:
         new_iters = [
             ref.model_copy(update=updates) if ref.version == iteration else ref
             for ref in state.iterations
         ]
-        state_updates: dict[str, Any] = {
-            "iterations": new_iters,
-            "updated_at": utc_now(),
-        }
+        state_updates: dict[str, Any] = {"iterations": new_iters}
         if advance_phase_to is not None and (
             allowed_prior_phases is None or state.phase in allowed_prior_phases
         ):
             state_updates["phase"] = advance_phase_to
-        updated = state.model_copy(update=state_updates)
-        _atomic_write_text(
-            project_dir / ProjectFiles.STATE,
-            updated.model_dump_json(indent=2) + "\n",
-        )
+        return state.model_copy(update=state_updates)
+
+    update_project_state(project_dir, _mutate)
 
 
 def _count_existing_pins(project_dir: Path, iteration: str) -> int:
@@ -722,7 +716,19 @@ class HarnessFastMCP(FastMCP):
         self.adapter: PrinterAdapter = adapter
         self.studio_html_path: Path | None = studio_html_path
         self.allow_missing_studio_html: bool = allow_missing_studio_html
-        self.staged_ams_dry: StagedAmsDryTicket | None = None
+        self._staged_ams_dry_lock = threading.Lock()
+        self._staged_ams_dry: StagedAmsDryTicket | None = None
+
+    @property
+    def staged_ams_dry(self) -> StagedAmsDryTicket | None:
+        """Thread-safe snapshot of the most recently staged AMS drying ticket."""
+        with self._staged_ams_dry_lock:
+            return self._staged_ams_dry
+
+    @staged_ams_dry.setter
+    def staged_ams_dry(self, ticket: StagedAmsDryTicket | None) -> None:
+        with self._staged_ams_dry_lock:
+            self._staged_ams_dry = ticket
 
     def resolve_studio_html_path(self) -> Path:
         """Resolve 3D Studio HTML path (explicit -> ``HARNESS_STUDIO_HTML`` -> ``studio/dist``)."""
@@ -1054,7 +1060,7 @@ def create_mcp_server(
                 assert_path_unlocked(iter_dir / fname, project_dir=proj_dir)
 
             if resolved_source_code is not None:
-                _atomic_write_text(model_py, resolved_source_code)
+                atomic_write_text(model_py, resolved_source_code)
             elif not model_py.is_file():
                 return _error_result(
                     "Provide script_code, script_path, preset='p2s_calibration_coupon', "
@@ -1273,7 +1279,7 @@ def create_mcp_server(
                 rel_updates["footprint_image_path"] = str(fp.relative_to(proj_dir.resolve()))
         portable_report = report.model_copy(update=rel_updates)
 
-        _atomic_write_text(qa_path, portable_report.model_dump_json(indent=2) + "\n")
+        atomic_write_text(qa_path, portable_report.model_dump_json(indent=2) + "\n")
         qa_sha = sha256_file(qa_path)
         _update_iteration_ref(
             proj_dir,
@@ -1358,7 +1364,7 @@ def create_mcp_server(
                     update={"plate_path": str(pp.relative_to(proj_dir.resolve()))}
                 )
 
-        _atomic_write_text(slice_qa_path, report.model_dump_json(indent=2) + "\n")
+        atomic_write_text(slice_qa_path, report.model_dump_json(indent=2) + "\n")
         slice_sha = sha256_file(slice_qa_path)
         _update_iteration_ref(
             proj_dir,
@@ -1484,7 +1490,7 @@ def create_mcp_server(
 
         try:
             focus_obj = CameraFocusTarget.model_validate(focus) if focus is not None else None
-            with _flock_directory(proj_dir):
+            with flock_directory(proj_dir):
                 existing = read_decisions(proj_dir)
                 resolved_id = (
                     decision_id.strip()
@@ -1670,10 +1676,11 @@ def create_mcp_server(
         if proj_dir is not None:
             prints_dir = proj_dir / ProjectFiles.PRINTS_DIR
             prints_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(
-                prints_dir / _STAGED_AMS_DRY_FILENAME,
-                ticket.model_dump_json(indent=2) + "\n",
-            )
+            with flock_directory(proj_dir):
+                atomic_write_text(
+                    prints_dir / _STAGED_AMS_DRY_FILENAME,
+                    ticket.model_dump_json(indent=2) + "\n",
+                )
             append_ledger(
                 proj_dir,
                 LedgerEntry(
@@ -1911,7 +1918,7 @@ def create_mcp_server(
         interventions_dir = proj_dir / ProjectFiles.INTERVENTIONS_DIR
         interventions_dir.mkdir(parents=True, exist_ok=True)
 
-        with _flock_directory(proj_dir):
+        with flock_directory(proj_dir):
             next_num = _count_existing_pins(proj_dir, clean_iter) + 1
             try:
                 validated_pin = _normalize_feedback_pin(pin, default_pin_number=next_num)
@@ -1927,7 +1934,7 @@ def create_mcp_server(
             screenshot_sha: str | None = None
             if png_bytes is not None:
                 png_path = interventions_dir / f"feedback_{feedback_id}.png"
-                png_path.write_bytes(png_bytes)
+                atomic_write_bytes(png_path, png_bytes)
                 screenshot_rel = str(png_path.relative_to(proj_dir))
                 screenshot_sha = sha256_bytes(png_bytes)
 
@@ -1942,7 +1949,7 @@ def create_mcp_server(
                 screenshot_sha256=screenshot_sha,
             )
             json_path = interventions_dir / f"feedback_{feedback_id}.json"
-            _atomic_write_text(json_path, submission.model_dump_json(indent=2) + "\n")
+            atomic_write_text(json_path, submission.model_dump_json(indent=2) + "\n")
 
         append_ledger(
             proj_dir,
@@ -2016,7 +2023,7 @@ def create_mcp_server(
         except FileNotFoundError as exc:
             return _error_result(str(exc), error_code="artifact_not_found")
 
-        app_override = os.environ.get("HARNESS_BAMBU_STUDIO_APP")
+        app_override = os.environ.get(ENV_BAMBU_STUDIO_APP)
         app_path = (
             Path(app_override).expanduser()
             if app_override
@@ -2231,8 +2238,8 @@ def create_mcp_server(
 
         # Persist updated ticket status and project phase
         started_ticket = ticket.model_copy(update={"status": "started"})
-        with _flock_directory(proj_dir):
-            _atomic_write_text(staged_path, started_ticket.model_dump_json(indent=2) + "\n")
+        with flock_directory(proj_dir):
+            atomic_write_text(staged_path, started_ticket.model_dump_json(indent=2) + "\n")
         set_project_phase(
             proj_dir,
             ProjectPhase.PRINT,
@@ -2332,31 +2339,33 @@ def create_mcp_server(
         )
 
         def _update_staged_dry_status(new_status: Literal["started", "blocked"]) -> None:
-            if server.staged_ams_dry is not None:
-                server.staged_ams_dry = server.staged_ams_dry.model_copy(
-                    update={
-                        "status": new_status,
-                        "human_pla_removed_confirmed": pla_confirmed,
-                    }
-                )
+            with server._staged_ams_dry_lock:
+                if server._staged_ams_dry is not None:
+                    server._staged_ams_dry = server._staged_ams_dry.model_copy(
+                        update={
+                            "status": new_status,
+                            "human_pla_removed_confirmed": pla_confirmed,
+                        }
+                    )
             if proj_dir is not None:
                 staged_dry_path = proj_dir / ProjectFiles.PRINTS_DIR / _STAGED_AMS_DRY_FILENAME
-                if staged_dry_path.is_file():
-                    try:
-                        existing = StagedAmsDryTicket.model_validate_json(
-                            staged_dry_path.read_text(encoding="utf-8")
-                        )
-                        updated = existing.model_copy(
-                            update={
-                                "status": new_status,
-                                "human_pla_removed_confirmed": pla_confirmed,
-                            }
-                        )
-                        _atomic_write_text(
-                            staged_dry_path, updated.model_dump_json(indent=2) + "\n"
-                        )
-                    except (OSError, ValidationError, ValueError):
-                        pass
+                with flock_directory(proj_dir):
+                    if staged_dry_path.is_file():
+                        try:
+                            existing = StagedAmsDryTicket.model_validate_json(
+                                staged_dry_path.read_text(encoding="utf-8")
+                            )
+                            updated = existing.model_copy(
+                                update={
+                                    "status": new_status,
+                                    "human_pla_removed_confirmed": pla_confirmed,
+                                }
+                            )
+                            atomic_write_text(
+                                staged_dry_path, updated.model_dump_json(indent=2) + "\n"
+                            )
+                        except (OSError, ValidationError, ValueError):
+                            pass
 
         if not pre_gate.allowed:
             _update_staged_dry_status("blocked")
@@ -2549,24 +2558,18 @@ def create_mcp_server(
             selected_concept_id=clean_concept,
             rationale=notes.strip(),
         )
-        _atomic_write_text(
+        atomic_write_text(
             concepts_dir / ProjectFiles.CONCEPT_SELECTION,
             selection.model_dump_json(indent=2) + "\n",
         )
 
-        with _flock_directory(proj_dir):
-            cur = load_project_state(proj_dir)
-            updates: dict[str, Any] = {
-                "selected_concept_id": clean_concept,
-                "updated_at": utc_now(),
-            }
+        def _apply_concept_selection(cur: ProjectState) -> ProjectState:
+            updates: dict[str, Any] = {"selected_concept_id": clean_concept}
             if cur.phase in {ProjectPhase.INTAKE, ProjectPhase.CONCEPT}:
                 updates["phase"] = ProjectPhase.MODEL
-            updated = cur.model_copy(update=updates)
-            _atomic_write_text(
-                proj_dir / ProjectFiles.STATE,
-                updated.model_dump_json(indent=2) + "\n",
-            )
+            return cur.model_copy(update=updates)
+
+        update_project_state(proj_dir, _apply_concept_selection)
 
         append_ledger(
             proj_dir,

@@ -16,13 +16,9 @@ import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
-import trimesh
-
-from harness.cad_lib.export import compute_file_sha256
-from harness.cad_lib.profiles import has_incompatible_monolithic_materials
 from harness.config import (
     AMS_FLUSH_WARN_RATIO,
     IterationFiles,
@@ -30,10 +26,25 @@ from harness.config import (
     get_p2s_template_path,
 )
 from harness.contracts import (
+    CalibrationProfile,
     FilamentUsage,
     Severity,
     SlicerQAReport,
     SlicerWarning,
+    has_incompatible_monolithic_materials,
+)
+from harness.io_atomic import sha256_file as compute_file_sha256
+from harness.mesh.threemf import (
+    MAX_XML_BYTES as _MAX_XML_BYTES,
+)
+from harness.mesh.threemf import (
+    inject_model_into_template,
+)
+from harness.mesh.threemf import (
+    is_safe_zip_member as _is_safe_zip_member,
+)
+from harness.mesh.threemf import (
+    safe_xml_fromstring as _safe_xml_fromstring,
 )
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
@@ -81,19 +92,7 @@ _HARD_FAIL_KEYWORDS = (
     "empty plate",
 )
 
-_MAX_XML_BYTES = 16 * 1024 * 1024  # 16 MiB cap against XML/ZIP bombs
 _MAX_GCODE_BYTES = 256 * 1024 * 1024  # 256 MiB streaming cap for sliced plate G-code
-_DISALLOWED_XML_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-
-
-def _is_safe_zip_member(name: str) -> bool:
-    """Return True iff ``name`` is a safe relative ZIP archive path (no zip slip)."""
-    if not name or name.startswith("/") or "\\" in name:
-        return False
-    if ":" in name.split("/", 1)[0]:
-        return False
-    parts = PurePosixPath(name).parts
-    return not any(p in ("", "..", "/") for p in parts)
 
 
 def _extract_first_scalar(val: Any) -> Any:
@@ -152,29 +151,6 @@ def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
         )
 
     return found
-
-
-def _safe_xml_fromstring(xml_bytes: bytes) -> ET.Element:
-    """Parse XML bytes while rejecting oversized payloads and DOCTYPE/ENTITY declarations."""
-    if len(xml_bytes) > _MAX_XML_BYTES:
-        raise ValueError(f"XML payload exceeds safety limit ({len(xml_bytes)} > {_MAX_XML_BYTES})")
-    if _DISALLOWED_XML_RE.search(xml_bytes):
-        raise ValueError("Disallowed XML DOCTYPE/ENTITY declaration detected")
-    return ET.fromstring(xml_bytes)
-
-
-def _minimal_stl_model_settings(name: str) -> bytes:
-    """Generate minimal Bambu ``Metadata/model_settings.config`` for a single-object STL."""
-    cfg_root = ET.Element("config")
-    obj_el = ET.SubElement(cfg_root, "object", {"id": "1"})
-    ET.SubElement(obj_el, "metadata", {"key": "name", "value": name})
-    ET.SubElement(obj_el, "metadata", {"key": "extruder", "value": "1"})
-    part_el = ET.SubElement(obj_el, "part", {"id": "1", "subtype": "normal_part"})
-    ET.SubElement(part_el, "metadata", {"key": "name", "value": name})
-    ET.SubElement(part_el, "metadata", {"key": "extruder", "value": "1"})
-    ET.indent(cfg_root, space="  ")
-    body: bytes = ET.tostring(cfg_root, encoding="utf-8")
-    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + body
 
 
 def detect_bambu_studio_cli(cli_path: Path | str | None = None) -> Path | None:
@@ -245,126 +221,6 @@ def _is_hard_fail_warning(code: str, message: str) -> bool:
         return True
     msg_l = message.strip().lower()
     return any(tok in msg_l for tok in _HARD_FAIL_KEYWORDS)
-
-
-def _stl_to_3mf_model_xml(stl_path: Path) -> bytes:
-    """Convert a binary/ASCII STL mesh into a valid ``3D/3dmodel.model`` XML payload."""
-    loaded = trimesh.load(str(stl_path), force="mesh", process=False)
-    mesh = loaded.to_mesh() if isinstance(loaded, trimesh.Scene) else loaded
-    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
-        raise ValueError(f"Failed to load triangle mesh from {stl_path}")
-
-    ns_core = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
-    ET.register_namespace("", ns_core)
-    model_el = ET.Element(f"{{{ns_core}}}model", {"unit": "millimeter", "xml:lang": "en-US"})
-    resources_el = ET.SubElement(model_el, f"{{{ns_core}}}resources")
-    obj_el = ET.SubElement(
-        resources_el, f"{{{ns_core}}}object", {"id": "1", "type": "model", "name": stl_path.stem}
-    )
-    mesh_el = ET.SubElement(obj_el, f"{{{ns_core}}}mesh")
-    verts_el = ET.SubElement(mesh_el, f"{{{ns_core}}}vertices")
-    for vx, vy, vz in mesh.vertices:
-        ET.SubElement(
-            verts_el,
-            f"{{{ns_core}}}vertex",
-            {"x": f"{float(vx):.6f}", "y": f"{float(vy):.6f}", "z": f"{float(vz):.6f}"},
-        )
-    tris_el = ET.SubElement(mesh_el, f"{{{ns_core}}}triangles")
-    for v1, v2, v3 in mesh.faces:
-        ET.SubElement(
-            tris_el,
-            f"{{{ns_core}}}triangle",
-            {"v1": str(int(v1)), "v2": str(int(v2)), "v3": str(int(v3))},
-        )
-    build_el = ET.SubElement(model_el, f"{{{ns_core}}}build")
-    ET.SubElement(build_el, f"{{{ns_core}}}item", {"objectid": "1"})
-
-    xml_body: bytes = ET.tostring(model_el, encoding="utf-8")
-    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + xml_body
-
-
-def inject_model_into_template(
-    model_path: Path | str,
-    template_path: Path | str,
-    out_working_3mf: Path | str,
-) -> Path:
-    """Inject ``model.3mf`` or ``model.stl`` geometry into a copy of ``p2s_base_template.3mf``.
-
-    Preserves the template's verified Bambu P2S ``Metadata/project_settings.config``
-    (avoiding the CLI ``inherits`` profile resolution bug) while replacing 3D geometry
-    and merging per-part AMS extruder assignments from ``model.3mf`` when available.
-    """
-    m_path = Path(model_path)
-    t_path = Path(template_path)
-    out_path = Path(out_working_3mf)
-
-    if not m_path.is_file():
-        raise FileNotFoundError(f"Model file not found: {m_path}")
-    if not t_path.is_file():
-        raise FileNotFoundError(f"Template 3MF not found: {t_path}")
-
-    with zipfile.ZipFile(t_path, "r") as ztpl:
-        entries: dict[str, bytes] = {}
-        for name in ztpl.namelist():
-            if not _is_safe_zip_member(name):
-                raise ValueError(f"Unsafe ZIP entry path in template archive: {name!r}")
-            entries[name] = ztpl.read(name)
-
-    # Strip stale geometry, OPC production rels, and stale post-slice artifacts from template
-    for key in list(entries.keys()):
-        low = key.lower()
-        if (
-            (low.startswith("3d/objects/") and low.endswith(".model"))
-            or low == "3d/_rels/3dmodel.model.rels"
-            or low == "metadata/slice_info.config"
-            or (low.startswith("metadata/plate_") and (".gcode" in low or low.endswith(".json")))
-        ):
-            del entries[key]
-
-    suffix = m_path.suffix.lower()
-    if suffix == ".3mf":
-        with zipfile.ZipFile(m_path, "r") as zmod:
-            mod_names = zmod.namelist()
-            for name in mod_names:
-                if not _is_safe_zip_member(name):
-                    raise ValueError(f"Unsafe ZIP entry path in model archive: {name!r}")
-            has_production_objects = any(
-                n.lower().startswith("3d/objects/") and n.lower().endswith(".model")
-                for n in mod_names
-            )
-            has_model_settings = any(
-                n.lower() == "metadata/model_settings.config" for n in mod_names
-            )
-            if not has_model_settings:
-                for key in list(entries.keys()):
-                    if key.lower() == "metadata/model_settings.config":
-                        del entries[key]
-            for name in mod_names:
-                low = name.lower()
-                if (
-                    low == "3d/3dmodel.model"
-                    or (low.startswith("3d/objects/") and low.endswith(".model"))
-                    or low == "metadata/model_settings.config"
-                    or (has_production_objects and low == "3d/_rels/3dmodel.model.rels")
-                ):
-                    entries[name] = zmod.read(name)
-    elif suffix == ".stl":
-        for key in list(entries.keys()):
-            if key.lower() == "metadata/model_settings.config":
-                del entries[key]
-        entries["3D/3dmodel.model"] = _stl_to_3mf_model_xml(m_path)
-        entries["Metadata/model_settings.config"] = _minimal_stl_model_settings(m_path.stem)
-    else:
-        raise ValueError(
-            f"Unsupported model format for template injection: {m_path.suffix} "
-            "(expected .3mf or .stl; never feed raw .step to headless Bambu CLI)"
-        )
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for name, payload in entries.items():
-            zout.writestr(name, payload)
-    return out_path
 
 
 def _parse_slice_info_xml(
@@ -569,6 +425,7 @@ def parse_sliced_3mf(
     plate_path: Path | str,
     *,
     model_sha256: str | None = None,
+    profile: CalibrationProfile | None = None,
 ) -> SlicerQAReport:
     """Parse a sliced Bambu ``.gcode.3mf`` archive into a validated ``SlicerQAReport``."""
     p_path = Path(plate_path)
@@ -721,8 +578,11 @@ def parse_sliced_3mf(
     else:
         total_weight_g = round(gcode_weight_g, 4)
 
+    flush_warn_ratio = (
+        profile.ams_flush_warn_ratio if profile is not None else AMS_FLUSH_WARN_RATIO
+    )
     flush_ratio = round(total_flush_g / total_weight_g, 4) if total_weight_g > 0.0 else 0.0
-    flush_warning = flush_ratio > AMS_FLUSH_WARN_RATIO
+    flush_warning = flush_ratio > flush_warn_ratio
 
     if flush_warning:
         warnings.append(
@@ -731,7 +591,7 @@ def parse_sliced_3mf(
                 message=(
                     f"AMS purge waste is {flush_ratio * 100:.1f}% of total print weight "
                     f"({total_flush_g:.1f} g / {total_weight_g:.1f} g), exceeding the "
-                    f"{AMS_FLUSH_WARN_RATIO * 100:.0f}% threshold. Consider splitting by color "
+                    f"{flush_warn_ratio * 100:.0f}% threshold. Consider splitting by color "
                     "or batching multiple copies on the plate."
                 ),
                 severity=Severity.WARN,
@@ -792,6 +652,7 @@ def run_slicer_qa(
     template_path: Path | str | None = None,
     cli_path: Path | str | None = None,
     timeout_s: int = 180,
+    profile: CalibrationProfile | None = None,
 ) -> SlicerQAReport:
     """Run headless Bambu Studio CLI slicing and return a validated ``SlicerQAReport``.
 
@@ -879,7 +740,7 @@ def run_slicer_qa(
                 ),
             )
 
-    return parse_sliced_3mf(plate_out, model_sha256=model_sha256)
+    return parse_sliced_3mf(plate_out, model_sha256=model_sha256, profile=profile)
 
 
 __all__ = [

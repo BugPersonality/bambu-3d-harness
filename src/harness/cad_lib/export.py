@@ -9,18 +9,14 @@ Enforces the frozen cross-stage coordinate contract:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import struct
-import xml.etree.ElementTree as ET
-import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import build123d as bd
-import lib3mf
 import numpy as np
 import trimesh
 from OCP.BRep import BRep_Tool
@@ -48,6 +44,14 @@ from harness.contracts import (
     GlbAssetExtras,
     MaterialId,
 )
+from harness.io_atomic import sha256_file as compute_file_sha256
+from harness.mesh.io import (
+    cad_to_gltf_normals,
+    cad_to_gltf_points,
+    gltf_to_cad_points,
+    load_mesh_file,
+)
+from harness.mesh.threemf import inject_bambu_3mf_metadata as _inject_bambu_3mf_metadata
 
 GLB_MAGIC = b"glTF"
 GLB_VERSION = 2
@@ -87,62 +91,6 @@ class ExportResult:
     solid_count: int
     triangle_count: int
     glb_extras: GlbAssetExtras
-
-
-def compute_file_sha256(path: Path) -> str:
-    """Return lowercase 64-char SHA-256 hex digest of ``path``."""
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def cad_to_gltf_points(points_cad_mm: np.ndarray) -> np.ndarray:
-    """Convert CAD Z-up millimeters ``(x, y, z)`` to glTF Y-up meters ``(x, z, -y) * 0.001``.
-
-    The underlying linear map has determinant ``+1`` (proper ``-90°`` rotation around X),
-    so right-handed triangle winding is preserved identically.
-    """
-    pts = np.asarray(points_cad_mm, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"Expected (N, 3) points array, got shape {pts.shape}")
-    out = np.empty_like(pts, dtype=np.float64)
-    out[:, 0] = pts[:, 0] * 0.001
-    out[:, 1] = pts[:, 2] * 0.001
-    out[:, 2] = -pts[:, 1] * 0.001
-    return out
-
-
-def cad_to_gltf_normals(normals_cad: np.ndarray) -> np.ndarray:
-    """Convert unit normals from CAD Z-up ``(nx, ny, nz)`` to glTF Y-up ``(nx, nz, -ny)``."""
-    norms = np.asarray(normals_cad, dtype=np.float64)
-    if norms.ndim != 2 or norms.shape[1] != 3:
-        raise ValueError(f"Expected (N, 3) normals array, got shape {norms.shape}")
-    out = np.empty_like(norms, dtype=np.float64)
-    out[:, 0] = norms[:, 0]
-    out[:, 1] = norms[:, 2]
-    out[:, 2] = -norms[:, 1]
-    lengths = np.linalg.norm(out, axis=1, keepdims=True)
-    safe = np.where(lengths > 1e-12, lengths, 1.0)
-    out = out / safe
-    # Fallback zero normals to +Y up so glTF normals remain strictly unit-length
-    zero_mask = (lengths[:, 0] <= 1e-12)
-    if np.any(zero_mask):
-        out[zero_mask] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    return out
-
-
-def gltf_to_cad_points(points_gltf_m: np.ndarray) -> np.ndarray:
-    """Inverse transform: glTF Y-up meters ``(X, Y, Z)`` -> CAD Z-up mm ``(X, -Z, Y) * 1000``."""
-    pts = np.asarray(points_gltf_m, dtype=np.float64)
-    if pts.ndim != 2 or pts.shape[1] != 3:
-        raise ValueError(f"Expected (N, 3) points array, got shape {pts.shape}")
-    out = np.empty_like(pts, dtype=np.float64)
-    out[:, 0] = pts[:, 0] * 1000.0
-    out[:, 1] = -pts[:, 2] * 1000.0
-    out[:, 2] = pts[:, 1] * 1000.0
-    return out
 
 
 def _hex_to_rgba_float(color_hex: str) -> tuple[float, float, float, float]:
@@ -606,111 +554,6 @@ def read_glb_extras(glb_path: Path) -> GlbAssetExtras:
     return GlbAssetExtras.model_validate(asset["extras"])
 
 
-def _load_3mf_trimesh(path: Path, *, process: bool = True) -> trimesh.Trimesh:
-    """Load a ``.3mf`` file via native C++ ``lib3mf`` into a ``trimesh.Trimesh`` (mm)."""
-    wrapper = lib3mf.get_wrapper()
-    model = wrapper.CreateModel()
-    reader = model.QueryReader("3mf")
-    reader.ReadFromFile(str(path))
-
-    unit = model.GetUnit()
-    unit_scale = {
-        lib3mf.ModelUnit.MicroMeter: 0.001,
-        lib3mf.ModelUnit.MilliMeter: 1.0,
-        lib3mf.ModelUnit.CentiMeter: 10.0,
-        lib3mf.ModelUnit.Inch: 25.4,
-        lib3mf.ModelUnit.Foot: 304.8,
-        lib3mf.ModelUnit.Meter: 1000.0,
-    }.get(unit, 1.0)
-
-    all_verts: list[np.ndarray] = []
-    all_tris: list[np.ndarray] = []
-    v_off = 0
-
-    def _mat_to_4x4(mat: Any) -> np.ndarray:
-        m = np.eye(4, dtype=np.float64)
-        for r in range(4):
-            for c in range(3):
-                m[r, c] = float(mat.Fields[r][c])
-        return m
-
-    def _collect_obj(obj: Any, parent_m4: np.ndarray | None = None) -> None:
-        nonlocal v_off
-        if obj.IsMeshObject():
-            mo = model.GetMeshObjectByID(obj.GetResourceID())
-            verts_raw = mo.GetVertices()
-            tris_raw = mo.GetTriangleIndices()
-            if not verts_raw or not tris_raw:
-                return
-            pts = np.array(
-                [[v.Coordinates[0], v.Coordinates[1], v.Coordinates[2]] for v in verts_raw],
-                dtype=np.float64,
-            )
-            flip_winding = False
-            if parent_m4 is not None:
-                pts = pts @ parent_m4[:3, :3] + parent_m4[3, :3]
-                if float(np.linalg.det(parent_m4[:3, :3])) < 0.0:
-                    flip_winding = True
-            if unit_scale != 1.0:
-                pts = pts * unit_scale
-            tri_rows = [
-                [t.Indices[0], t.Indices[2], t.Indices[1]]
-                if flip_winding
-                else [t.Indices[0], t.Indices[1], t.Indices[2]]
-                for t in tris_raw
-            ]
-            tris = np.array(tri_rows, dtype=np.int64) + v_off
-            all_verts.append(pts)
-            all_tris.append(tris)
-            v_off += len(pts)
-        elif obj.IsComponentsObject():
-            co = model.GetComponentsObjectByID(obj.GetResourceID())
-            for i in range(co.GetComponentCount()):
-                comp = co.GetComponent(i)
-                child = comp.GetObjectResource()
-                cm = _mat_to_4x4(comp.GetTransform()) if comp.HasTransform() else None
-                if parent_m4 is not None and cm is not None:
-                    combined: np.ndarray | None = cm @ parent_m4
-                else:
-                    combined = cm if cm is not None else parent_m4
-                _collect_obj(child, combined)
-
-    it = model.GetBuildItems()
-    while it.MoveNext():
-        bi = it.GetCurrent()
-        obj = bi.GetObjectResource()
-        m4 = _mat_to_4x4(bi.GetObjectTransform()) if bi.HasObjectTransform() else None
-        _collect_obj(obj, m4)
-
-    if not all_verts:
-        mo_it = model.GetMeshObjects()
-        while mo_it.MoveNext():
-            _collect_obj(mo_it.GetCurrent(), None)
-
-    if not all_verts or not all_tris:
-        raise ValueError(f"3MF archive contains no mesh geometry: {path}")
-
-    return trimesh.Trimesh(
-        vertices=np.vstack(all_verts),
-        faces=np.vstack(all_tris),
-        process=process,
-    )
-
-
-def load_mesh_file(path: Path | str, *, process: bool = True) -> trimesh.Trimesh:
-    """Load ``.3mf`` (via ``lib3mf``), ``.stl``, ``.glb``, or ``.obj`` into ``trimesh.Trimesh``."""
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Mesh file not found: {p}")
-    if p.suffix.lower() == ".3mf":
-        return _load_3mf_trimesh(p, process=process)
-    loaded = trimesh.load(str(p), force="mesh", process=process)
-    mesh = loaded.to_mesh() if isinstance(loaded, trimesh.Scene) else loaded
-    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
-        raise ValueError(f"Mesh file contains no valid triangle geometry: {p}")
-    return mesh
-
-
 def normalize_glb(
     source: Path | trimesh.Trimesh | tuple[np.ndarray, np.ndarray],
     out_path: Path,
@@ -803,91 +646,6 @@ def normalize_glb(
         vertex_colors=vertex_colors,
     )
     return extras
-
-
-def _inject_bambu_3mf_metadata(
-    threemf_path: Path,
-    part_names: list[str],
-    part_slots: list[int],
-    profile: CalibrationProfile,
-) -> None:
-    """Inject Bambu Studio ``Metadata/model_settings.config`` & ``project_settings.config``."""
-    with zipfile.ZipFile(threemf_path, "r") as zin:
-        entries = {name: zin.read(name) for name in zin.namelist()}
-
-    model_xml = entries.get("3D/3dmodel.model")
-    if model_xml is None:
-        return
-
-    root = ET.fromstring(model_xml)
-    ns = {"m": "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"}
-    build_items = root.findall(".//m:build/m:item", ns)
-    object_ids = [item.attrib["objectid"] for item in build_items if "objectid" in item.attrib]
-    if not object_ids:
-        mesh_objects = [
-            obj.attrib["id"]
-            for obj in root.findall(".//m:resources/m:object", ns)
-            if obj.find("m:mesh", ns) is not None and "id" in obj.attrib
-        ]
-        object_ids = mesh_objects
-
-    # Build Metadata/model_settings.config
-    cfg_root = ET.Element("config")
-    for idx, obj_id in enumerate(object_ids):
-        name = part_names[idx] if idx < len(part_names) else f"part_{idx}"
-        slot = part_slots[idx] if idx < len(part_slots) else 1
-        obj_el = ET.SubElement(cfg_root, "object", {"id": str(obj_id)})
-        ET.SubElement(obj_el, "metadata", {"key": "name", "value": name})
-        ET.SubElement(obj_el, "metadata", {"key": "extruder", "value": str(slot)})
-        part_el = ET.SubElement(
-            obj_el, "part", {"id": str(obj_id), "subtype": "normal_part"}
-        )
-        ET.SubElement(part_el, "metadata", {"key": "name", "value": name})
-        ET.SubElement(part_el, "metadata", {"key": "extruder", "value": str(slot)})
-
-    plate_el = ET.SubElement(cfg_root, "plate")
-    ET.SubElement(plate_el, "metadata", {"key": "plater_id", "value": "1"})
-    ET.SubElement(plate_el, "metadata", {"key": "plater_name", "value": "plate_1"})
-    for idx, obj_id in enumerate(object_ids):
-        inst_el = ET.SubElement(plate_el, "model_instance")
-        ET.SubElement(inst_el, "metadata", {"key": "object_id", "value": str(obj_id)})
-        ET.SubElement(inst_el, "metadata", {"key": "instance_id", "value": str(idx)})
-
-    ET.indent(cfg_root, space="  ")
-    model_settings_bytes = (
-        b'<?xml version="1.0" encoding="UTF-8"?>\n'
-        + ET.tostring(cfg_root, encoding="utf-8")
-    )
-
-    # Build Metadata/project_settings.config (P2S frozen defaults)
-    slot_types: list[str] = []
-    slot_colors: list[str] = []
-    for slot_cfg in sorted(profile.ams_slots, key=lambda s: s.slot):
-        mat_label = "PETG-CF" if "petg" in slot_cfg.material_id.lower() else "PLA"
-        slot_types.append(mat_label)
-        slot_colors.append(slot_cfg.color_hex)
-
-    project_settings = {
-        "printer_model": profile.printer_model,
-        "nozzle_diameter": [f"{profile.nozzle_diameter_mm:.1f}"],
-        "curr_bed_type": "Textured PEI Plate",
-        "xy_hole_compensation": f"{profile.xy_hole_compensation_mm:.2f}",
-        "xy_contour_compensation": f"{profile.xy_contour_compensation_mm:.2f}",
-        "elefant_foot_compensation": f"{profile.elefant_foot_compensation_mm:.2f}",
-        "sparse_infill_pattern": profile.default_infill_pattern,
-        "sparse_infill_density": f"{profile.default_infill_density_pct}%",
-        "flush_multiplier": f"{profile.flush_multiplier:.2f}",
-        "filament_type": slot_types or ["PLA"],
-        "filament_colour": slot_colors or ["#F4D03F"],
-    }
-    project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
-
-    entries["Metadata/model_settings.config"] = model_settings_bytes
-    entries["Metadata/project_settings.config"] = project_settings_bytes
-
-    with zipfile.ZipFile(threemf_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for name, data in entries.items():
-            zout.writestr(name, data)
 
 
 def export_iteration_artifacts(

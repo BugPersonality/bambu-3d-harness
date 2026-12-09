@@ -10,13 +10,8 @@ Provides:
 
 from __future__ import annotations
 
-import fcntl
-import hashlib
-import os
 import re
-import tempfile
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -24,6 +19,7 @@ from typing import Any, Final
 from pydantic import Field
 
 from harness.config import (
+    VERSION_RE,
     IterationFiles,
     PrintFiles,
     ProjectFiles,
@@ -49,10 +45,20 @@ from harness.contracts import (
     VersionTag,
     utc_now,
 )
+from harness.io_atomic import (
+    append_jsonl_flocked,
+    atomic_write_text,
+    flock_directory,
+    sha256_bytes,
+    sha256_file,
+)
 from harness.memory.design_compile import compile_design_log, verify_design_active_sync
 
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$")
-_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v(\d{3})$")
+_VERSION_RE: Final[re.Pattern[str]] = VERSION_RE
+_flock_directory = flock_directory
+_atomic_write_text = atomic_write_text
+_append_jsonl_flocked = append_jsonl_flocked
 
 
 class ProjectError(ValueError):
@@ -93,20 +99,6 @@ class ProjectSnapshot(HarnessModel):
     staged_prints: list[StagedPrintTicket] = Field(default_factory=list)
 
 
-def sha256_bytes(data: bytes) -> str:
-    """Return lowercase SHA-256 hex digest of ``data``."""
-    return hashlib.sha256(data).hexdigest()
-
-
-def sha256_file(path: Path) -> str:
-    """Return lowercase SHA-256 hex digest of a file on disk."""
-    digest = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(65536):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def normalize_slug(slug: str) -> str:
     """Validate and normalize a project slug (lowercase ASCII letters, digits, hyphens)."""
     cleaned = re.sub(r"[^a-z0-9-]+", "-", slug.strip().lower()).strip("-")
@@ -118,50 +110,6 @@ def normalize_slug(slug: str) -> str:
     if ".." in slug or "/" in slug or "\\" in slug:
         raise ProjectError(f"Project slug must not contain path separators or traversal: {slug!r}")
     return cleaned
-
-
-@contextmanager
-def _flock_directory(directory: Path) -> Iterator[None]:
-    """Acquire an exclusive advisory ``fcntl.flock`` lock on a directory fd."""
-    fd = os.open(str(directory), os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Atomically write UTF-8 text via sibling temporary file + fsync + os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def _append_jsonl_flocked(path: Path, json_line: str) -> None:
-    """Append one JSON line serialized with exclusive ``fcntl.flock`` + fsync."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        try:
-            fh.seek(0, os.SEEK_END)
-            fh.write(json_line + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        finally:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def resolve_project_dir(
@@ -200,6 +148,33 @@ def load_project_state(project_dir: Path) -> ProjectState:
     return ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
 
 
+def _assert_lock_immutability(existing: ProjectState, state: ProjectState) -> None:
+    """Reject removing/altering existing ``LockedItem`` entries or reverting locked iterations."""
+    new_locks_by_key = {(item.kind, item.target): item for item in state.locked}
+    for old_lock in existing.locked:
+        key = (old_lock.kind, old_lock.target)
+        candidate = new_locks_by_key.get(key)
+        if candidate is None:
+            raise ProjectError(
+                f"Cannot remove existing lock on {old_lock.kind} {old_lock.target!r}; "
+                "locks are immutable (allocate a new iteration via next_iteration())."
+            )
+        if (
+            candidate.rel_path != old_lock.rel_path
+            or candidate.artifact_sha256 != old_lock.artifact_sha256
+        ):
+            raise ProjectError(
+                f"Cannot modify existing lock metadata on {old_lock.kind} {old_lock.target!r}."
+            )
+
+    new_iters_by_ver = {ref.version: ref for ref in state.iterations}
+    for old_ref in existing.iterations:
+        if old_ref.is_locked:
+            new_ref = new_iters_by_ver.get(old_ref.version)
+            if new_ref is None or not new_ref.is_locked:
+                raise ProjectError(f"Cannot unlock or delete locked iteration {old_ref.version!r}.")
+
+
 def save_project_state(project_dir: Path, state: ProjectState) -> ProjectState:
     """Atomically persist ``state.json`` under an exclusive project directory lock.
 
@@ -207,40 +182,28 @@ def save_project_state(project_dir: Path, state: ProjectState) -> ProjectState:
     ``LockedItem`` or flip a locked ``IterationRef.is_locked`` from ``True`` to ``False``.
     """
     state_path = project_dir / ProjectFiles.STATE
-    with _flock_directory(project_dir):
+    with flock_directory(project_dir):
         if state_path.is_file():
             existing = ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
-            new_locks_by_key = {
-                (item.kind, item.target): item for item in state.locked
-            }
-            for old_lock in existing.locked:
-                key = (old_lock.kind, old_lock.target)
-                candidate = new_locks_by_key.get(key)
-                if candidate is None:
-                    raise ProjectError(
-                        f"Cannot remove existing lock on {old_lock.kind} {old_lock.target!r}; "
-                        "locks are immutable (allocate a new iteration via next_iteration())."
-                    )
-                if (
-                    candidate.rel_path != old_lock.rel_path
-                    or candidate.artifact_sha256 != old_lock.artifact_sha256
-                ):
-                    raise ProjectError(
-                        f"Cannot modify existing lock metadata on {old_lock.kind} "
-                        f"{old_lock.target!r}."
-                    )
-
-            new_iters_by_ver = {ref.version: ref for ref in state.iterations}
-            for old_ref in existing.iterations:
-                if old_ref.is_locked:
-                    new_ref = new_iters_by_ver.get(old_ref.version)
-                    if new_ref is None or not new_ref.is_locked:
-                        raise ProjectError(
-                            f"Cannot unlock or delete locked iteration {old_ref.version!r}."
-                        )
+            _assert_lock_immutability(existing, state)
 
         updated = state.model_copy(update={"updated_at": utc_now()})
-        _atomic_write_text(state_path, updated.model_dump_json(indent=2) + "\n")
+        atomic_write_text(state_path, updated.model_dump_json(indent=2) + "\n")
+    return updated
+
+
+def update_project_state(
+    project_dir: Path,
+    mutator: Callable[[ProjectState], ProjectState],
+) -> ProjectState:
+    """Atomically load, transform, lock-verify, and persist ``state.json`` under flock."""
+    state_path = project_dir / ProjectFiles.STATE
+    with flock_directory(project_dir):
+        existing = load_project_state(project_dir)
+        candidate = mutator(existing)
+        _assert_lock_immutability(existing, candidate)
+        updated = candidate.model_copy(update={"updated_at": utc_now()})
+        atomic_write_text(state_path, updated.model_dump_json(indent=2) + "\n")
     return updated
 
 
@@ -786,4 +749,5 @@ __all__ = [
     "set_project_phase",
     "sha256_bytes",
     "sha256_file",
+    "update_project_state",
 ]

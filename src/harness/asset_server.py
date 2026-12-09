@@ -31,7 +31,11 @@ from pydantic import ValidationError
 
 from harness.cad_lib.profiles import load_calibration_profile
 from harness.config import (
+    ENV_BAMBU_STUDIO_APP,
+    STAGED_AMS_DRY_FILENAME,
+    STUDIO_HTML_HARD_CAP_BYTES,
     STUDIO_LOOPBACK_HOST,
+    VERSION_RE,
     IterationFiles,
     PrintFiles,
     ProjectFiles,
@@ -48,6 +52,7 @@ from harness.contracts import (
     SlicerQAReport,
     StagedAmsDryTicket,
     StagedPrintTicket,
+    StudioStatePayload,
 )
 from harness.project import (
     list_projects,
@@ -89,7 +94,7 @@ ASSET_MIME_TYPES: Final[dict[str, str]] = {
 }
 
 _PROJECT_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
-_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"^v\d{3}$")
+_VERSION_RE: Final[re.Pattern[str]] = VERSION_RE
 _ALLOWED_ORIGIN_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"^https?://127\.0\.0\.1(?::\d{1,5})?$"),
     re.compile(r"^https?://localhost(?::\d{1,5})?$"),
@@ -114,8 +119,8 @@ _RAW_FORBIDDEN_TOKENS: Final[tuple[str, ...]] = (
     "%255c",
 )
 _STREAM_CHUNK_BYTES: Final[int] = 65536
-_MAX_STUDIO_HTML_BYTES: Final[int] = 10 * 1024 * 1024
-_STAGED_AMS_DRY_FILENAME: Final[str] = "staged_ams_dry.json"
+_MAX_STUDIO_HTML_BYTES: Final[int] = STUDIO_HTML_HARD_CAP_BYTES
+_STAGED_AMS_DRY_FILENAME: Final[str] = STAGED_AMS_DRY_FILENAME
 
 
 class AssetSecurityError(PermissionError):
@@ -264,7 +269,7 @@ def resolve_safe_project_artifact(
 
 def is_bambu_studio_available() -> bool:
     """Return True if Bambu Studio app or CLI binary is present on this host."""
-    override_app = os.environ.get("HARNESS_BAMBU_STUDIO_APP")
+    override_app = os.environ.get(ENV_BAMBU_STUDIO_APP)
     if override_app:
         return Path(override_app).expanduser().exists()
     if Path("/Applications/BambuStudio.app").exists():
@@ -563,26 +568,29 @@ def build_studio_state_payload(
         else "phase0_offline"
     )
 
-    return {
-        "asset_base_url": asset_base_url.rstrip("/"),
-        "projects": project_entries,
-        "active_project_id": selected_project_id,
-        "active_iteration": active_iteration,
-        "prev_iteration": prev_iteration,
-        "state": state_dict,
-        "artifacts": artifacts,
-        "qa_geometry": qa_geometry,
-        "qa_slice": qa_slice,
-        "review": review,
-        "decisions": decisions,
-        "feedback_pins": feedback_pins,
-        "staged_print": staged_print,
-        "staged_ams_dry": staged_ams_dict,
-        "telemetry": telemetry_dict,
-        "calibration": calibration_dict,
-        "bambu_studio_available": bambu_avail,
-        "studio_mode": studio_mode,
-    }
+    payload = StudioStatePayload.model_validate(
+        {
+            "asset_base_url": asset_base_url.rstrip("/"),
+            "projects": project_entries,
+            "active_project_id": selected_project_id,
+            "active_iteration": active_iteration,
+            "prev_iteration": prev_iteration,
+            "state": state_dict,
+            "artifacts": artifacts,
+            "qa_geometry": qa_geometry,
+            "qa_slice": qa_slice,
+            "review": review,
+            "decisions": decisions,
+            "feedback_pins": feedback_pins,
+            "staged_print": staged_print,
+            "staged_ams_dry": staged_ams_dict,
+            "telemetry": telemetry_dict,
+            "calibration": calibration_dict,
+            "bambu_studio_available": bambu_avail,
+            "studio_mode": studio_mode,
+        }
+    )
+    return payload.model_dump(mode="json")
 
 
 StudioStateProvider = Callable[[str | None, str | None, str], dict[str, Any]]

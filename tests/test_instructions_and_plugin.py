@@ -604,7 +604,7 @@ def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str
         "uv run harness project list",
     ],
 )
-def test_pre_tool_guard_allows_safe_commands_and_malformed_json(safe_cmd: str) -> None:
+def test_pre_tool_guard_allows_safe_commands(safe_cmd: str) -> None:
     res = _invoke_hook(
         {
             "hookEventName": "PreToolUse",
@@ -618,6 +618,8 @@ def test_pre_tool_guard_allows_safe_commands_and_malformed_json(safe_cmd: str) -
     )
     assert res["decision"] == "allow", f"Safe command unexpectedly denied: {safe_cmd!r} -> {res}"
 
+
+def test_pre_tool_guard_blocks_gemini_config_write_and_handles_malformed_json() -> None:
     # Direct write to ~/.gemini/config/config.json via write_file is denied
     res_cfg = _invoke_hook(
         {

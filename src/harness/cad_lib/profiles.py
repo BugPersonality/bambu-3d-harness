@@ -6,7 +6,6 @@ DfAM thresholds, and AMS 2 Pro material compatibility rules.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from pathlib import Path
 
 from harness.config import (
@@ -18,7 +17,6 @@ from harness.config import (
     BUILD_VOLUME_MM,
     CANTILEVER_MAX_MM,
     CUTTER_EXCLUSION_ZONE_MM,
-    INCOMPATIBLE_MONOLITHIC_PAIRS,
     MESH_DEFLECTION_MM,
     NOZZLE_DIAMETER_MM,
     OVERHANG_PETG_CF_SAFE_DEG,
@@ -39,6 +37,8 @@ from harness.contracts import (
     FitClass,
     MaterialCalibration,
     MaterialId,
+    has_incompatible_monolithic_materials,
+    normalize_material_id,
 )
 
 
@@ -132,21 +132,6 @@ def load_calibration_profile(
     return default_calibration_profile()
 
 
-def normalize_material_id(material: str | MaterialId) -> str:
-    """Normalize a material identifier string (e.g., ``'PLA Basic'`` -> ``'pla_basic'``)."""
-    raw = str(material).strip().lower().replace("-", "_").replace(" ", "_")
-    aliases = {
-        "pla": str(MaterialId.PLA_BASIC),
-        "pla_basic": str(MaterialId.PLA_BASIC),
-        "pla+": str(MaterialId.PLA_PLUS),
-        "pla_plus": str(MaterialId.PLA_PLUS),
-        "petg_cf": str(MaterialId.PETG_CF),
-        "petgcf": str(MaterialId.PETG_CF),
-        "tpu": str(MaterialId.TPU),
-    }
-    return aliases.get(raw, raw)
-
-
 def get_material_calibration(
     material: str | MaterialId = MaterialId.PLA_BASIC,
     *,
@@ -231,19 +216,6 @@ def get_ams_slot_config(
         if slot_cfg.slot == slot:
             return slot_cfg
     raise KeyError(f"AMS slot {slot} not configured in calibration profile")
-
-
-def has_incompatible_monolithic_materials(materials: Sequence[str | MaterialId]) -> bool:
-    """Return True if ``materials`` mixes incompatible polymers (e.g. PLA + PETG-CF)."""
-    normalized = {normalize_material_id(m) for m in materials if str(m).strip()}
-    raw_lower = {str(m).strip().lower() for m in materials if str(m).strip()}
-    tokens = normalized | raw_lower
-    for pair in INCOMPATIBLE_MONOLITHIC_PAIRS:
-        if pair.issubset(tokens):
-            return True
-    has_pla = any("pla" in t for t in tokens)
-    has_petg = any("petg" in t for t in tokens)
-    return has_pla and has_petg
 
 
 __all__ = [

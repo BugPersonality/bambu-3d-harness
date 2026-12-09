@@ -8,18 +8,16 @@ staleness verification without spending LLM tokens.
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
-import os
 import re
-import tempfile
 from pathlib import Path
 from typing import Final
 
 from pydantic import Field
 
 from harness.config import ProjectFiles
-from harness.contracts import HarnessModel, ProjectState, Sha256Hex, utc_now
+from harness.contracts import HarnessModel, Sha256Hex
+from harness.io_atomic import atomic_write_text, flock_directory
 
 _HEADING_RE: Final[re.Pattern[str]] = re.compile(
     r"^#{2,3}\s+(?:\[(?P<id_br>DL-\d+)\]|(?P<id_plain>DL-\d+))(?:\s*[:\-–—]?\s*(?P<rest>.*))?$"
@@ -382,43 +380,19 @@ def compile_design_log(
 
     active_path = project_dir / ProjectFiles.DESIGN_ACTIVE
     if write:
+        with flock_directory(project_dir):
+            atomic_write_text(active_path, result.markdown)
         state_path = project_dir / ProjectFiles.STATE
-        dir_fd = os.open(str(project_dir), os.O_RDONLY)
-        try:
-            fcntl.flock(dir_fd, fcntl.LOCK_EX)
-            try:
-                _atomic_write_text(active_path, result.markdown)
-                if update_state and state_path.is_file():
-                    state = ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
-                    updated = state.model_copy(
-                        update={
-                            "design_active_source_hash": exact_hash,
-                            "updated_at": utc_now(),
-                        }
-                    )
-                    _atomic_write_text(state_path, updated.model_dump_json(indent=2) + "\n")
-            finally:
-                fcntl.flock(dir_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(dir_fd)
+        if update_state and state_path.is_file():
+            from harness.project import update_project_state
+
+            update_project_state(
+                project_dir,
+                lambda st: st.model_copy(update={"design_active_source_hash": exact_hash}),
+            )
         result = result.model_copy(update={"output_path": str(active_path)})
 
     return result
-
-
-def _atomic_write_text(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
 
 
 __all__ = [

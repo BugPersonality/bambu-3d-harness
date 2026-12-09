@@ -22,6 +22,7 @@ import socket
 import ssl
 import subprocess
 import threading
+import urllib.parse
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -80,12 +81,12 @@ _HMS_KNOWN_MESSAGES: Final[dict[str, str]] = {
 }
 
 _EMMC_PROBE_CANDIDATES: Final[tuple[str, ...]] = ("/cache", "/model", "/")
-_RTSP_CREDS_RE: Final[re.Pattern[str]] = re.compile(r"(rtsps?://[^:/@]+:)([^@]+)(@)")
+_URL_CREDS_RE: Final[re.Pattern[str]] = re.compile(r"((?:rtsps?|https?)://[^:/@]+:)([^@]+)(@)")
 
 
 def redact_secrets(text: str, *, secrets: Sequence[str] = ()) -> str:
-    """Redact RTSPS URL passwords and any explicitly supplied secret tokens from ``text``."""
-    cleaned = _RTSP_CREDS_RE.sub(r"\1***\3", text)
+    """Redact RTSPS/HTTP URL passwords and explicitly supplied secret tokens from ``text``."""
+    cleaned = _URL_CREDS_RE.sub(r"\1***\3", text)
     for secret in secrets:
         if secret:
             cleaned = cleaned.replace(secret, "***")
@@ -1156,8 +1157,18 @@ class BambuP2SLanAdapter(PrinterAdapter):
 
         with self._camera_lock:
             if creds.go2rtc_frame_url:
-                resp = httpx.get(creds.go2rtc_frame_url, timeout=self._timeout_s)
-                resp.raise_for_status()
+                parsed_go2rtc = urllib.parse.urlsplit(creds.go2rtc_frame_url)
+                secret_tokens = [creds.access_code, creds.go2rtc_frame_url]
+                if parsed_go2rtc.password:
+                    secret_tokens.append(parsed_go2rtc.password)
+                if parsed_go2rtc.query:
+                    secret_tokens.append(parsed_go2rtc.query)
+                try:
+                    resp = httpx.get(creds.go2rtc_frame_url, timeout=self._timeout_s)
+                    resp.raise_for_status()
+                except Exception as exc:
+                    safe_err = redact_secrets(str(exc), secrets=secret_tokens)
+                    raise RuntimeError(f"go2rtc bed snapshot failed: {safe_err}") from None
                 output_path.write_bytes(resp.content)
                 return output_path
 
@@ -1346,7 +1357,7 @@ class MockP2SAdapter(PrinterAdapter):
                         "tag_uid": None,
                     }
                 )
-                if tray.is_pla_or_tpu()
+                if tray.is_low_temp_meltable()
                 else tray
                 for tray in self._telemetry.ams_trays
             ]

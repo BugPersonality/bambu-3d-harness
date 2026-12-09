@@ -18,28 +18,25 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
-from harness.config import IterationFiles, ProjectFiles, get_bambu_studio_cli_path
+from harness.config import IterationFiles, get_bambu_studio_cli_path
 from harness.contracts import (
     CriticReviewRecord,
     GeometryQAReport,
     LedgerEntry,
+    ProjectState,
     ReviewVerdict,
     SafetyGateResult,
     SlicerQAReport,
-    utc_now,
 )
 from harness.guards.lock_guard import assert_path_unlocked
+from harness.io_atomic import atomic_write_text, sha256_bytes, sha256_file, validate_png_bytes
 from harness.project import (
-    _atomic_write_text,
-    _flock_directory,
     append_ledger,
     get_iteration_dir,
     load_project_state,
-    sha256_bytes,
-    sha256_file,
+    update_project_state,
 )
 
 
@@ -56,18 +53,9 @@ def _is_valid_png(path: Path) -> bool:
     if not path.is_file() or path.suffix.lower() != ".png":
         return False
     try:
-        with Image.open(path) as img:
-            if img.format != "PNG":
-                return False
-            width, height = img.size
-            if width <= 0 or height <= 0:
-                return False
-            img.verify()
-        # Re-open and load pixel data to catch truncated IDAT streams
-        with Image.open(path) as img_load:
-            img_load.load()
+        validate_png_bytes(path.read_bytes())
         return True
-    except (OSError, UnidentifiedImageError, ValueError, SyntaxError):
+    except (OSError, ValueError):
         return False
 
 
@@ -410,9 +398,9 @@ def log_review(
         )
         raise ReviewGuardError(gate.reasons)
 
-    _atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
+    atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
 
-    # Update IterationRef summary inside state.json atomically
+    # Update IterationRef summary inside state.json atomically (preserving lock immutability)
     geom_ok: bool | None = None
     slice_ok: bool | None = None
     geom_path = iter_dir / IterationFiles.QA_GEOMETRY
@@ -433,32 +421,23 @@ def log_review(
         except (OSError, ValidationError, ValueError):
             slice_ok = None
 
-    with _flock_directory(resolved_project):
-        current_state = load_project_state(resolved_project)
-        updated_iters = []
-        for ref in current_state.iterations:
-            if ref.version == record.iteration:
-                updated_iters.append(
-                    ref.model_copy(
-                        update={
-                            "review_verdict": record.verdict,
-                            "qa_geometry_ok": (
-                                geom_ok if geom_ok is not None else ref.qa_geometry_ok
-                            ),
-                            "qa_slice_ok": slice_ok if slice_ok is not None else ref.qa_slice_ok,
-                            "model_sha256": record.evidence.model_sha256 or ref.model_sha256,
-                        }
-                    )
-                )
-            else:
-                updated_iters.append(ref)
-        updated_state = current_state.model_copy(
-            update={"iterations": updated_iters, "updated_at": utc_now()}
-        )
-        _atomic_write_text(
-            resolved_project / ProjectFiles.STATE,
-            updated_state.model_dump_json(indent=2) + "\n",
-        )
+    def _apply_review_to_state(current_state: ProjectState) -> ProjectState:
+        updated_iters = [
+            ref.model_copy(
+                update={
+                    "review_verdict": record.verdict,
+                    "qa_geometry_ok": geom_ok if geom_ok is not None else ref.qa_geometry_ok,
+                    "qa_slice_ok": slice_ok if slice_ok is not None else ref.qa_slice_ok,
+                    "model_sha256": record.evidence.model_sha256 or ref.model_sha256,
+                }
+            )
+            if ref.version == record.iteration
+            else ref
+            for ref in current_state.iterations
+        ]
+        return current_state.model_copy(update={"iterations": updated_iters})
+
+    update_project_state(resolved_project, _apply_review_to_state)
 
     ledger_status = "ok" if record.verdict is ReviewVerdict.PASS else (
         "warn" if record.verdict is ReviewVerdict.CONCERNS else "fail"

@@ -418,7 +418,6 @@ export interface CameraCommand {
 export interface LoadedModelData {
   format: "glb" | "stl" | "3mf";
   geometry: THREE.BufferGeometry;
-  geometries?: Array<{ geometry: THREE.BufferGeometry; colorHex?: string }>;
   extras: GlbAssetExtras | null;
   brepFaces: BRepFaceMeta[];
   scale: number;

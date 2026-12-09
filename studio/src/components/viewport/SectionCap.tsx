@@ -1,32 +1,47 @@
 import { useMemo } from "react";
 import * as THREE from "three";
-import type { Vec3 } from "../../types/studio";
+import type { SectionState, Vec3 } from "../../types/studio";
+import { computeSectionPlaneCoeffs } from "../../lib/coords";
 
 interface SectionCapProps {
   geometry: THREE.BufferGeometry;
   scale: number;
   rotation: Vec3;
   clippingPlane: THREE.Plane | null;
+  section?: SectionState | null;
   capColor?: string;
   capSize?: number;
 }
 
 /**
- * Custom ~55-LOC R3F v9 two-pass stencil solid cross-section cap (zero third-party wrapper).
+ * Custom R3F v9 two-pass stencil solid cross-section cap (zero third-party wrapper).
  * Requires `<Canvas gl={{ stencil: true, localClippingEnabled: true }}>`.
  *
  * Pass 1 (BackSide):  IncrementWrap stencil buffer on clipped back faces.
  * Pass 2 (FrontSide): DecrementWrap stencil buffer on clipped front faces.
  * Pass 3 (Cap Plane): Draw solid cross-section only where stencil != 0, then clear to 0.
+ *
+ * Keeps a stable `clippingPlanes` array reference when `clippingPlane` is mutated in place,
+ * while recomputing only the lightweight cap plane transform from `section`.
  */
 export function SectionCap({
   geometry,
   scale,
   rotation,
   clippingPlane,
+  section = null,
   capColor = "#38BDF8",
   capSize = 640,
 }: SectionCapProps) {
+  const clippingPlanes = useMemo(
+    () => (clippingPlane ? [clippingPlane] : []),
+    [clippingPlane]
+  );
+
+  const sectionAxis = section?.axis ?? "none";
+  const sectionOffsetMm = section?.offsetMm ?? 0;
+  const sectionInvert = section?.invert ?? false;
+
   const { planePos, planeQuat } = useMemo(() => {
     if (!clippingPlane) {
       return {
@@ -34,15 +49,28 @@ export function SectionCap({
         planeQuat: new THREE.Quaternion(),
       };
     }
+
+    const coeffs = computeSectionPlaneCoeffs({
+      axis: sectionAxis,
+      offsetMm: sectionOffsetMm,
+      invert: sectionInvert,
+    });
+    const activePlane = coeffs
+      ? new THREE.Plane(
+          new THREE.Vector3(coeffs.normal[0], coeffs.normal[1], coeffs.normal[2]),
+          coeffs.constant
+        )
+      : clippingPlane;
+
     // Project the P2S build-volume center (0, 128, 0) onto the clipping plane so
     // vertical X/Y sections cover the entire 0..256 mm build height with margin.
-    const pos = clippingPlane.projectPoint(new THREE.Vector3(0, 128, 0), new THREE.Vector3());
+    const pos = activePlane.projectPoint(new THREE.Vector3(0, 128, 0), new THREE.Vector3());
     const quat = new THREE.Quaternion().setFromUnitVectors(
       new THREE.Vector3(0, 0, 1),
-      clippingPlane.normal.clone().normalize()
+      activePlane.normal.clone().normalize()
     );
     return { planePos: pos, planeQuat: quat };
-  }, [clippingPlane]);
+  }, [clippingPlane, sectionAxis, sectionOffsetMm, sectionInvert]);
 
   if (!clippingPlane) return null;
 
@@ -65,7 +93,7 @@ export function SectionCap({
           stencilFail={THREE.IncrementWrapStencilOp}
           stencilZFail={THREE.IncrementWrapStencilOp}
           stencilZPass={THREE.IncrementWrapStencilOp}
-          clippingPlanes={[clippingPlane]}
+          clippingPlanes={clippingPlanes}
         />
       </mesh>
 
@@ -86,7 +114,7 @@ export function SectionCap({
           stencilFail={THREE.DecrementWrapStencilOp}
           stencilZFail={THREE.DecrementWrapStencilOp}
           stencilZPass={THREE.DecrementWrapStencilOp}
-          clippingPlanes={[clippingPlane]}
+          clippingPlanes={clippingPlanes}
         />
       </mesh>
 

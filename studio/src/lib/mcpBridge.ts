@@ -22,27 +22,44 @@ export interface StandaloneQueryConfig {
   glbUrl: string | null;
 }
 
-export function parseQueryConfig(): StandaloneQueryConfig {
-  const params = new URLSearchParams(window.location.search);
+const VALID_RENDER_PACK_VIEWS: readonly RenderPackView[] = [
+  "iso",
+  "front",
+  "top",
+  "right",
+  "section_x",
+  "section_y",
+  "overhang",
+];
+
+const DISCONNECTED_CAPABILITIES: HostCapabilitiesSummary = {
+  connected: false,
+  standalone: true,
+  canCallServerTool: false,
+  canMessage: false,
+  canUpdateModelContext: false,
+  canOpenLinks: false,
+};
+
+export function parseQueryConfig(search?: string, locationOrigin?: string): StandaloneQueryConfig {
+  const rawSearch =
+    search ?? (typeof window !== "undefined" ? window.location.search : "");
+  const params = new URLSearchParams(rawSearch);
   const rawMode = params.get("mode");
   const mode = rawMode === "render-pack" ? "render-pack" : "studio";
 
   let assetBase = (params.get("assetBase") ?? "").replace(/\/+$/, "");
-  if (!assetBase && window.location.protocol.startsWith("http")) {
-    assetBase = window.location.origin.replace(/\/+$/, "");
+  if (!assetBase) {
+    const origin =
+      locationOrigin ??
+      (typeof window !== "undefined" && window.location.protocol.startsWith("http")
+        ? window.location.origin
+        : "");
+    assetBase = origin.replace(/\/+$/, "");
   }
 
   const rawView = (params.get("view") ?? "iso") as RenderPackView;
-  const validViews: RenderPackView[] = [
-    "iso",
-    "front",
-    "top",
-    "right",
-    "section_x",
-    "section_y",
-    "overhang",
-  ];
-  const view = validViews.includes(rawView) ? rawView : "iso";
+  const view = VALID_RENDER_PACK_VIEWS.includes(rawView) ? rawView : "iso";
 
   return {
     mode,
@@ -65,7 +82,7 @@ function applyHostContextStyles(ctx: McpUiHostContext | undefined): void {
   }
 }
 
-function extractStructuredPayload(result: unknown): StudioStatePayload | null {
+export function extractStructuredPayload(result: unknown): StudioStatePayload | null {
   if (!result || typeof result !== "object") return null;
   const obj = result as Record<string, unknown>;
   const sc = obj.structuredContent;
@@ -94,6 +111,17 @@ function extractStructuredPayload(result: unknown): StudioStatePayload | null {
   return null;
 }
 
+export function extractTextFromToolResult(res: {
+  content?: Array<{ type: string; text?: string }>;
+}): string {
+  if (!Array.isArray(res.content)) return "";
+  return res.content
+    .filter((b) => b.type === "text" && typeof b.text === "string")
+    .map((b) => b.text as string)
+    .join(" ")
+    .trim();
+}
+
 export interface StudioBridgeCallbacks {
   onStatePayload: (payload: StudioStatePayload) => void;
   onToolInput?: (args: Record<string, unknown>) => void;
@@ -101,19 +129,20 @@ export interface StudioBridgeCallbacks {
   onStatusMessage?: (msg: string) => void;
 }
 
+interface RawAppToolCallResult {
+  called: boolean;
+  isError: boolean;
+  text: string;
+  structuredContent?: Record<string, unknown>;
+}
+
 export class StudioMcpBridge {
   private app: App | null = null;
   private connected = false;
+  private initSeq = 0;
   private queryConfig: StandaloneQueryConfig;
   private lastAssetBase = "";
-  private capabilities: HostCapabilitiesSummary = {
-    connected: false,
-    standalone: true,
-    canCallServerTool: false,
-    canMessage: false,
-    canUpdateModelContext: false,
-    canOpenLinks: false,
-  };
+  private capabilities: HostCapabilitiesSummary = { ...DISCONNECTED_CAPABILITIES };
 
   constructor() {
     this.queryConfig = parseQueryConfig();
@@ -128,10 +157,48 @@ export class StudioMcpBridge {
     return { ...this.capabilities };
   }
 
+  private async closeAppInstance(app: App | null): Promise<void> {
+    if (!app) return;
+    app.ontoolinput = undefined;
+    app.ontoolresult = undefined;
+    app.ontoolcancelled = undefined;
+    app.onhostcontextchanged = undefined;
+    try {
+      await app.close();
+    } catch {
+      // ignore close errors during teardown / aborted handshake
+    }
+  }
+
+  /**
+   * Cleanly tear down any active or in-flight MCP App host connection.
+   * Safe to call from React `<StrictMode>` effect cleanups and unmount hooks.
+   */
+  async dispose(): Promise<void> {
+    this.initSeq += 1;
+    const prevApp = this.app;
+    this.app = null;
+    this.connected = false;
+    this.capabilities = { ...DISCONNECTED_CAPABILITIES };
+    await this.closeAppInstance(prevApp);
+  }
+
   async initialize(callbacks: StudioBridgeCallbacks): Promise<HostCapabilitiesSummary> {
+    // Invalidate any prior connection or in-flight handshake (StrictMode double-mount safe)
+    const seq = ++this.initSeq;
+    const prevApp = this.app;
+    this.app = null;
+    this.connected = false;
+    if (prevApp) {
+      await this.closeAppInstance(prevApp);
+    }
+    if (seq !== this.initSeq) {
+      return this.getCapabilities();
+    }
+
     const inIframe = (() => {
       try {
-        return window.self !== window.top;
+        return typeof window !== "undefined" && window.self !== window.top;
       } catch {
         return true;
       }
@@ -140,14 +207,7 @@ export class StudioMcpBridge {
     // In ?mode=render-pack or top-level browser tab, skip iframe handshake cleanly
     if (this.queryConfig.mode === "render-pack" || !inIframe) {
       this.connected = false;
-      this.capabilities = {
-        connected: false,
-        standalone: true,
-        canCallServerTool: false,
-        canMessage: false,
-        canUpdateModelContext: false,
-        canOpenLinks: false,
-      };
+      this.capabilities = { ...DISCONNECTED_CAPABILITIES };
       return this.getCapabilities();
     }
 
@@ -156,12 +216,14 @@ export class StudioMcpBridge {
 
     // CRITICAL (mcp-app-development): register ALL handlers BEFORE app.connect()
     app.ontoolinput = (params) => {
+      if (seq !== this.initSeq) return;
       if (params.arguments && callbacks.onToolInput) {
         callbacks.onToolInput(params.arguments as Record<string, unknown>);
       }
     };
 
     app.ontoolresult = (result) => {
+      if (seq !== this.initSeq) return;
       const payload = extractStructuredPayload(result);
       if (payload) {
         if (payload.asset_base_url) {
@@ -172,10 +234,12 @@ export class StudioMcpBridge {
     };
 
     app.ontoolcancelled = (params) => {
+      if (seq !== this.initSeq) return;
       callbacks.onStatusMessage?.(`Tool cancelled: ${params.reason ?? "cancelled"}`);
     };
 
     app.onhostcontextchanged = (ctx) => {
+      if (seq !== this.initSeq) return;
       applyHostContextStyles(ctx);
       if (ctx.theme === "dark" || ctx.theme === "light") {
         callbacks.onHostThemeChange?.(ctx.theme);
@@ -194,6 +258,13 @@ export class StudioMcpBridge {
           );
         }),
       ]);
+
+      // If dispose() or a newer initialize() ran while connecting, close this stale instance
+      if (seq !== this.initSeq) {
+        await this.closeAppInstance(app);
+        return this.getCapabilities();
+      }
+
       this.connected = true;
 
       const hostCtx = app.getHostContext();
@@ -212,21 +283,12 @@ export class StudioMcpBridge {
         canOpenLinks: Boolean(hostCaps?.openLinks),
       };
     } catch {
-      try {
-        await app.close();
-      } catch {
-        // ignore close errors on aborted handshake
+      await this.closeAppInstance(app);
+      if (seq === this.initSeq) {
+        this.connected = false;
+        this.app = null;
+        this.capabilities = { ...DISCONNECTED_CAPABILITIES };
       }
-      this.connected = false;
-      this.app = null;
-      this.capabilities = {
-        connected: false,
-        standalone: true,
-        canCallServerTool: false,
-        canMessage: false,
-        canUpdateModelContext: false,
-        canOpenLinks: false,
-      };
     } finally {
       if (timeoutId !== undefined) {
         window.clearTimeout(timeoutId);
@@ -236,7 +298,26 @@ export class StudioMcpBridge {
     return this.getCapabilities();
   }
 
-  resolveAssetUrl(relOrAbsUrl: string | null | undefined, assetBaseOverride?: string): string | null {
+  private async callAppTool(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<RawAppToolCallResult> {
+    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
+      return { called: false, isError: true, text: "" };
+    }
+    const res = await this.app.callServerTool({ name, arguments: args });
+    return {
+      called: true,
+      isError: Boolean(res.isError),
+      text: extractTextFromToolResult(res),
+      structuredContent: res.structuredContent as Record<string, unknown> | undefined,
+    };
+  }
+
+  resolveAssetUrl(
+    relOrAbsUrl: string | null | undefined,
+    assetBaseOverride?: string
+  ): string | null {
     if (!relOrAbsUrl) return null;
     if (/^(https?:|data:|blob:)/i.test(relOrAbsUrl)) {
       return relOrAbsUrl;
@@ -251,7 +332,8 @@ export class StudioMcpBridge {
 
   async fetchStudioState(
     projectId?: string | null,
-    iteration?: string | null
+    iteration?: string | null,
+    signal?: AbortSignal
   ): Promise<StudioStatePayload | null> {
     if (this.connected && this.app && this.capabilities.canCallServerTool) {
       const args: Record<string, unknown> = {};
@@ -274,7 +356,7 @@ export class StudioMcpBridge {
     if (projectId) url.searchParams.set("project", projectId);
     if (iteration) url.searchParams.set("iteration", iteration);
 
-    const res = await fetch(url.toString(), { cache: "no-store" });
+    const res = await fetch(url.toString(), { cache: "no-store", signal });
     if (!res.ok) {
       throw new Error(`GET /api/studio-state failed (${res.status})`);
     }
@@ -292,36 +374,37 @@ export class StudioMcpBridge {
   async fetchArtifactBuffer(
     urlOrRelPath: string,
     projectId: string | null,
-    assetBase?: string
+    assetBase?: string,
+    signal?: AbortSignal
   ): Promise<ArrayBuffer> {
     const resolved = this.resolveAssetUrl(urlOrRelPath, assetBase);
     if (resolved) {
       try {
-        const res = await fetch(resolved, { cache: "no-store" });
+        const res = await fetch(resolved, { cache: "no-store", signal });
         if (res.ok) {
           return await res.arrayBuffer();
         }
-      } catch {
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err;
+        }
         // fall through to MCP base64 fallback
       }
     }
 
-    if (this.connected && this.app && this.capabilities.canCallServerTool && projectId) {
-      // Extract rel_path from "/projects/<project_id>/<rel_path>"
+    if (projectId) {
       const prefix = `/projects/${projectId}/`;
       const relPath = urlOrRelPath.startsWith(prefix)
         ? urlOrRelPath.slice(prefix.length)
         : urlOrRelPath.replace(/^\/+/, "");
 
-      const result = await this.app.callServerTool({
-        name: "app_get_artifact_b64",
-        arguments: { project_id: projectId, rel_path: relPath },
+      const call = await this.callAppTool("app_get_artifact_b64", {
+        project_id: projectId,
+        rel_path: relPath,
       });
-      const sc = result.structuredContent as
-        | { data_b64?: string; mime_type?: string }
-        | undefined;
-      if (sc?.data_b64) {
-        const binaryStr = atob(sc.data_b64);
+      const dataB64 = call.structuredContent?.data_b64;
+      if (call.called && typeof dataB64 === "string" && dataB64.length > 0) {
+        const binaryStr = atob(dataB64);
         const bytes = new Uint8Array(binaryStr.length);
         for (let i = 0; i < binaryStr.length; i++) {
           bytes[i] = binaryStr.charCodeAt(i);
@@ -340,34 +423,25 @@ export class StudioMcpBridge {
     screenshot_png_b64?: string | null;
     summary?: string;
   }): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
-      return {
-        ok: true,
-        message: "Pin recorded locally (standalone preview — connect via Antigravity MCP to persist).",
-      };
-    }
-
     const args: Record<string, unknown> = {
       project_id: params.project_id,
       iteration: params.iteration,
       pin: params.pin,
     };
-    if (params.screenshot_png_b64) {
-      args.screenshot_png_b64 = params.screenshot_png_b64;
-    }
-    if (params.summary) {
-      args.summary = params.summary;
-    }
+    if (params.screenshot_png_b64) args.screenshot_png_b64 = params.screenshot_png_b64;
+    if (params.summary) args.summary = params.summary;
 
-    const res = await this.app.callServerTool({
-      name: "app_save_feedback_pin",
-      arguments: args,
-    });
-    const text = extractTextFromToolResult(res);
+    const call = await this.callAppTool("app_save_feedback_pin", args);
+    if (!call.called) {
+      return {
+        ok: true,
+        message: "Pin recorded locally (standalone preview — connect via Antigravity MCP to persist).",
+      };
+    }
     return {
-      ok: !res.isError,
-      message: text || (res.isError ? "Failed to save feedback pin" : "Feedback pin saved"),
-      structuredContent: res.structuredContent as Record<string, unknown> | undefined,
+      ok: !call.isError,
+      message: call.text || (call.isError ? "Failed to save feedback pin" : "Feedback pin saved"),
+      structuredContent: call.structuredContent,
     };
   }
 
@@ -376,25 +450,22 @@ export class StudioMcpBridge {
     iteration: string,
     filename = "model.3mf"
   ): Promise<{ ok: boolean; message: string }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
+    const call = await this.callAppTool("app_open_in_bambu_studio", {
+      project_id: projectId,
+      iteration,
+      filename,
+    });
+    if (!call.called) {
       return {
         ok: false,
         message: "Bambu Studio launch requires Antigravity MCP connection.",
       };
     }
-    const res = await this.app.callServerTool({
-      name: "app_open_in_bambu_studio",
-      arguments: { project_id: projectId, iteration, filename },
-    });
-    const sc = res.structuredContent as
-      | { ok?: boolean; opened?: boolean; status?: string }
-      | undefined;
-    const ok = !res.isError && sc?.ok !== false && sc?.opened !== false;
+    const sc = call.structuredContent as { ok?: boolean; opened?: boolean } | undefined;
+    const ok = !call.isError && sc?.ok !== false && sc?.opened !== false;
     return {
       ok,
-      message:
-        extractTextFromToolResult(res) ||
-        (ok ? "Opened in Bambu Studio" : "Bambu Studio unavailable"),
+      message: call.text || (ok ? "Opened in Bambu Studio" : "Bambu Studio unavailable"),
     };
   }
 
@@ -403,25 +474,22 @@ export class StudioMcpBridge {
     printId: string,
     checklistAck: PrintChecklistAck
   ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
+    const call = await this.callAppTool("app_start_print", {
+      project_id: projectId,
+      print_id: printId,
+      checklist_ack: checklistAck,
+    });
+    if (!call.called) {
       return {
         ok: false,
         message: "Physical print execution requires Antigravity MCP host connection.",
       };
     }
-    const res = await this.app.callServerTool({
-      name: "app_start_print",
-      arguments: {
-        project_id: projectId,
-        print_id: printId,
-        checklist_ack: checklistAck,
-      },
-    });
-    const sc = res.structuredContent as Record<string, unknown> | undefined;
-    const ok = !res.isError && sc?.ok !== false && sc?.allowed !== false;
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false;
     return {
       ok,
-      message: extractTextFromToolResult(res) || (ok ? "Print started" : "Print blocked"),
+      message: call.text || (ok ? "Print started" : "Print blocked"),
       structuredContent: sc,
     };
   }
@@ -435,12 +503,6 @@ export class StudioMcpBridge {
     ams_id?: number;
     project_id?: string | null;
   }): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
-      return {
-        ok: false,
-        message: "AMS 2 Pro drying requires Antigravity MCP host connection.",
-      };
-    }
     const args: Record<string, unknown> = {
       temp_c: params.temp_c,
       duration_h: params.duration_h,
@@ -449,19 +511,20 @@ export class StudioMcpBridge {
       rotate_tray: params.rotate_tray,
       ams_id: params.ams_id ?? 0,
     };
-    if (params.project_id) {
-      args.project_id = params.project_id;
+    if (params.project_id) args.project_id = params.project_id;
+
+    const call = await this.callAppTool("app_start_ams_drying", args);
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "AMS 2 Pro drying requires Antigravity MCP host connection.",
+      };
     }
-    const res = await this.app.callServerTool({
-      name: "app_start_ams_drying",
-      arguments: args,
-    });
-    const sc = res.structuredContent as Record<string, unknown> | undefined;
-    const ok = !res.isError && sc?.ok !== false && sc?.allowed !== false;
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false;
     return {
       ok,
-      message:
-        extractTextFromToolResult(res) || (ok ? "AMS drying started" : "AMS drying blocked"),
+      message: call.text || (ok ? "AMS drying started" : "AMS drying blocked"),
       structuredContent: sc,
     };
   }
@@ -470,25 +533,21 @@ export class StudioMcpBridge {
     projectId?: string | null,
     printId?: string | null
   ): Promise<{ ok: boolean; message: string; snapshotUrl?: string }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
-      return { ok: false, message: "Bed snapshot requires Antigravity MCP host connection." };
-    }
     const args: Record<string, unknown> = {};
     if (projectId) args.project_id = projectId;
     if (printId) args.print_id = printId;
-    const res = await this.app.callServerTool({
-      name: "app_capture_bed_snapshot",
-      arguments: args,
-    });
-    const sc = res.structuredContent as
+
+    const call = await this.callAppTool("app_capture_bed_snapshot", args);
+    if (!call.called) {
+      return { ok: false, message: "Bed snapshot requires Antigravity MCP host connection." };
+    }
+    const sc = call.structuredContent as
       | { ok?: boolean; rel_url?: string; snapshot_url?: string; url?: string }
       | undefined;
-    const ok = !res.isError && sc?.ok !== false;
+    const ok = !call.isError && sc?.ok !== false;
     return {
       ok,
-      message:
-        extractTextFromToolResult(res) ||
-        (ok ? "Bed snapshot updated" : "Failed to capture bed snapshot"),
+      message: call.text || (ok ? "Bed snapshot updated" : "Failed to capture bed snapshot"),
       snapshotUrl: sc?.rel_url ?? sc?.snapshot_url ?? sc?.url,
     };
   }
@@ -498,16 +557,17 @@ export class StudioMcpBridge {
     conceptId: string,
     notes = ""
   ): Promise<{ ok: boolean; message: string }> {
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
+    const call = await this.callAppTool("app_select_concept", {
+      project_id: projectId,
+      concept_id: conceptId,
+      notes,
+    });
+    if (!call.called) {
       return { ok: false, message: "Concept selection requires Antigravity MCP host connection." };
     }
-    const res = await this.app.callServerTool({
-      name: "app_select_concept",
-      arguments: { project_id: projectId, concept_id: conceptId, notes },
-    });
     return {
-      ok: !res.isError,
-      message: extractTextFromToolResult(res) || `Selected concept ${conceptId}`,
+      ok: !call.isError,
+      message: call.text || `Selected concept ${conceptId}`,
     };
   }
 
@@ -537,13 +597,4 @@ export class StudioMcpBridge {
     });
     return true;
   }
-}
-
-function extractTextFromToolResult(res: { content?: Array<{ type: string; text?: string }> }): string {
-  if (!Array.isArray(res.content)) return "";
-  return res.content
-    .filter((b) => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text as string)
-    .join(" ")
-    .trim();
 }

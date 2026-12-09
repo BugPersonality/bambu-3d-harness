@@ -1,5 +1,13 @@
 import * as THREE from "three";
-import type { BRepFaceMeta, GeometryQAReport, GlbAssetExtras, Vec3 } from "../types/studio";
+import type {
+  BRepFaceMeta,
+  GeometryQAReport,
+  GlbAssetExtras,
+  LoadedModelData,
+  RenderPackView,
+  SectionState,
+  Vec3,
+} from "../types/studio";
 
 export const P2S_BUILD_VOLUME_MM: Vec3 = [256, 256, 256];
 export const P2S_SAFE_AMS_ENVELOPE_MM: Vec3 = [245, 245, 250];
@@ -7,12 +15,16 @@ export const P2S_CUTTER_EXCLUSION_MM: [number, number] = [18, 28];
 export const GLB_BBOX_TOLERANCE_MM = 0.5;
 export const BED_FOOTPRINT_Y_MAX_MM = 0.15;
 
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
 /**
  * CAD Z-up millimeters (x, y, z) -> Three.js Y-up millimeters (X, Y, Z) = (x, z, -y).
  * Matches `cad_to_gltf_points` in `src/harness/cad_lib/export.py` scaled by 1000.
  */
 export function cadToThreeMm(cad: Vec3): Vec3 {
-  return [cad[0], cad[2], -cad[1]];
+  return [normalizeZero(cad[0]), normalizeZero(cad[2]), normalizeZero(-cad[1])];
 }
 
 /**
@@ -20,9 +32,9 @@ export function cadToThreeMm(cad: Vec3): Vec3 {
  */
 export function threeToCadMm(threePos: Vec3 | THREE.Vector3): Vec3 {
   if (Array.isArray(threePos)) {
-    return [threePos[0], -threePos[2], threePos[1]];
+    return [normalizeZero(threePos[0]), normalizeZero(-threePos[2]), normalizeZero(threePos[1])];
   }
-  return [threePos.x, -threePos.z, threePos.y];
+  return [normalizeZero(threePos.x), normalizeZero(-threePos.z), normalizeZero(threePos.y)];
 }
 
 /**
@@ -37,7 +49,7 @@ export function normalThreeToCad(n: Vec3 | THREE.Vector3): Vec3 {
   } else {
     vec.set(0, 0, 1);
   }
-  return [vec.x, vec.y, vec.z];
+  return [normalizeZero(vec.x), normalizeZero(vec.y), normalizeZero(vec.z)];
 }
 
 /**
@@ -133,35 +145,102 @@ export function formatDuration(seconds: number): string {
 }
 
 /**
- * Check if a tray contains low-softening-point PLA/PLA+/TPU/PVA or unknown material.
- * Mirrors `print_guard.py` (`validate_ams_drying`) fail-closed safety interlock.
+ * Compute deterministic Three.js Y-up camera position & target for standard CAD views
+ * (shared by isometric Reset Camera and Render Pack views).
  */
-export function isTrayPlaSensitiveOrUnknown(tray: {
-  present: boolean;
-  material_type?: string;
-  tray_sub_brands?: string;
-}): { sensitive: boolean; unknown: boolean; label: string } {
-  if (!tray.present) {
-    return { sensitive: false, unknown: false, label: "Empty" };
+export function computePresetCameraPose(
+  view: RenderPackView,
+  model: Pick<LoadedModelData, "centerCadMm" | "bboxSizeCadMm"> | null
+): { position: Vec3; target: Vec3 } {
+  const centerThree = model ? cadToThreeMm(model.centerCadMm) : ([0, 10, 0] as Vec3);
+  const maxDim = model ? Math.max(25, ...model.bboxSizeCadMm) : 70;
+  const dist = maxDim * 1.9;
+
+  switch (view) {
+    case "front":
+      return {
+        position: [centerThree[0], centerThree[1], centerThree[2] + dist],
+        target: centerThree,
+      };
+    case "top":
+      return {
+        position: [centerThree[0], centerThree[1] + dist, centerThree[2] + 0.05],
+        target: centerThree,
+      };
+    case "right":
+      return {
+        position: [centerThree[0] + dist, centerThree[1], centerThree[2]],
+        target: centerThree,
+      };
+    case "section_x":
+      return {
+        position: [
+          centerThree[0] + dist * 0.92,
+          centerThree[1] + dist * 0.48,
+          centerThree[2] + dist * 0.45,
+        ],
+        target: centerThree,
+      };
+    case "section_y":
+      return {
+        position: [
+          centerThree[0] + dist * 0.45,
+          centerThree[1] + dist * 0.48,
+          centerThree[2] + dist * 0.92,
+        ],
+        target: centerThree,
+      };
+    case "overhang":
+      return {
+        position: [
+          centerThree[0] + dist * 0.78,
+          centerThree[1] + dist * 0.35,
+          centerThree[2] + dist * 0.78,
+        ],
+        target: centerThree,
+      };
+    case "iso":
+    default:
+      return {
+        position: [
+          centerThree[0] + dist * 0.72,
+          centerThree[1] + dist * 0.62,
+          centerThree[2] + dist * 0.72,
+        ],
+        target: centerThree,
+      };
   }
-  const mat = (tray.material_type ?? "").trim().toLowerCase();
-  const sub = (tray.tray_sub_brands ?? "").trim().toLowerCase();
-  const combined = `${mat} ${sub}`.trim();
-  const unknownTokens = new Set(["", "unknown", "none", "?", "n/a", "generic", "custom", "other"]);
-  if (unknownTokens.has(mat) && unknownTokens.has(sub)) {
-    return { sensitive: true, unknown: true, label: "Unknown spool" };
+}
+
+/**
+ * Compute Three.js Y-up clipping plane normal & constant from a CAD Z-up section state.
+ */
+export function computeSectionPlaneCoeffs(
+  section: SectionState
+): { normal: Vec3; constant: number } | null {
+  if (section.axis === "none") return null;
+  const sign = section.invert ? 1 : -1;
+  // CAD X -> Three +X
+  if (section.axis === "x") {
+    return { normal: [sign, 0, 0], constant: -sign * section.offsetMm };
   }
-  const lowTempTokens = ["pla", "tpu", "pva", "bvoh"];
-  if (lowTempTokens.some((tok) => combined.includes(tok))) {
-    return {
-      sensitive: true,
-      unknown: false,
-      label: tray.tray_sub_brands || tray.material_type || "PLA/TPU",
-    };
+  // CAD Y -> Three -Z (y_cad = -z_three => z_three = -offsetMm).
+  // With invert=false (sign=-1), N=(0,0,-1) keeps Z <= -offsetMm (cuts front +Z half open toward camera).
+  if (section.axis === "y") {
+    return { normal: [0, 0, sign], constant: sign * section.offsetMm };
   }
-  return {
-    sensitive: false,
-    unknown: false,
-    label: tray.tray_sub_brands || tray.material_type || "High-temp",
-  };
+  // CAD Z -> Three +Y
+  return { normal: [0, sign, 0], constant: -sign * section.offsetMm };
+}
+
+/**
+ * Mutate a persistent `THREE.Plane` instance in place from `SectionState` so materials
+ * holding `[plane]` never dispose/recompile shaders while dragging the section slider.
+ */
+export function applySectionToPlane(plane: THREE.Plane, section: SectionState): boolean {
+  const coeffs = computeSectionPlaneCoeffs(section);
+  if (!coeffs) return false;
+  plane.normal.set(coeffs.normal[0], coeffs.normal[1], coeffs.normal[2]);
+  plane.constant = coeffs.constant;
+  return true;
 }

@@ -1,0 +1,190 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  FeedbackPin,
+  HostCapabilitiesSummary,
+  StudioStatePayload,
+} from "../types/studio";
+import { StudioMcpBridge, type StandaloneQueryConfig } from "../lib/mcpBridge";
+
+export interface StatusBannerState {
+  kind: "info" | "ok" | "error";
+  text: string;
+}
+
+export interface UseStudioBridgeOptions {
+  onHostThemeChange?: (theme: "dark" | "light") => void;
+  onPayloadMaterial?: (materialId: string) => void;
+}
+
+export interface UseStudioBridgeResult {
+  bridge: StudioMcpBridge;
+  queryConfig: StandaloneQueryConfig;
+  renderPackMode: boolean;
+  capabilities: HostCapabilitiesSummary;
+  payload: StudioStatePayload | null;
+  loadingState: boolean;
+  statusBanner: StatusBannerState | null;
+  localPins: FeedbackPin[];
+  showToast: (kind: "info" | "ok" | "error", text: string) => void;
+  clearToast: () => void;
+  appendLocalPin: (pin: FeedbackPin) => void;
+  refreshState: (projectId?: string | null, iteration?: string | null) => Promise<void>;
+  resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudioBridgeResult {
+  const bridgeRef = useRef<StudioMcpBridge | null>(null);
+  if (!bridgeRef.current) {
+    bridgeRef.current = new StudioMcpBridge();
+  }
+  const bridge = bridgeRef.current;
+  const queryConfig = useMemo(() => bridge.getQueryConfig(), [bridge]);
+  const renderPackMode = queryConfig.mode === "render-pack";
+
+  const onHostThemeChangeRef = useRef(options.onHostThemeChange);
+  const onPayloadMaterialRef = useRef(options.onPayloadMaterial);
+  onHostThemeChangeRef.current = options.onHostThemeChange;
+  onPayloadMaterialRef.current = options.onPayloadMaterial;
+
+  const [capabilities, setCapabilities] = useState<HostCapabilitiesSummary>(() =>
+    bridge.getCapabilities()
+  );
+  const [payload, setPayload] = useState<StudioStatePayload | null>(null);
+  const [loadingState, setLoadingState] = useState(false);
+  const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
+  const [localPins, setLocalPins] = useState<FeedbackPin[]>([]);
+
+  const receivedToolResultRef = useRef(false);
+  const refreshAbortRef = useRef<AbortController | null>(null);
+
+  const showToast = useCallback((kind: "info" | "ok" | "error", text: string) => {
+    setStatusBanner({ kind, text });
+  }, []);
+
+  const clearToast = useCallback(() => {
+    setStatusBanner(null);
+  }, []);
+
+  const appendLocalPin = useCallback((pin: FeedbackPin) => {
+    setLocalPins((prev) => [...prev, pin]);
+  }, []);
+
+  const applyPayload = useCallback(
+    (next: StudioStatePayload) => {
+      setPayload(next);
+      setLocalPins(Array.isArray(next.feedback_pins) ? next.feedback_pins : []);
+      if (!queryConfig.material && next.qa_geometry?.material) {
+        onPayloadMaterialRef.current?.(next.qa_geometry.material);
+      }
+    },
+    [queryConfig.material]
+  );
+
+  const refreshState = useCallback(
+    async (projectId?: string | null, iteration?: string | null) => {
+      refreshAbortRef.current?.abort();
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+
+      setLoadingState(true);
+      try {
+        const next = await bridge.fetchStudioState(projectId, iteration, controller.signal);
+        if (!controller.signal.aborted && next) {
+          applyPayload(next);
+        }
+      } catch (err) {
+        if (!controller.signal.aborted && !isAbortError(err)) {
+          showToast(
+            "error",
+            err instanceof Error ? err.message : "Failed to load studio state"
+          );
+        }
+      } finally {
+        if (refreshAbortRef.current === controller) {
+          setLoadingState(false);
+        }
+      }
+    },
+    [bridge, applyPayload, showToast]
+  );
+
+  // StrictMode-safe Antigravity MCP App bridge initialization with full teardown on unmount
+  useEffect(() => {
+    let active = true;
+    let fallbackTimer: number | undefined;
+    receivedToolResultRef.current = false;
+
+    void (async () => {
+      const caps = await bridge.initialize({
+        onStatePayload: (next) => {
+          if (!active) return;
+          receivedToolResultRef.current = true;
+          applyPayload(next);
+        },
+        onToolInput: () => {
+          if (!active) return;
+          setLoadingState(true);
+        },
+        onHostThemeChange: (theme) => {
+          if (!active) return;
+          onHostThemeChangeRef.current?.(theme);
+        },
+        onStatusMessage: (msg) => {
+          if (!active) return;
+          showToast("info", msg);
+        },
+      });
+      if (!active) return;
+      setCapabilities(caps);
+
+      // In standalone/render-pack mode, or if host did not push initial result within 250ms,
+      // fetch state via app_get_studio_state or GET /api/studio-state.
+      if (caps.standalone) {
+        if (!queryConfig.glbUrl || queryConfig.assetBase) {
+          await refreshState(queryConfig.project, queryConfig.iteration);
+        }
+      } else {
+        fallbackTimer = window.setTimeout(() => {
+          if (active && !receivedToolResultRef.current) {
+            void refreshState(queryConfig.project, queryConfig.iteration);
+          }
+        }, 250);
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (fallbackTimer !== undefined) {
+        window.clearTimeout(fallbackTimer);
+      }
+      refreshAbortRef.current?.abort();
+      void bridge.dispose();
+    };
+  }, [bridge, applyPayload, refreshState, queryConfig, showToast]);
+
+  const resolveAssetUrl = useCallback(
+    (relUrl: string | null | undefined) =>
+      bridge.resolveAssetUrl(relUrl, payload?.asset_base_url),
+    [bridge, payload?.asset_base_url]
+  );
+
+  return {
+    bridge,
+    queryConfig,
+    renderPackMode,
+    capabilities,
+    payload,
+    loadingState,
+    statusBanner,
+    localPins,
+    showToast,
+    clearToast,
+    appendLocalPin,
+    refreshState,
+    resolveAssetUrl,
+  };
+}

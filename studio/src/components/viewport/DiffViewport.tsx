@@ -1,46 +1,24 @@
 import { useCallback, useRef, type ComponentRef } from "react";
 import { Canvas } from "@react-three/fiber";
-import {
-  Environment,
-  Lightformer,
-  OrbitControls,
-  PerspectiveCamera,
-  View,
-} from "@react-three/drei";
-import type { FilamentPresetId, LoadedModelData } from "../../types/studio";
-
-type OrbitControlsImpl = ComponentRef<typeof OrbitControls>;
+import { OrbitControls, PerspectiveCamera, View } from "@react-three/drei";
 import { cadToThreeMm } from "../../lib/coords";
+import { useStudio } from "../../state/StudioContext";
 import { BuildPlateP2S } from "./BuildPlateP2S";
 import { ModelMesh } from "./ModelMesh";
+import { StudioLightingRig } from "./StudioLightingRig";
 
-interface DiffViewportProps {
-  prevModel: LoadedModelData | null;
-  currModel: LoadedModelData | null;
-  prevLabel: string;
-  currLabel: string;
-  filamentPreset: FilamentPresetId;
-  overrideSpoolColor?: boolean;
-  darkViewport: boolean;
-  showPlate: boolean;
-  showOverhang: boolean;
-}
+type OrbitControlsImpl = ComponentRef<typeof OrbitControls>;
 
 /**
  * Synchronized Iteration Diff (`v(n-1) <-> v(n)`) rendered with Drei `<View>`
  * on a SINGLE shared WebGL `<Canvas>` to stay strictly within WebGL context budgets.
  */
-export function DiffViewport({
-  prevModel,
-  currModel,
-  prevLabel,
-  currLabel,
-  filamentPreset,
-  overrideSpoolColor = false,
-  darkViewport,
-  showPlate,
-  showOverhang,
-}: DiffViewportProps) {
+export function DiffViewport() {
+  const { prevModel, model: currModel, payload, viewport } = useStudio();
+  const { filamentPreset, overrideSpoolColor, darkViewport, showPlate, showOverhang } = viewport;
+  const prevLabel = payload?.prev_iteration ?? "v(n-1)";
+  const currLabel = payload?.active_iteration ?? "v(n)";
+
   const containerRef = useRef<HTMLDivElement>(null);
   const leftViewRef = useRef<HTMLDivElement>(null);
   const rightViewRef = useRef<HTMLDivElement>(null);
@@ -49,36 +27,36 @@ export function DiffViewport({
   const syncingRef = useRef(false);
 
   const primary = currModel ?? prevModel;
-  const center = primary ? cadToThreeMm(primary.centerCadMm) : ([0, 15, 0] as [number, number, number]);
-  const span = primary
-    ? Math.max(40, ...primary.bboxSizeCadMm)
-    : 80;
+  const center = primary
+    ? cadToThreeMm(primary.centerCadMm)
+    : ([0, 15, 0] as [number, number, number]);
+  const span = primary ? Math.max(40, ...primary.bboxSizeCadMm) : 80;
   const initialCamPos: [number, number, number] = [
     center[0] + span * 1.75,
     center[1] + span * 1.35,
     center[2] + span * 1.75,
   ];
 
-  const syncControls = useCallback(
-    (source: "left" | "right") => {
-      if (syncingRef.current) return;
-      const src = source === "left" ? leftCtrlRef.current : rightCtrlRef.current;
-      const dst = source === "left" ? rightCtrlRef.current : leftCtrlRef.current;
-      if (!src || !dst) return;
-      syncingRef.current = true;
-      dst.object.position.copy(src.object.position);
-      dst.object.quaternion.copy(src.object.quaternion);
-      dst.target.copy(src.target);
-      dst.update();
-      syncingRef.current = false;
-    },
-    []
-  );
+  const syncControls = useCallback((source: "left" | "right") => {
+    if (syncingRef.current) return;
+    const src = source === "left" ? leftCtrlRef.current : rightCtrlRef.current;
+    const dst = source === "left" ? rightCtrlRef.current : leftCtrlRef.current;
+    if (!src || !dst) return;
+    syncingRef.current = true;
+    dst.object.position.copy(src.object.position);
+    dst.object.quaternion.copy(src.object.quaternion);
+    dst.target.copy(src.target);
+    dst.update();
+    syncingRef.current = false;
+  }, []);
 
   const bgColor = darkViewport ? "#0F1117" : "#F4F5F7";
 
   return (
-    <div ref={containerRef} className="relative w-full h-full grid grid-cols-2 gap-px bg-slate-800/80">
+    <div
+      ref={containerRef}
+      className="relative w-full h-full grid grid-cols-2 gap-px bg-slate-800/80"
+    >
       {/* Left View Container: v(n-1) */}
       <div className="relative w-full h-full overflow-hidden">
         <div ref={leftViewRef} className="w-full h-full" />
@@ -116,19 +94,24 @@ export function DiffViewport({
         className="!fixed !inset-0 pointer-events-none"
         style={{ position: "absolute", inset: 0, width: "100%", height: "100%" }}
         eventSource={containerRef as React.RefObject<HTMLElement>}
-        gl={{ antialias: true, stencil: true, preserveDrawingBuffer: true, localClippingEnabled: true }}
+        gl={{
+          antialias: true,
+          stencil: true,
+          preserveDrawingBuffer: true,
+          localClippingEnabled: true,
+        }}
         dpr={[1, 2]}
       >
         <View track={leftViewRef as React.RefObject<HTMLElement>}>
           <color attach="background" args={[bgColor]} />
-          <PerspectiveCamera makeDefault fov={38} near={0.5} far={4000} position={initialCamPos} />
-          <ambientLight intensity={0.45} />
-          <directionalLight position={[140, 220, 120]} intensity={1.15} />
-          <directionalLight position={[-120, 100, -140]} intensity={0.45} />
-          <Environment resolution={128} frames={1}>
-            <Lightformer form="rect" intensity={1.8} position={[0, 10, 0]} rotation={[Math.PI / 2, 0, 0]} scale={[16, 16, 1]} />
-            <Lightformer form="rect" intensity={0.9} position={[12, 4, 8]} rotation={[0, -Math.PI / 3, 0]} scale={[10, 8, 1]} />
-          </Environment>
+          <PerspectiveCamera
+            makeDefault
+            fov={38}
+            near={0.5}
+            far={4000}
+            position={initialCamPos}
+          />
+          <StudioLightingRig darkViewport={darkViewport} variant="diff" />
           <BuildPlateP2S
             visible={showPlate}
             darkViewport={darkViewport}
@@ -162,14 +145,14 @@ export function DiffViewport({
 
         <View track={rightViewRef as React.RefObject<HTMLElement>}>
           <color attach="background" args={[bgColor]} />
-          <PerspectiveCamera makeDefault fov={38} near={0.5} far={4000} position={initialCamPos} />
-          <ambientLight intensity={0.45} />
-          <directionalLight position={[140, 220, 120]} intensity={1.15} />
-          <directionalLight position={[-120, 100, -140]} intensity={0.45} />
-          <Environment resolution={128} frames={1}>
-            <Lightformer form="rect" intensity={1.8} position={[0, 10, 0]} rotation={[Math.PI / 2, 0, 0]} scale={[16, 16, 1]} />
-            <Lightformer form="rect" intensity={0.9} position={[12, 4, 8]} rotation={[0, -Math.PI / 3, 0]} scale={[10, 8, 1]} />
-          </Environment>
+          <PerspectiveCamera
+            makeDefault
+            fov={38}
+            near={0.5}
+            far={4000}
+            position={initialCamPos}
+          />
+          <StudioLightingRig darkViewport={darkViewport} variant="diff" />
           <BuildPlateP2S
             visible={showPlate}
             darkViewport={darkViewport}

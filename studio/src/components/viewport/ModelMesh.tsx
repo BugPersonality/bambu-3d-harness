@@ -6,6 +6,7 @@ import type {
   BRepFaceMeta,
   FilamentPresetId,
   LoadedModelData,
+  SectionState,
   Vec3,
 } from "../../types/studio";
 import {
@@ -26,6 +27,7 @@ interface ModelMeshProps {
   showOverhang: boolean;
   showEdges: boolean;
   clippingPlane: THREE.Plane | null;
+  section?: SectionState | null;
   hoveredFace: BRepFaceMeta | null;
   selectedFace: BRepFaceMeta | null;
   onHoverFace?: (face: BRepFaceMeta | null) => void;
@@ -48,6 +50,7 @@ export function ModelMesh({
   showOverhang,
   showEdges,
   clippingPlane,
+  section = null,
   hoveredFace,
   selectedFace,
   onHoverFace,
@@ -221,6 +224,7 @@ export function ModelMesh({
         scale={model.scale}
         rotation={model.rotation}
         clippingPlane={clippingPlane}
+        section={section}
         capColor={showOverhang ? "#14B8A6" : "#38BDF8"}
       />
     </group>

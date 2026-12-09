@@ -12,71 +12,37 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import type {
-  CaliperState,
   FilamentPresetId,
-  LoadedModelData,
   ScalePropId,
   SectionAxis,
-  SectionState,
-  StudioViewMode,
 } from "../../types/studio";
 import { FILAMENT_PRESET_LIST } from "../../lib/materials";
+import { useStudio } from "../../state/StudioContext";
 
-interface ViewportToolbarProps {
-  viewMode: StudioViewMode;
-  showPlate: boolean;
-  scaleProp: ScalePropId;
-  showOverhang: boolean;
-  showEdges: boolean;
-  filamentPreset: FilamentPresetId;
-  section: SectionState;
-  caliper: CaliperState;
-  pinMode: boolean;
-  hasPrevIteration: boolean;
-  hasGcode: boolean;
-  model: LoadedModelData | null;
-  exportingUsdz: boolean;
-  onSetViewMode: (mode: StudioViewMode) => void;
-  onTogglePlate: () => void;
-  onSetScaleProp: (prop: ScalePropId) => void;
-  onToggleOverhang: () => void;
-  onToggleEdges: () => void;
-  onSetFilamentPreset: (preset: FilamentPresetId) => void;
-  onSetSection: (section: SectionState) => void;
-  onToggleCaliper: () => void;
-  onClearCaliper: () => void;
-  onTogglePinMode: () => void;
-  onExportUsdz: () => void;
-  onResetCamera: () => void;
-}
+export function ViewportToolbar() {
+  const {
+    model,
+    hasPrevIteration,
+    hasGcode,
+    viewport,
+    dispatch,
+    exportUsdz,
+    resetCamera,
+  } = useStudio();
 
-export function ViewportToolbar({
-  viewMode,
-  showPlate,
-  scaleProp,
-  showOverhang,
-  showEdges,
-  filamentPreset,
-  section,
-  caliper,
-  pinMode,
-  hasPrevIteration,
-  hasGcode,
-  model,
-  exportingUsdz,
-  onSetViewMode,
-  onTogglePlate,
-  onSetScaleProp,
-  onToggleOverhang,
-  onToggleEdges,
-  onSetFilamentPreset,
-  onSetSection,
-  onToggleCaliper,
-  onClearCaliper,
-  onTogglePinMode,
-  onExportUsdz,
-  onResetCamera,
-}: ViewportToolbarProps) {
+  const {
+    viewMode,
+    showPlate,
+    scaleProp,
+    showOverhang,
+    showEdges,
+    filamentPreset,
+    section,
+    caliper,
+    pinMode,
+    exportingUsdz,
+  } = viewport;
+
   const sectionRange = (() => {
     if (!model) return { min: -60, max: 60 };
     if (section.axis === "x") {
@@ -99,7 +65,7 @@ export function ViewportToolbar({
 
   const handleAxisChange = (axis: SectionAxis) => {
     if (axis === "none") {
-      onSetSection({ axis: "none", offsetMm: 0, invert: false });
+      dispatch({ type: "SET_SECTION", section: { axis: "none", offsetMm: 0, invert: false } });
       return;
     }
     const centerVal =
@@ -108,7 +74,10 @@ export function ViewportToolbar({
         : axis === "y"
           ? (model?.centerCadMm[1] ?? 0)
           : (model?.centerCadMm[2] ?? 10);
-    onSetSection({ axis, offsetMm: Number(centerVal.toFixed(1)), invert: section.invert });
+    dispatch({
+      type: "SET_SECTION",
+      section: { axis, offsetMm: Number(centerVal.toFixed(1)), invert: section.invert },
+    });
   };
 
   return (
@@ -127,7 +96,10 @@ export function ViewportToolbar({
             step={0.5}
             value={section.offsetMm}
             onChange={(e) =>
-              onSetSection({ ...section, offsetMm: Number(e.target.value) })
+              dispatch({
+                type: "SET_SECTION",
+                section: { ...section, offsetMm: Number(e.target.value) },
+              })
             }
             className="w-40 accent-sky-400"
           />
@@ -136,7 +108,12 @@ export function ViewportToolbar({
           </span>
           <button
             type="button"
-            onClick={() => onSetSection({ ...section, invert: !section.invert })}
+            onClick={() =>
+              dispatch({
+                type: "SET_SECTION",
+                section: { ...section, invert: !section.invert },
+              })
+            }
             className={`rounded px-2 py-0.5 text-[11px] border cursor-pointer ${
               section.invert
                 ? "bg-sky-500/20 border-sky-400 text-sky-200"
@@ -161,7 +138,7 @@ export function ViewportToolbar({
         <div className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1">
           <button
             type="button"
-            onClick={() => onSetViewMode("inspect")}
+            onClick={() => dispatch({ type: "SET_VIEW_MODE", mode: "inspect" })}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
               viewMode === "inspect"
                 ? "bg-sky-500/25 text-sky-200"
@@ -173,7 +150,7 @@ export function ViewportToolbar({
           </button>
           <button
             type="button"
-            onClick={() => onSetViewMode("diff")}
+            onClick={() => dispatch({ type: "SET_VIEW_MODE", mode: "diff" })}
             title={hasPrevIteration ? "Side-by-side synchronized iteration diff" : "Diff view"}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
               viewMode === "diff"
@@ -186,7 +163,7 @@ export function ViewportToolbar({
           </button>
           <button
             type="button"
-            onClick={() => onSetViewMode("gcode")}
+            onClick={() => dispatch({ type: "SET_VIEW_MODE", mode: "gcode" })}
             title={hasGcode ? "Inspect sliced plate.gcode.3mf layers" : "G-code Layer Scrubber"}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
               viewMode === "gcode"
@@ -202,7 +179,7 @@ export function ViewportToolbar({
         {/* Plate Toggle */}
         <button
           type="button"
-          onClick={onTogglePlate}
+          onClick={() => dispatch({ type: "TOGGLE_PLATE" })}
           title="Toggle virtual 256³ mm Bambu Lab P2S PEI build plate"
           className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
             showPlate
@@ -219,7 +196,9 @@ export function ViewportToolbar({
           <select
             aria-label="Scale reference prop"
             value={scaleProp}
-            onChange={(e) => onSetScaleProp(e.target.value as ScalePropId)}
+            onChange={(e) =>
+              dispatch({ type: "SET_SCALE_PROP", prop: e.target.value as ScalePropId })
+            }
             className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
           >
             <option value="none">Scale: Off</option>
@@ -234,7 +213,12 @@ export function ViewportToolbar({
           <select
             aria-label="Filament spool preview"
             value={filamentPreset}
-            onChange={(e) => onSetFilamentPreset(e.target.value as FilamentPresetId)}
+            onChange={(e) =>
+              dispatch({
+                type: "SET_FILAMENT_PRESET",
+                preset: e.target.value as FilamentPresetId,
+              })
+            }
             className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
           >
             {FILAMENT_PRESET_LIST.map((p) => (
@@ -250,7 +234,7 @@ export function ViewportToolbar({
           <button
             type="button"
             data-testid="toggle-overhang"
-            onClick={onToggleOverhang}
+            onClick={() => dispatch({ type: "TOGGLE_OVERHANG" })}
             title="Bed-Aware Overhang Heatmap (Emerald bed <=0.15mm; PLA 45°/55°, PETG-CF 40°/50°)"
             className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
               showOverhang
@@ -268,7 +252,7 @@ export function ViewportToolbar({
           <button
             type="button"
             disabled={showOverhang}
-            onClick={onToggleEdges}
+            onClick={() => dispatch({ type: "TOGGLE_EDGES" })}
             title={
               showOverhang
                 ? "CAD crease edges are hidden while Overhang heatmap is active"
@@ -313,7 +297,7 @@ export function ViewportToolbar({
           <div className="inline-flex items-center gap-0.5">
             <button
               type="button"
-              onClick={onToggleCaliper}
+              onClick={() => dispatch({ type: "TOGGLE_CALIPER" })}
               title="3D Caliper (M): click A -> B to measure CAD mm"
               className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
                 caliper.active
@@ -327,7 +311,7 @@ export function ViewportToolbar({
             {caliper.pointACad && (
               <button
                 type="button"
-                onClick={onClearCaliper}
+                onClick={() => dispatch({ type: "CLEAR_CALIPER" })}
                 title="Clear caliper measurement"
                 className="text-[10px] text-cyan-300 hover:text-white px-1 cursor-pointer"
               >
@@ -341,7 +325,7 @@ export function ViewportToolbar({
         {viewMode === "inspect" && (
           <button
             type="button"
-            onClick={onTogglePinMode}
+            onClick={() => dispatch({ type: "TOGGLE_PIN_MODE" })}
             title="Spatial Pin Mode (or Shift+Click mesh)"
             className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
               pinMode
@@ -359,7 +343,7 @@ export function ViewportToolbar({
           <button
             type="button"
             disabled={exportingUsdz}
-            onClick={onExportUsdz}
+            onClick={() => void exportUsdz()}
             title="Export Apple AR Quick Look .usdz (true-to-scale meters)"
             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-300 hover:text-white hover:bg-slate-800 border border-transparent cursor-pointer transition disabled:opacity-50"
           >
@@ -372,7 +356,7 @@ export function ViewportToolbar({
         {viewMode === "inspect" && (
           <button
             type="button"
-            onClick={onResetCamera}
+            onClick={resetCamera}
             title="Reset isometric framing"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer transition"
           >

@@ -5,8 +5,8 @@
  * Verifies:
  * 1. Real M1 calibration coupon `preview.glb` loads with 0 console/page/WebGL/network errors
  *    and exact CAD bbox matching `qa-geometry.json` (±0.5 mm) + `brep_faces`.
- * 2. Bed-Aware Overhang Heatmap GLSL shader, Stencil Section Plane, Diff `<View>`,
- *    and `.gcode.3mf` Bambu M620 G-code Scrubber all render cleanly on Apple Metal WebGL2.
+ * 2. Bed-Aware Overhang Heatmap GLSL shader, Stencil Section Plane (in-place persistent Plane),
+ *    Diff `<View>` (with `__HARNESS_STUDIO__` cleanup), and `.gcode.3mf` Bambu M620 G-code Scrubber.
  * 3. Decision Card `[Focus]`, Pre-Flight 4/4 checklist gate, and AMS 2 Pro >48 °C PLA-melt
  *    UI hard-disable interlock all enforce safety invariants.
  * 4. `?mode=render-pack` full-bleed viewport + `window.__HARNESS_STUDIO__.setView(...)`
@@ -19,7 +19,11 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { zipSync, strToU8 } from "fflate";
-import { chromium } from "playwright";
+import {
+  launchStudioBrowser,
+  verifyInteractiveStudio,
+  verifyRenderPackMode,
+} from "./e2e_verify.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STUDIO_DIR = path.resolve(__dirname, "..");
@@ -139,6 +143,8 @@ const studioHtml = fs.readFileSync(DIST_HTML, "utf-8");
 
 // 2. Start local loopback HTTP server mimicking asset_server.py
 let baseUrl = "";
+let primaryGlbFetches = 0;
+let studioStateFetches = 0;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -151,6 +157,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname === "/api/studio-state") {
+    studioStateFetches += 1;
     const payload = {
       asset_base_url: baseUrl,
       projects: [
@@ -304,6 +311,9 @@ const server = http.createServer((req, res) => {
   }
 
   if (url.pathname.endsWith("preview.glb")) {
+    if (url.pathname.includes("/v002/preview.glb")) {
+      primaryGlbFetches += 1;
+    }
     res.writeHead(200, { "Content-Type": "model/gltf-binary" });
     res.end(glbBytes);
     return;
@@ -324,140 +334,54 @@ const addr = server.address();
 baseUrl = `http://127.0.0.1:${addr.port}`;
 console.log(`[smoke] Loopback server listening at ${baseUrl}`);
 
-const consoleErrors = [];
-const pageErrors = [];
-const externalRequests = [];
-
-const browser = await chromium.launch({
-  headless: true,
-  args: ["--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"],
-});
+const browser = await launchStudioBrowser();
 
 try {
   // === Test 1: Interactive 3D Studio Mode ===
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-  page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(`[studio] ${msg.text()}`);
+  const studioSummary = await verifyInteractiveStudio(browser, {
+    studioUrl: `${baseUrl}/studio?project=2026-12-09-p2s-coupon&iteration=v002`,
+    outDir: OUT_DIR,
+    expectedDecisionId: "dec_001",
+    minTriangles: 1000,
+    screenshotPrefix: "studio_smoke",
+    checkSectionAndScaleProp: true,
+    checkFlushWarning: true,
+    checkEmptyDryTempNaN: true,
+    checkRefreshDoesNotReloadGlb: true,
+    expectedM620Swaps: 2,
   });
-  page.on("pageerror", (err) => pageErrors.push(`[studio] ${err.message}`));
-  page.on("request", (req) => {
-    const u = req.url();
-    if (!u.startsWith("http://127.0.0.1") && !u.startsWith("data:") && !u.startsWith("blob:")) {
-      externalRequests.push(u);
-    }
-  });
-
-  await page.goto(`${baseUrl}/studio?project=2026-12-09-p2s-coupon&iteration=v002`, {
-    waitUntil: "domcontentloaded",
-  });
-  await page.waitForFunction(() => window.__HARNESS_STUDIO_READY__ === true, null, {
-    timeout: 15000,
-  });
-
-  const metrics = await page.evaluate(() => window.__HARNESS_STUDIO__?.getMetrics());
-  console.log("[smoke] Studio metrics:", metrics);
-  if (!metrics || !metrics.loaded || metrics.triangles < 1000) {
-    throw new Error(`Invalid loaded metrics: ${JSON.stringify(metrics)}`);
+  console.log("[smoke] Studio metrics:", studioSummary.metrics);
+  if (studioStateFetches < 2) {
+    throw new Error(`Expected >=2 /api/studio-state fetches (initial + refresh), got ${studioStateFetches}`);
   }
-
-  // Verify Decision Card & Dimension HUD are visible
-  await page.waitForSelector('[data-testid="dimension-hud-pill"]');
-  await page.waitForSelector('[data-testid="decision-card-dec_001"]');
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_default.png") });
-
-  // Toggle Overhang Heatmap GLSL Shader
-  await page.click('[data-testid="toggle-overhang"]');
-  await page.waitForSelector('[data-testid="overhang-legend"]');
-  await page.waitForTimeout(250);
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_overhang.png") });
-
-  // Turn off overhang, activate X Section Cap + Scale Prop €1 Coin
-  await page.click('[data-testid="toggle-overhang"]');
-  await page.selectOption('select[aria-label="Scale reference prop"]', "coin_eur1");
-  await page.click('button:has-text("x")');
-  await page.waitForTimeout(250);
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_section_x.png") });
-
-  // Verify Pre-Flight Safety Gate + AMS 2 Pro >48°C Hard Interlock
-  await page.click('[data-testid="tab-preflight"]');
-  await page.waitForSelector('[data-testid="preflight-panel"]');
-  await page.waitForSelector('[data-testid="flush-warning-banner"]');
-  await page.waitForSelector('[data-testid="air-quality-banner"]');
-
-  const startBtnInitiallyDisabled = await page.isDisabled('[data-testid="confirm-start-print-btn"]');
-  if (!startBtnInitiallyDisabled) {
-    throw new Error("Confirm & Start Print button must be disabled before 4/4 checklist checks!");
+  if (primaryGlbFetches !== 1) {
+    throw new Error(
+      `GLB reload regression: refreshState() triggered ${primaryGlbFetches} fetches of v002/preview.glb (expected 1)!`
+    );
   }
-
-  // Click PETG-CF 65 °C drying preset -> must HARD-DISABLE start-ams-drying-btn due to PLA trays
-  await page.click('[data-testid="preset-petg-dry-65"]');
-  await page.waitForSelector('[data-testid="ams-dry-block-reason"]');
-  const dryBtnBlockedNoCheck = await page.isDisabled('[data-testid="start-ams-drying-btn"]');
-  await page.check('[data-testid="confirm-pla-removed-checkbox"]');
-  const dryBtnBlockedWithPlaTrays = await page.isDisabled('[data-testid="start-ams-drying-btn"]');
-  if (!dryBtnBlockedNoCheck || !dryBtnBlockedWithPlaTrays) {
-    throw new Error("AMS >48 °C drying button MUST remain hard-disabled when PLA trays are reported!");
-  }
-
-  // Verify NaN / empty temperature input remains fail-closed hard-disabled
-  await page.fill('input[aria-label="AMS drying temperature Celsius"]', "");
-  const dryBtnBlockedOnEmpty = await page.isDisabled('[data-testid="start-ams-drying-btn"]');
-  if (!dryBtnBlockedOnEmpty) {
-    throw new Error("AMS drying button MUST remain hard-disabled when temperature is empty/NaN!");
-  }
-  await page.click('[data-testid="preset-petg-dry-65"]');
-  await page.waitForTimeout(250);
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_preflight.png") });
-
-  // Switch to Diff View (<View> synchronized dual viewport)
-  await page.click('button:has-text("Diff")');
-  await page.waitForTimeout(450);
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_diff.png") });
-
-  // Switch to G-code Scrubber (.gcode.3mf + Bambu M620 -> T<n>)
-  await page.click('button:has-text("G-code")');
-  await page.waitForTimeout(450);
-  await page.screenshot({ path: path.join(OUT_DIR, "studio_smoke_gcode.png") });
-
-  await page.close();
+  console.log(
+    `[smoke] Refresh invariance OK: ${studioStateFetches} state fetches, ${primaryGlbFetches} primary GLB fetch.`
+  );
 
   // === Test 2: Full-Bleed Render Pack Mode (?mode=render-pack) ===
-  const rpPage = await browser.newPage({ viewport: { width: 800, height: 600 } });
-  rpPage.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(`[render-pack] ${msg.text()}`);
-  });
-  rpPage.on("pageerror", (err) => pageErrors.push(`[render-pack] ${err.message}`));
-
-  await rpPage.goto(
-    `${baseUrl}/studio?mode=render-pack&project=2026-12-09-p2s-coupon&iteration=v002&view=iso`,
-    { waitUntil: "domcontentloaded" }
-  );
-  await rpPage.waitForFunction(() => window.__HARNESS_STUDIO_READY__ === true, null, {
-    timeout: 15000,
+  const rpSummary = await verifyRenderPackMode(browser, {
+    renderPackUrl: `${baseUrl}/studio?mode=render-pack&project=2026-12-09-p2s-coupon&iteration=v002&view=iso`,
+    outDir: OUT_DIR,
   });
 
-  // Verify NO sidebar/header chrome is rendered in render-pack mode
-  const headerCount = await rpPage.locator("header").count();
-  if (headerCount !== 0) {
-    throw new Error(`render-pack mode should hide chrome, found ${headerCount} <header> elements`);
-  }
-
-  for (const v of ["iso", "front", "top", "right", "section_x", "section_y", "overhang"]) {
-    await rpPage.evaluate(async (viewName) => {
-      await window.__HARNESS_STUDIO__.setView(viewName);
-    }, v);
-    if (v === "iso" || v === "overhang" || v === "section_x") {
-      await rpPage.screenshot({ path: path.join(OUT_DIR, `render_pack_${v}.png`) });
-    }
-  }
-  await rpPage.close();
+  const externalRequests = [...studioSummary.externalRequests, ...rpSummary.externalRequests];
+  const consoleErrors = [...studioSummary.consoleErrors, ...rpSummary.consoleErrors];
+  const pageErrors = [...studioSummary.pageErrors, ...rpSummary.pageErrors];
+  const webglErrors = [...studioSummary.webglErrors, ...rpSummary.webglErrors];
 
   if (externalRequests.length > 0) {
-    throw new Error(`CSP violation: external network requests detected: ${externalRequests.join(", ")}`);
-  }
-  if (consoleErrors.length > 0 || pageErrors.length > 0) {
     throw new Error(
-      `Browser errors detected:\nConsole: ${consoleErrors.join("\n")}\nPage: ${pageErrors.join("\n")}`
+      `CSP violation: external network requests detected: ${externalRequests.join(", ")}`
+    );
+  }
+  if (consoleErrors.length > 0 || pageErrors.length > 0 || webglErrors.length > 0) {
+    throw new Error(
+      `Browser errors detected:\nConsole: ${consoleErrors.join("\n")}\nPage: ${pageErrors.join("\n")}\nWebGL: ${webglErrors.join("\n")}`
     );
   }
 

@@ -1,0 +1,181 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { parseGlbAssetExtras } from "../src/lib/modelLoader.ts";
+import {
+  extractStructuredPayload,
+  extractTextFromToolResult,
+  parseQueryConfig,
+  StudioMcpBridge,
+} from "../src/lib/mcpBridge.ts";
+import {
+  createInitialViewportState,
+  viewportReducer,
+} from "../src/state/useViewportState.ts";
+
+function buildMockGlb(jsonObj: unknown): ArrayBuffer {
+  const jsonText = JSON.stringify(jsonObj);
+  const rawJson = new TextEncoder().encode(jsonText);
+  const paddedLen = (rawJson.byteLength + 3) & ~3;
+  const buf = new ArrayBuffer(20 + paddedLen);
+  const view = new DataView(buf);
+  view.setUint32(0, 0x46546c67, true); // "glTF"
+  view.setUint32(4, 2, true); // version 2
+  view.setUint32(8, 20 + paddedLen, true);
+  view.setUint32(12, paddedLen, true);
+  view.setUint32(16, 0x4e4f534a, true); // "JSON"
+  const out = new Uint8Array(buf, 20, paddedLen);
+  out.fill(0x20);
+  out.set(rawJson);
+  return buf;
+}
+
+test("parseGlbAssetExtras extracts glTF 2.0 asset.extras and rejects invalid buffers", () => {
+  const glb = buildMockGlb({
+    asset: {
+      version: "2.0",
+      extras: {
+        harness_up_axis: "Y",
+        harness_units: "m",
+        source_bbox_mm: [40, 30, 20],
+        brep_faces: [
+          {
+            face_id: 0,
+            first_tri: 0,
+            last_tri: 11,
+            geom_type: "plane",
+            area_mm2: 1200,
+            center_cad_mm: [0, 0, 0],
+            normal_cad: [0, 0, -1],
+          },
+        ],
+      },
+    },
+  });
+  const extras = parseGlbAssetExtras(glb);
+  assert.ok(extras);
+  assert.equal(extras.harness_up_axis, "Y");
+  assert.equal(extras.harness_units, "m");
+  assert.equal(extras.brep_faces?.length, 1);
+
+  assert.equal(parseGlbAssetExtras(new ArrayBuffer(8)), null);
+  const badMagic = new ArrayBuffer(32);
+  assert.equal(parseGlbAssetExtras(badMagic), null);
+});
+
+test("extractStructuredPayload reads structuredContent and text JSON fallback", () => {
+  const payload = {
+    asset_base_url: "http://127.0.0.1:9999",
+    projects: [],
+    active_project_id: "p1",
+    active_iteration: "v001",
+    prev_iteration: null,
+    state: null,
+    artifacts: {
+      preview_glb_url: "/projects/p1/iterations/v001/preview.glb",
+      prev_preview_glb_url: null,
+      model_stl_url: null,
+      model_3mf_url: null,
+      plate_gcode_3mf_url: null,
+      renders: [],
+    },
+  };
+
+  assert.equal(
+    extractStructuredPayload({ structuredContent: payload })?.active_project_id,
+    "p1"
+  );
+  assert.equal(
+    extractStructuredPayload({
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+    })?.active_iteration,
+    "v001"
+  );
+  assert.equal(extractStructuredPayload({ content: [{ type: "text", text: "plain" }] }), null);
+  assert.equal(extractStructuredPayload(null), null);
+});
+
+test("extractTextFromToolResult and parseQueryConfig handle edge cases", () => {
+  assert.equal(
+    extractTextFromToolResult({
+      content: [
+        { type: "text", text: "Line A" },
+        { type: "image" },
+        { type: "text", text: "Line B" },
+      ],
+    }),
+    "Line A Line B"
+  );
+
+  const cfg = parseQueryConfig(
+    "?mode=render-pack&assetBase=http://127.0.0.1:4321///&project=demo&iteration=v002&view=section_x&material=petg_cf"
+  );
+  assert.equal(cfg.mode, "render-pack");
+  assert.equal(cfg.assetBase, "http://127.0.0.1:4321");
+  assert.equal(cfg.project, "demo");
+  assert.equal(cfg.iteration, "v002");
+  assert.equal(cfg.view, "section_x");
+  assert.equal(cfg.material, "petg_cf");
+
+  const fallback = parseQueryConfig("?view=invalid_view", "http://127.0.0.1:8080/");
+  assert.equal(fallback.mode, "studio");
+  assert.equal(fallback.view, "iso");
+  assert.equal(fallback.assetBase, "http://127.0.0.1:8080");
+});
+
+test("StudioMcpBridge fails closed for hardware actions when disconnected and disposes cleanly", async () => {
+  const bridge = new StudioMcpBridge();
+  assert.equal(bridge.resolveAssetUrl("/projects/p1/a.glb", "http://127.0.0.1:5000/"), "http://127.0.0.1:5000/projects/p1/a.glb");
+  assert.equal(bridge.resolveAssetUrl("data:image/png;base64,AAA"), "data:image/png;base64,AAA");
+  assert.equal(bridge.resolveAssetUrl(null), null);
+
+  const startPrintRes = await bridge.startPrint("p1", "t1", {
+    bed_clear_confirmed: true,
+    plate_clean_and_correct: true,
+    material_and_ventilation_ok: true,
+    nozzle_and_preview_verified: true,
+  });
+  assert.equal(startPrintRes.ok, false);
+
+  const dryRes = await bridge.startAmsDrying({
+    temp_c: 45,
+    duration_h: 4,
+    human_pla_removed_confirmed: false,
+    has_external_24v_adapter: false,
+    rotate_tray: false,
+  });
+  assert.equal(dryRes.ok, false);
+
+  await bridge.dispose();
+  assert.equal(bridge.getCapabilities().connected, false);
+  assert.equal(bridge.getCapabilities().standalone, true);
+});
+
+test("viewportReducer handles caliper, escape, spool override, and render-pack view transitions", () => {
+  const baseCfg = parseQueryConfig("?project=demo");
+  let state = createInitialViewportState(baseCfg);
+  assert.equal(state.showPlate, true);
+
+  // Caliper two-point pick + reset on third pick
+  state = viewportReducer(state, { type: "TOGGLE_CALIPER" });
+  assert.equal(state.caliper.active, true);
+  state = viewportReducer(state, { type: "PICK_CALIPER_POINT", cadPoint: [0, 0, 0] });
+  state = viewportReducer(state, { type: "PICK_CALIPER_POINT", cadPoint: [10, 0, 0] });
+  assert.deepEqual(state.caliper.pointBCad, [10, 0, 0]);
+  state = viewportReducer(state, { type: "HANDLE_ESCAPE" });
+  assert.equal(state.caliper.active, false);
+  assert.equal(state.caliper.pointACad, null);
+
+  // Manual filament preset override is preserved across subsequent payload material syncs
+  state = viewportReducer(state, { type: "SET_FILAMENT_PRESET", preset: "pla_white" });
+  state = viewportReducer(state, { type: "SYNC_MATERIAL_PRESET", materialId: "petg_cf" });
+  assert.equal(state.filamentPreset, "pla_white");
+
+  // Render-pack section_x centers on model center X
+  state = viewportReducer(state, {
+    type: "APPLY_RENDER_PACK_VIEW",
+    view: "section_x",
+    centerCadMm: [12.5, -4, 8],
+  });
+  assert.deepEqual(state.section, { axis: "x", offsetMm: 12.5, invert: false });
+  assert.equal(state.showOverhang, false);
+});

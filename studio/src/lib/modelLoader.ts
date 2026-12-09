@@ -3,8 +3,6 @@ import { acceleratedRaycast, computeBoundsTree, disposeBoundsTree } from "three-
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
-import { USDZExporter } from "three/examples/jsm/exporters/USDZExporter.js";
-import { unzipSync, strFromU8 } from "fflate";
 import type {
   BRepFaceMeta,
   GeometryQAReport,
@@ -14,6 +12,8 @@ import type {
 } from "../types/studio";
 import { resolveModelTransform, threeToCadMm, verifyBboxAgainstQa } from "./coords";
 
+const IDENTITY_MATRIX = new THREE.Matrix4();
+
 // Register three-mesh-bvh prototype extensions once
 let bvhPatched = false;
 export function ensureBvhPatched(): void {
@@ -22,6 +22,19 @@ export function ensureBvhPatched(): void {
   THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
   THREE.Mesh.prototype.raycast = acceleratedRaycast;
   bvhPatched = true;
+}
+
+/**
+ * Safely dispose GPU geometry and BVH bounds tree for a loaded 3D model.
+ */
+export function disposeLoadedModel(m: LoadedModelData | null): void {
+  if (!m) return;
+  try {
+    m.geometry.disposeBoundsTree?.();
+    m.geometry.dispose();
+  } catch {
+    // ignore disposal errors
+  }
 }
 
 /**
@@ -131,13 +144,34 @@ function mergeGeometriesSimple(
   return merged;
 }
 
+function collectMeshGeometries(root: THREE.Object3D): THREE.BufferGeometry[] {
+  const meshes: THREE.BufferGeometry[] = [];
+  root.updateMatrixWorld(true);
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh && obj.geometry instanceof THREE.BufferGeometry) {
+      const cloned = obj.geometry.clone();
+      // Only bake non-identity node transforms (export.py uses identity root node)
+      if (!obj.matrixWorld.equals(IDENTITY_MATRIX)) {
+        cloned.applyMatrix4(obj.matrixWorld);
+      }
+      meshes.push(cloned);
+      obj.geometry.dispose();
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m.dispose());
+      } else if (obj.material) {
+        obj.material.dispose();
+      }
+    }
+  });
+  return meshes;
+}
+
 function finalizeGeometryBounds(
   geometry: THREE.BufferGeometry,
   format: "glb" | "stl" | "3mf",
   extras: GlbAssetExtras | null,
   qaGeometry: GeometryQAReport | null | undefined,
-  sourceUrl: string,
-  subParts?: Array<{ geometry: THREE.BufferGeometry; colorHex?: string }>
+  sourceUrl: string
 ): LoadedModelData {
   ensureBvhPatched();
 
@@ -209,7 +243,6 @@ function finalizeGeometryBounds(
   return {
     format,
     geometry,
-    geometries: subParts,
     extras,
     brepFaces,
     scale,
@@ -222,24 +255,6 @@ function finalizeGeometryBounds(
     bboxWarning,
     sourceUrl,
   };
-}
-
-/**
- * Parse Bambu `.3mf` Metadata/project_settings.config filament hex colors if present.
- */
-function extractBambu3mfColors(buffer: ArrayBuffer): string[] {
-  try {
-    const files = unzipSync(new Uint8Array(buffer));
-    const projRaw = files["Metadata/project_settings.config"];
-    if (!projRaw) return [];
-    const parsed = JSON.parse(strFromU8(projRaw)) as { filament_colour?: string[] };
-    if (Array.isArray(parsed.filament_colour)) {
-      return parsed.filament_colour.filter((c) => typeof c === "string" && c.startsWith("#"));
-    }
-  } catch {
-    // ignore optional Bambu metadata
-  }
-  return [];
 }
 
 export async function loadModelFromBuffer(
@@ -257,25 +272,7 @@ export async function loadModelFromBuffer(
       }
     );
 
-    const meshes: THREE.BufferGeometry[] = [];
-    gltf.scene.updateMatrixWorld(true);
-    gltf.scene.traverse((obj) => {
-      if (obj instanceof THREE.Mesh && obj.geometry instanceof THREE.BufferGeometry) {
-        const cloned = obj.geometry.clone();
-        // Only bake non-identity node transforms (export.py uses identity root node)
-        if (!obj.matrixWorld.equals(new THREE.Matrix4())) {
-          cloned.applyMatrix4(obj.matrixWorld);
-        }
-        meshes.push(cloned);
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) {
-          obj.material.forEach((m) => m.dispose());
-        } else if (obj.material) {
-          obj.material.dispose();
-        }
-      }
-    });
-
+    const meshes = collectMeshGeometries(gltf.scene);
     if (meshes.length === 0) {
       throw new Error("GLB archive contains no mesh primitives");
     }
@@ -291,39 +288,15 @@ export async function loadModelFromBuffer(
     return finalizeGeometryBounds(geometry, "stl", null, qaGeometry, sourceUrl);
   }
 
-  // .3mf fallback
-  const colors = extractBambu3mfColors(buffer);
+  // .3mf fallback — merge directly and dispose intermediate geometries
   const loader = new ThreeMFLoader();
   const group = loader.parse(buffer);
-  group.updateMatrixWorld(true);
-
-  const subParts: Array<{ geometry: THREE.BufferGeometry; colorHex?: string }> = [];
-  const rawGeoms: THREE.BufferGeometry[] = [];
-  let partIdx = 0;
-
-  group.traverse((obj) => {
-    if (obj instanceof THREE.Mesh && obj.geometry instanceof THREE.BufferGeometry) {
-      const cloned = obj.geometry.clone();
-      if (!obj.matrixWorld.equals(new THREE.Matrix4())) {
-        cloned.applyMatrix4(obj.matrixWorld);
-      }
-      rawGeoms.push(cloned);
-      subParts.push({ geometry: cloned, colorHex: colors[partIdx % Math.max(1, colors.length)] });
-      obj.geometry.dispose();
-      if (Array.isArray(obj.material)) {
-        obj.material.forEach((m) => m.dispose());
-      } else if (obj.material) {
-        obj.material.dispose();
-      }
-      partIdx++;
-    }
-  });
-
+  const rawGeoms = collectMeshGeometries(group);
   if (rawGeoms.length === 0) {
     throw new Error("3MF archive contains no mesh geometry");
   }
-  const merged = mergeGeometriesSimple(rawGeoms, false);
-  return finalizeGeometryBounds(merged, "3mf", null, qaGeometry, sourceUrl, subParts);
+  const merged = mergeGeometriesSimple(rawGeoms, true);
+  return finalizeGeometryBounds(merged, "3mf", null, qaGeometry, sourceUrl);
 }
 
 /**
@@ -379,51 +352,4 @@ export function buildBrepFaceHighlightGeometry(
     out.computeVertexNormals();
   }
   return out;
-}
-
-/**
- * Export the current model to an Apple AR Quick Look `.usdz` file (Y-up meters!)
- * using Three.js `USDZExporter({ quickLookCompatible: true })`.
- */
-export async function exportModelToUsdz(
-  model: LoadedModelData,
-  colorHex: string,
-  filename = "model.usdz"
-): Promise<{ bytes: number; filename: string }> {
-  const exporter = new USDZExporter();
-  const root = new THREE.Group();
-  root.name = "HarnessModelAR";
-
-  const mat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(colorHex),
-    roughness: 0.42,
-    metalness: 0.04,
-  });
-
-  const mesh = new THREE.Mesh(model.geometry.clone(), mat);
-  // AR Quick Look expects Y-up meters (1 unit = 1 m); scene units are mm (model.scale * 0.001)
-  const arScale = model.scale * 0.001;
-  mesh.scale.set(arScale, arScale, arScale);
-  mesh.rotation.set(model.rotation[0], model.rotation[1], model.rotation[2]);
-  root.add(mesh);
-  root.updateMatrixWorld(true);
-
-  const usdzBytes = await exporter.parseAsync(root, {
-    quickLookCompatible: true,
-    includeAnchoringProperties: true,
-  });
-
-  const blob = new Blob([usdzBytes], { type: "model/vnd.usdz+zip" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-
-  mesh.geometry.dispose();
-  mat.dispose();
-  return { bytes: usdzBytes.byteLength, filename };
 }

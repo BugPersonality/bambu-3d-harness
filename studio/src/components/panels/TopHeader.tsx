@@ -8,19 +8,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import type { StudioStatePayload } from "../../types/studio";
-
-interface TopHeaderProps {
-  payload: StudioStatePayload | null;
-  selectedProjectId: string | null;
-  selectedIteration: string | null;
-  darkViewport: boolean;
-  loading: boolean;
-  onSelectProject: (projectId: string) => void;
-  onSelectIteration: (iteration: string) => void;
-  onRefresh: () => void;
-  onToggleDarkViewport: () => void;
-}
+import { useStudio } from "../../state/StudioContext";
 
 const PIPELINE_STEPS = [
   { id: "explore", label: "Explore", phases: ["intake"] },
@@ -46,17 +34,22 @@ const DEFAULT_AMS_DOTS = [
   { slot: 4, name: "PETG-CF Black", color: "#1F2937" },
 ];
 
-export function TopHeader({
-  payload,
-  selectedProjectId,
-  selectedIteration,
-  darkViewport,
-  loading,
-  onSelectProject,
-  onSelectIteration,
-  onRefresh,
-  onToggleDarkViewport,
-}: TopHeaderProps) {
+export function TopHeader() {
+  const {
+    payload,
+    queryConfig,
+    loadingState,
+    modelLoading,
+    viewport,
+    dispatch,
+    refreshState,
+  } = useStudio();
+
+  const selectedProjectId = payload?.active_project_id ?? queryConfig.project;
+  const selectedIteration = payload?.active_iteration ?? queryConfig.iteration;
+  const darkViewport = viewport.darkViewport;
+  const loading = loadingState || modelLoading;
+
   const projects = payload?.projects ?? [];
   const iterations = payload?.state?.iterations ?? [];
   const currentPhase = payload?.state?.phase ?? "intake";
@@ -102,7 +95,7 @@ export function TopHeader({
           <select
             aria-label="Project"
             value={selectedProjectId ?? ""}
-            onChange={(e) => onSelectProject(e.target.value)}
+            onChange={(e) => void refreshState(e.target.value, null)}
             className="bg-slate-900 border border-slate-700/80 rounded-md px-2 py-1 text-xs text-slate-100 max-w-[200px] truncate focus:outline-none focus:border-sky-500"
           >
             {projects.length === 0 && <option value="">No project loaded</option>}
@@ -116,15 +109,13 @@ export function TopHeader({
           <select
             aria-label="Iteration"
             value={selectedIteration ?? ""}
-            onChange={(e) => onSelectIteration(e.target.value)}
+            onChange={(e) => void refreshState(selectedProjectId, e.target.value)}
             className="bg-slate-900 border border-slate-700/80 rounded-md px-2 py-1 text-xs font-mono text-sky-300 focus:outline-none focus:border-sky-500"
           >
             {iterations.length === 0 && selectedIteration && (
               <option value={selectedIteration}>{selectedIteration}</option>
             )}
-            {iterations.length === 0 && !selectedIteration && (
-              <option value="">—</option>
-            )}
+            {iterations.length === 0 && !selectedIteration && <option value="">—</option>}
             {iterations.map((it) => (
               <option key={it.version} value={it.version}>
                 {it.version}
@@ -135,7 +126,7 @@ export function TopHeader({
 
           <button
             type="button"
-            onClick={onRefresh}
+            onClick={() => void refreshState(selectedProjectId, selectedIteration)}
             title="Refresh project state"
             className="p-1.5 rounded-md border border-slate-700/80 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 transition cursor-pointer"
           >
@@ -173,8 +164,10 @@ export function TopHeader({
           {/* Viewport Theme Toggle */}
           <button
             type="button"
-            onClick={onToggleDarkViewport}
-            title={darkViewport ? "Switch viewport to light studio" : "Switch viewport to dark studio"}
+            onClick={() => dispatch({ type: "TOGGLE_DARK_VIEWPORT" })}
+            title={
+              darkViewport ? "Switch viewport to light studio" : "Switch viewport to dark studio"
+            }
             className="p-1.5 rounded-md border border-slate-700/80 bg-slate-900 text-slate-300 hover:text-white hover:bg-slate-800 transition cursor-pointer"
           >
             {darkViewport ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}

@@ -951,8 +951,9 @@ class BambuP2SLanAdapter(PrinterAdapter):
     def disconnect(self) -> None:
         if self._client is not None:
             try:
+                with contextlib.suppress(Exception):
+                    self._client.disconnect()
                 self._client.loop_stop()
-                self._client.disconnect()
             finally:
                 self._client = None
         with self._state_lock:
@@ -988,12 +989,14 @@ class BambuP2SLanAdapter(PrinterAdapter):
             ftp.login(user="bblp", passwd=creds.access_code)
             ftp.prot_p()
             return ftp
-        except BaseException:
+        except Exception as exc:
             with contextlib.suppress(OSError):
                 ftp.close()
-            raise
+            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            raise RuntimeError(f"FTPS connection failed: {safe_msg}") from None
 
     def list_files(self, remote_dir: str | None = None) -> list[str]:
+        creds = self._require_credentials()
         ftp = self._open_ftps()
         try:
             target_dir = remote_dir
@@ -1004,6 +1007,9 @@ class BambuP2SLanAdapter(PrinterAdapter):
             else:
                 ftp.cwd(target_dir)
             return list(ftp.nlst())
+        except Exception as exc:
+            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            raise RuntimeError(f"FTPS list_files failed: {safe_msg}") from None
         finally:
             try:
                 ftp.quit()
@@ -1016,6 +1022,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
             raise ValueError(
                 f"Invalid FTPS remote filename {filename!r}: must be a plain basename"
             )
+        creds = self._require_credentials()
         ftp = self._open_ftps()
         try:
             if self._probed_remote_dir is None or self._probed_uri_prefix is None:
@@ -1028,6 +1035,9 @@ class BambuP2SLanAdapter(PrinterAdapter):
 
             ftp.storbinary(f"STOR {filename}", io.BytesIO(data))
             return f"{uri_prefix}{filename}"
+        except Exception as exc:
+            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            raise RuntimeError(f"FTPS upload failed: {safe_msg}") from None
         finally:
             try:
                 ftp.quit()
@@ -1277,6 +1287,25 @@ class MockP2SAdapter(PrinterAdapter):
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"state": state, "captured_at": utc_now()}
+            )
+
+    def set_temperatures(
+        self,
+        *,
+        nozzle_temp_c: float,
+        bed_temp_c: float,
+        nozzle_target_c: float = 0.0,
+        bed_target_c: float = 0.0,
+    ) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "nozzle_temp_c": nozzle_temp_c,
+                    "bed_temp_c": bed_temp_c,
+                    "nozzle_target_c": nozzle_target_c,
+                    "bed_target_c": bed_target_c,
+                    "captured_at": utc_now(),
+                }
             )
 
     def set_nozzle_diameter(self, diameter_mm: float) -> None:

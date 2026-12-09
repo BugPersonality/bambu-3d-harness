@@ -112,7 +112,7 @@ export function ViewportToolbar({
   };
 
   return (
-    <div className="pointer-events-none absolute bottom-3 left-3 right-3 z-20 flex flex-col items-center gap-2">
+    <div className="pointer-events-none absolute bottom-2 left-2 right-2 z-20 flex flex-col items-center gap-1.5">
       {/* Contextual Solid Section Plane Slider */}
       {viewMode === "inspect" && section.axis !== "none" && (
         <div className="pointer-events-auto flex items-center gap-3 rounded-xl bg-slate-950/92 border border-sky-500/50 px-3.5 py-2 text-xs text-slate-200 backdrop-blur shadow-xl">
@@ -156,7 +156,7 @@ export function ViewportToolbar({
       )}
 
       {/* Main Floating Inspection Dock */}
-      <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-xl bg-slate-950/90 border border-slate-700/80 px-2 py-1.5 backdrop-blur shadow-2xl text-xs">
+      <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-0.5 rounded-xl bg-slate-950/90 border border-slate-700/80 px-1.5 py-1 backdrop-blur shadow-2xl text-xs">
         {/* View Mode Switcher */}
         <div className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1">
           <button
@@ -263,16 +263,23 @@ export function ViewportToolbar({
           </button>
         )}
 
-        {/* CAD Silhouette Edges */}
+        {/* CAD Silhouette Edges (hidden while Overhang heatmap is active) */}
         {viewMode === "inspect" && (
           <button
             type="button"
+            disabled={showOverhang}
             onClick={onToggleEdges}
-            title="Toggle CAD crease edges"
-            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
-              showEdges
-                ? "bg-slate-800 border-slate-600 text-slate-100"
-                : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+            title={
+              showOverhang
+                ? "CAD crease edges are hidden while Overhang heatmap is active"
+                : "Toggle CAD crease edges"
+            }
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border transition ${
+              showOverhang
+                ? "bg-transparent border-transparent text-slate-600 opacity-50 cursor-not-allowed"
+                : showEdges
+                  ? "bg-slate-800 border-slate-600 text-slate-100 cursor-pointer"
+                  : "bg-transparent border-transparent text-slate-400 hover:text-slate-200 cursor-pointer"
             }`}
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />

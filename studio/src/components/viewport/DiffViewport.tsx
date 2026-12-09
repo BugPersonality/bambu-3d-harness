@@ -54,9 +54,9 @@ export function DiffViewport({
     ? Math.max(40, ...primary.bboxSizeCadMm)
     : 80;
   const initialCamPos: [number, number, number] = [
-    center[0] + span * 1.25,
-    center[1] + span * 1.0,
-    center[2] + span * 1.25,
+    center[0] + span * 1.75,
+    center[1] + span * 1.35,
+    center[2] + span * 1.75,
   ];
 
   const syncControls = useCallback(

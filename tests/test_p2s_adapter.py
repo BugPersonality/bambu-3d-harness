@@ -558,3 +558,50 @@ def test_implicit_ftps_retrlines_retrbinary_unwrap_and_publish_checks(
     # N4: Reject FTP command-injection filenames
     with pytest.raises(ValueError, match="Invalid FTPS remote filename"):
         adapter._upload_plate_bytes(b"data", "bad\r\nDELE foo.3mf")
+
+
+def test_lan_adapter_disconnect_order_and_ftps_error_redaction() -> None:
+    """M6: disconnect() runs before loop_stop(); L5: FTPS errors redact access_code."""
+    secret = "TOP_SECRET_ACCESS_42"
+    store = InMemoryCredentialStore(
+        {
+            "default": PrinterCredentials(
+                ip="192.168.1.50", serial="01P00A000000001", access_code=secret
+            )
+        }
+    )
+
+    class _OrderRecordingMqtt:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def disconnect(self) -> None:
+            self.events.append("disconnect")
+
+        def loop_stop(self) -> None:
+            self.events.append("loop_stop")
+
+    class _FailingFtp:
+        def connect(self, **_kwargs: Any) -> str:
+            return "220 ready"
+
+        def login(self, user: str, passwd: str) -> str:
+            raise ftplib.error_perm(f"530 Login failed for {user}:{passwd}")
+
+        def close(self) -> None:
+            return None
+
+    adapter = BambuP2SLanAdapter(
+        store,
+        ftp_factory=lambda: _FailingFtp(),  # type: ignore[arg-type,return-value]
+    )
+    fake_mqtt = _OrderRecordingMqtt()
+    adapter._client = fake_mqtt  # type: ignore[assignment]
+    adapter.disconnect()
+    assert fake_mqtt.events == ["disconnect", "loop_stop"]
+
+    with pytest.raises(RuntimeError) as exc_info:
+        adapter.list_files()
+    assert exc_info.value.__cause__ is None
+    assert secret not in str(exc_info.value)
+    assert secret not in "".join(traceback.format_exception(exc_info.value))

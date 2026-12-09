@@ -25,7 +25,7 @@ export function SectionCap({
   rotation,
   clippingPlane,
   capColor = "#38BDF8",
-  capSize = 360,
+  capSize = 640,
 }: SectionCapProps) {
   const { planePos, planeQuat } = useMemo(() => {
     if (!clippingPlane) {
@@ -34,7 +34,9 @@ export function SectionCap({
         planeQuat: new THREE.Quaternion(),
       };
     }
-    const pos = clippingPlane.normal.clone().multiplyScalar(-clippingPlane.constant);
+    // Project the P2S build-volume center (0, 128, 0) onto the clipping plane so
+    // vertical X/Y sections cover the entire 0..256 mm build height with margin.
+    const pos = clippingPlane.projectPoint(new THREE.Vector3(0, 128, 0), new THREE.Vector3());
     const quat = new THREE.Quaternion().setFromUnitVectors(
       new THREE.Vector3(0, 0, 1),
       clippingPlane.normal.clone().normalize()

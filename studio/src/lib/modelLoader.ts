@@ -47,7 +47,10 @@ export function parseGlbAssetExtras(buffer: ArrayBuffer): GlbAssetExtras | null 
   }
 }
 
-function mergeGeometriesSimple(geometries: THREE.BufferGeometry[]): THREE.BufferGeometry {
+function mergeGeometriesSimple(
+  geometries: THREE.BufferGeometry[],
+  disposeInputs = false
+): THREE.BufferGeometry {
   if (geometries.length === 1) {
     return geometries[0];
   }
@@ -120,6 +123,11 @@ function mergeGeometriesSimple(geometries: THREE.BufferGeometry[]): THREE.Buffer
     merged.setAttribute("color", new THREE.BufferAttribute(colors, 4));
   }
   merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  if (disposeInputs) {
+    for (const g of geometries) {
+      g.dispose();
+    }
+  }
   return merged;
 }
 
@@ -259,13 +267,19 @@ export async function loadModelFromBuffer(
           cloned.applyMatrix4(obj.matrixWorld);
         }
         meshes.push(cloned);
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) {
+          obj.material.forEach((m) => m.dispose());
+        } else if (obj.material) {
+          obj.material.dispose();
+        }
       }
     });
 
     if (meshes.length === 0) {
       throw new Error("GLB archive contains no mesh primitives");
     }
-    const geometry = mergeGeometriesSimple(meshes);
+    const geometry = mergeGeometriesSimple(meshes, true);
     const resolvedExtras =
       extras ?? ((gltf.asset as { extras?: GlbAssetExtras } | undefined)?.extras ?? null);
     return finalizeGeometryBounds(geometry, "glb", resolvedExtras, qaGeometry, sourceUrl);
@@ -295,6 +309,12 @@ export async function loadModelFromBuffer(
       }
       rawGeoms.push(cloned);
       subParts.push({ geometry: cloned, colorHex: colors[partIdx % Math.max(1, colors.length)] });
+      obj.geometry.dispose();
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m.dispose());
+      } else if (obj.material) {
+        obj.material.dispose();
+      }
       partIdx++;
     }
   });
@@ -302,7 +322,7 @@ export async function loadModelFromBuffer(
   if (rawGeoms.length === 0) {
     throw new Error("3MF archive contains no mesh geometry");
   }
-  const merged = mergeGeometriesSimple(rawGeoms);
+  const merged = mergeGeometriesSimple(rawGeoms, false);
   return finalizeGeometryBounds(merged, "3mf", null, qaGeometry, sourceUrl, subParts);
 }
 

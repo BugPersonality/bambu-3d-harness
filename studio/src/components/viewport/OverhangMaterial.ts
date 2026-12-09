@@ -52,10 +52,10 @@ void main() {
   if (vWorldPos.y <= uBedBandMm && down > 0.96) {
     // Emerald bed-contact footprint (Z <= 0.15 mm in CAD / Y <= 0.15 mm in Three.js)
     albedo = uBedColor;
-  } else if (overhangDeg > uWarnMaxDeg) {
+  } else if (overhangDeg > uWarnMaxDeg + 0.25) {
     albedo = uRiskColor;
-  } else if (overhangDeg > uSafeDeg) {
-    float t = clamp((overhangDeg - uSafeDeg) / max(0.001, (uWarnMaxDeg - uSafeDeg)), 0.0, 1.0);
+  } else if (overhangDeg > uSafeDeg + 0.25) {
+    float t = clamp((overhangDeg - (uSafeDeg + 0.25)) / max(0.001, (uWarnMaxDeg - uSafeDeg)), 0.0, 1.0);
     albedo = mix(uWarnColor * 0.95, uWarnColor, t);
   }
 

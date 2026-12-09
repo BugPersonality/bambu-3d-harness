@@ -182,16 +182,50 @@ def test_render_pack_sheet2_ortho_preserves_true_circle_aspect_ratio(tmp_path: P
 
     sheet2_path = iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET2_ORTHO_DIMS
     arr = _verify_diagnostic_png(sheet2_path)
-    # Top-left panel (Top XY view): detect saturated yellow PLA cylinder silhouette (R - B > 60)
+    # Top-left panel (Top XY view): measure the centered bright White PLA cylinder diameter
+    # directly through its center chords (immune to external dimension text/callouts).
     top_left = arr[120:526, 18:790]
-    part_mask = (top_left[:, :, 0] - top_left[:, :, 2]) > 60.0
-    ys, xs = np.nonzero(part_mask)
-    assert len(xs) > 500 and len(ys) > 500
-    w_px = float(xs.max() - xs.min())
-    h_px = float(ys.max() - ys.min())
+    bright = (
+        (top_left[:, :, 0] > 110.0)
+        & (top_left[:, :, 1] > 110.0)
+        & (top_left[:, :, 2] > 110.0)
+        & (np.abs(top_left[:, :, 0] - top_left[:, :, 2]) < 25.0)
+    )
+    cy = top_left.shape[0] // 2
+    cx = top_left.shape[1] // 2
+
+    def _contiguous_span(line_mask: np.ndarray, center_idx: int) -> int:
+        assert bool(line_mask[center_idx]), "Expected rendered cylinder at panel center"
+        lo = center_idx
+        while lo > 0 and line_mask[lo - 1]:
+            lo -= 1
+        hi = center_idx
+        while hi + 1 < len(line_mask) and line_mask[hi + 1]:
+            hi += 1
+        return hi - lo
+
+    w_px = float(_contiguous_span(bright[cy, :], cx))
+    h_px = float(_contiguous_span(bright[:, cx], cy))
+    assert w_px > 100 and h_px > 100
     aspect = w_px / max(h_px, 1.0)
     assert 0.96 <= aspect <= 1.04, (
         f"Expected 1:1 circle on Sheet 2 Top view, got aspect={aspect:.3f}"
+    )
+
+    # L4 regression: <0.5 mm thin parts generate valid Sheet 3 sections without z_max overshoot
+    thin_proj = create_project(
+        slug="thin-shim",
+        goal="Verify thin <0.5 mm part z-slice bounds",
+        repo_root=tmp_path,
+        date_str="2026-12-09",
+    )
+    thin_iter = next_iteration(thin_proj, summary="0.4 mm shim", repo_root=tmp_path)
+    shim = bd.Box(30.0, 20.0, 0.4, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    export_iteration_artifacts(shim, thin_iter, material="pla_basic")
+    thin_manifest = generate_render_pack(thin_proj, "v001", repo_root=tmp_path, backend="python")
+    assert len(thin_manifest.sheets) == 4
+    _verify_diagnostic_png(
+        thin_iter / IterationFiles.RENDERS_DIR / IterationFiles.SHEET3_SECTIONS
     )
 
 

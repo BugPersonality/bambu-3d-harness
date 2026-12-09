@@ -498,3 +498,40 @@ def test_open_non_watertight_shell_and_multisolid_stl_without_networkx(tmp_path:
         coupon_stl, step_path=None, material="pla_basic", render_footprint=False
     )
     assert qa_two.solid_count == 2
+
+
+def test_glb_yuv_meters_matches_3mf_cad_mm_and_catches_oversized_volume(tmp_path: Path) -> None:
+    """H3 regression: preview.glb (glTF 2.0 Y-up m) converts to CAD Z-up mm before QA."""
+    # 1. Standard 40x50x20 mm box: .glb MUST match .3mf bbox_mm, volume, overhang, and pass status
+    box_dir = tmp_path / "box_40_50_20"
+    box = bd.Box(40.0, 50.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res_box = export_iteration_artifacts(box, box_dir, material="pla_basic")
+
+    qa_3mf = run_geometry_qa(res_box.threemf_path, material="pla_basic", render_footprint=False)
+    qa_glb = run_geometry_qa(res_box.glb_path, material="pla_basic", render_footprint=False)
+
+    assert qa_3mf.ok is True
+    assert qa_glb.ok is True
+    assert qa_glb.bbox_mm == pytest.approx(qa_3mf.bbox_mm, abs=0.05)
+    assert qa_glb.bbox_mm == pytest.approx((40.0, 50.0, 20.0), abs=0.05)
+    assert qa_glb.volume_cm3 == pytest.approx(qa_3mf.volume_cm3, abs=0.1)
+    assert qa_glb.volume_cm3 == pytest.approx(40.0, abs=0.1)
+    assert qa_3mf.overhangs is not None and qa_glb.overhangs is not None
+    assert qa_glb.overhangs.max_overhang_angle_deg == pytest.approx(
+        qa_3mf.overhangs.max_overhang_angle_deg, abs=0.1
+    )
+
+    # 2. Oversized 500x500x500 mm cube: .glb MUST fail with EXCEEDS_BUILD_VOLUME just like .3mf!
+    big_dir = tmp_path / "big_500"
+    big_box = bd.Box(500.0, 500.0, 500.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res_big = export_iteration_artifacts(big_box, big_dir, material="pla_basic")
+
+    qa_big_3mf = run_geometry_qa(res_big.threemf_path, material="pla_basic", render_footprint=False)
+    qa_big_glb = run_geometry_qa(res_big.glb_path, material="pla_basic", render_footprint=False)
+
+    assert qa_big_3mf.ok is False
+    assert qa_big_glb.ok is False
+    assert qa_big_glb.bbox_mm == pytest.approx(qa_big_3mf.bbox_mm, abs=0.1)
+    assert qa_big_glb.bbox_mm == pytest.approx((500.0, 500.0, 500.0), abs=0.1)
+    assert any(f.code == "EXCEEDS_BUILD_VOLUME" for f in qa_big_3mf.findings)
+    assert any(f.code == "EXCEEDS_BUILD_VOLUME" for f in qa_big_glb.findings)

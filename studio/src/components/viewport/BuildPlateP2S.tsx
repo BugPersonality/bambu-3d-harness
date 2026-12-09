@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import * as THREE from "three";
 import { Html } from "@react-three/drei";
 import {
@@ -78,9 +78,13 @@ export function BuildPlateP2S({
     hatchGeo.setAttribute("position", new THREE.Float32BufferAttribute(hatchPts, 3));
 
     // 256^3 build volume wireframe
-    const fullBox = new THREE.EdgesGeometry(new THREE.BoxGeometry(sizeX, sizeZ, sizeY));
+    const rawFullBox = new THREE.BoxGeometry(sizeX, sizeZ, sizeY);
+    const fullBox = new THREE.EdgesGeometry(rawFullBox);
+    rawFullBox.dispose();
     // Safe AMS envelope 245 x 245 x 250 mm wireframe
-    const safeAmsBox = new THREE.EdgesGeometry(new THREE.BoxGeometry(amsX, amsZ, amsY));
+    const rawSafeAmsBox = new THREE.BoxGeometry(amsX, amsZ, amsY);
+    const safeAmsBox = new THREE.EdgesGeometry(rawSafeAmsBox);
+    rawSafeAmsBox.dispose();
 
     return {
       minorGridGeo: minorGeo,
@@ -90,6 +94,16 @@ export function BuildPlateP2S({
       amsBoxGeo: safeAmsBox,
     };
   }, [sizeX, sizeY, sizeZ, amsX, amsY, amsZ, cutX, cutY, halfX, halfZ]);
+
+  useEffect(() => {
+    return () => {
+      minorGridGeo.dispose();
+      majorGridGeo.dispose();
+      cutterHatchGeo.dispose();
+      buildBoxGeo.dispose();
+      amsBoxGeo.dispose();
+    };
+  }, [minorGridGeo, majorGridGeo, cutterHatchGeo, buildBoxGeo, amsBoxGeo]);
 
   if (!visible) return null;
 

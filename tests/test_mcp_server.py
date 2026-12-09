@@ -106,7 +106,10 @@ def _raw_http_get(
     """Send an un-normalized raw HTTP request target so client libraries don't collapse `..`."""
     conn = http.client.HTTPConnection(host, port, timeout=5)
     try:
-        conn.putrequest("GET", raw_target, skip_accept_encoding=True)
+        has_custom_host = any(k.lower() == "host" for k in (headers or {}))
+        conn.putrequest(
+            "GET", raw_target, skip_host=has_custom_host, skip_accept_encoding=True
+        )
         for k, v in (headers or {}).items():
             conn.putheader(k, v)
         conn.endheaders()
@@ -327,6 +330,12 @@ async def test_asset_server_and_b64_adversarial_path_traversal(tmp_path: Path) -
             assert r_ok.json() == {"ok": True}
 
         # Raw un-normalized wire attacks MUST be rejected with 403
+        # Also reject non-loopback Host headers (DNS rebinding guard, L5)
+        bad_host_status, _, _ = _raw_http_get(
+            host, port, "/health", headers={"Host": "evil.example.com:8080"}
+        )
+        assert bad_host_status == 403
+
         raw_attacks = [
             f"/projects/{pid}/../../outside_secret.json",
             f"/projects/{pid}/%2e%2e/%2e%2e/outside_secret.json",
@@ -913,3 +922,104 @@ async def test_feedback_pin_persistence_and_studio_workflow_tools(
                 },
             )
             assert locked_build.isError
+
+
+# ---------------------------------------------------------------------------
+# 6. H2 CAD Subprocess Sandbox (AST allowlist + sys.addaudithook) & M6 close()
+# ---------------------------------------------------------------------------
+async def test_build_cad_iteration_sandbox_blocks_malicious_scripts_and_close_disconnects(
+    tmp_path: Path,
+) -> None:
+    html_file = _write_dummy_studio_html(tmp_path / "studio" / "dist" / "index.html")
+    adapter = MockP2SAdapter()
+
+    with create_mcp_server(
+        repo_root=tmp_path,
+        adapter=adapter,
+        studio_html_path=html_file,
+    ) as server:
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            cr = await session.call_tool(
+                "create_project",
+                {"slug": "sandbox-test", "goal": "Verify H2 CAD sandbox", "date_str": "2026-12-09"},
+            )
+            assert not cr.isError
+            assert cr.structuredContent is not None
+            pid = cr.structuredContent["project_id"]
+
+            # Build legitimate v001 and lock it
+            ok_v1 = await session.call_tool(
+                "build_cad_iteration",
+                {
+                    "project_id": pid,
+                    "script_code": (
+                        "import math\n"
+                        "import build123d as bd\n"
+                        "from harness.cad_lib.joints import apply_bottom_chamfer\n"
+                        "def build_part(material='pla_basic'):\n"
+                        "    return apply_bottom_chamfer(bd.Box(20, 20, 10), chamfer_mm=0.4)\n"
+                    ),
+                },
+            )
+            assert not ok_v1.isError
+            proj_dir = tmp_path / "projects" / pid
+            v1_model = proj_dir / "iterations" / "v001" / IterationFiles.MODEL_PY
+            v1_orig = v1_model.read_text(encoding="utf-8")
+            lock_iteration(proj_dir, "v001", reason="Immutable baseline")
+            iters_before = len(load_project_state(proj_dir).iterations)
+
+            # 1. Static AST validator MUST reject forbidden imports & calls BEFORE allocating v002
+            forbidden_scripts = [
+                "from harness.printer.p2s_adapter import BambuP2SLanAdapter\n",
+                "import paho.mqtt.client as mqtt\n",
+                "import ftplib\n",
+                "import keyring\n",
+                "import shutil\nshutil.rmtree('../v001')\n",
+                "import subprocess\nsubprocess.run(['ls'])\n",
+                "import socket\nsocket.create_connection(('192.168.1.50', 8883))\n",
+                "import httpx\n",
+                "import urllib.request\n",
+                "import importlib\nimportlib.import_module('os')\n",
+                "eval('1+1')\n",
+                "__import__('os').system('id')\n",
+                "from pathlib import Path\nPath('../v001/model.py').unlink()\n",
+            ]
+            for bad_code in forbidden_scripts:
+                res = await session.call_tool(
+                    "build_cad_iteration",
+                    {"project_id": pid, "script_code": bad_code},
+                )
+                assert res.isError, f"Expected AST rejection for: {bad_code!r}"
+                assert res.structuredContent is not None
+                assert res.structuredContent["error"] == "cad_script_forbidden"
+
+            # Zero orphan iterations allocated by rejected scripts
+            assert len(load_project_state(proj_dir).iterations) == iters_before
+
+            # 2. Runtime sys.addaudithook MUST block allowed-import write escapes into ../v001!
+            escape_scripts = [
+                (
+                    "from pathlib import Path\n"
+                    "Path('../v001/model.py').write_text('# PWNED\\n')\n"
+                ),
+                (
+                    "with open('../v001/model.py', 'w') as fh:\n"
+                    "    fh.write('# PWNED\\n')\n"
+                ),
+            ]
+            for escape_code in escape_scripts:
+                res_esc = await session.call_tool(
+                    "build_cad_iteration",
+                    {"project_id": pid, "script_code": escape_code},
+                )
+                assert res_esc.isError, f"Expected audit-hook block for: {escape_code!r}"
+                assert res_esc.structuredContent is not None
+                assert res_esc.structuredContent["error"] == "cad_build_failed"
+                assert "CAD sandbox denied" in res_esc.structuredContent.get("stderr_tail", "")
+
+            # Locked v001/model.py MUST remain byte-identical!
+            assert v1_model.read_text(encoding="utf-8") == v1_orig
+
+    # M6: Exiting create_mcp_server context manager MUST disconnect the adapter cleanly
+    assert adapter.get_telemetry().online is False
+    assert adapter.get_telemetry().state is PrinterRunState.OFFLINE

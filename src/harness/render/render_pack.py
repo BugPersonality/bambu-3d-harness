@@ -188,10 +188,10 @@ def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
 def _material_base_rgb(material: str) -> np.ndarray:
     norm = normalize_material_id(material)
     if norm == str(MaterialId.PETG_CF):
-        return np.array([104.0, 116.0, 134.0], dtype=np.float32)
+        return np.array([50.0, 54.0, 63.0], dtype=np.float32)  # #32363F matte carbon
     if norm == str(MaterialId.TPU):
         return np.array([120.0, 185.0, 215.0], dtype=np.float32)
-    return np.array([232.0, 200.0, 92.0], dtype=np.float32)
+    return np.array([232.0, 236.0, 242.0], dtype=np.float32)  # #E8ECF2 White PLA Basic
 
 
 def _compute_camera_basis(
@@ -1643,8 +1643,14 @@ def generate_render_pack_for_iteration_dir(
     manifold = _build_manifold_safe(mesh)
     x_mid = 0.5 * float(bmin[0] + bmax[0])
     y_mid = 0.5 * float(bmin[1] + bmax[1])
-    z_low = z_min_mm + max(0.3, float(ext[2]) * 0.25)
-    z_high = z_min_mm + max(0.5, float(ext[2]) * 0.55)
+    z_height = max(float(ext[2]), 1e-4)
+    z_max_mm = float(bmax[2])
+    if z_height <= 0.6:
+        z_low = z_min_mm + z_height * 0.25
+        z_high = z_min_mm + z_height * 0.60
+    else:
+        z_low = min(z_max_mm - 0.05, z_min_mm + max(0.3, z_height * 0.25))
+        z_high = min(z_max_mm - 0.05, z_min_mm + max(0.5, z_height * 0.55))
 
     sec_x = _slice_plane_to_shapely(mesh, manifold, axis="x", value=x_mid)
     sec_y = _slice_plane_to_shapely(mesh, manifold, axis="y", value=y_mid)

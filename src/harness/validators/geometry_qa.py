@@ -29,7 +29,7 @@ from shapely.geometry import (
 )
 from shapely.geometry.base import BaseGeometry
 
-from harness.cad_lib.export import compute_file_sha256, load_mesh_file
+from harness.cad_lib.export import compute_file_sha256, gltf_to_cad_points, load_mesh_file
 from harness.cad_lib.profiles import (
     get_bridge_limit_mm,
     get_min_wall_mm,
@@ -224,8 +224,16 @@ def _estimate_min_wall_mm(
 
 
 def _load_mesh(model_path: Path) -> trimesh.Trimesh:
-    """Load an STL/3MF/OBJ/GLB file as a single ``trimesh.Trimesh``."""
-    return load_mesh_file(model_path, process=True)
+    """Load an STL/3MF/OBJ/GLB/GLTF file as a single ``trimesh.Trimesh`` in CAD Z-up mm."""
+    mesh = load_mesh_file(model_path, process=True)
+    if model_path.suffix.lower() in {".glb", ".gltf"}:
+        cad_verts = gltf_to_cad_points(np.asarray(mesh.vertices, dtype=np.float64))
+        mesh = trimesh.Trimesh(
+            vertices=cad_verts,
+            faces=np.asarray(mesh.faces, dtype=np.int64),
+            process=True,
+        )
+    return mesh
 
 
 def _fill_triangular_pinholes(tm: trimesh.Trimesh) -> bool:

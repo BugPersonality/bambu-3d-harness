@@ -258,3 +258,75 @@ def test_bambu_structured_template_strips_stale_opc_rels_and_slice_artifacts(
         ms_xml = zf.read("Metadata/model_settings.config").decode("utf-8")
         assert 'object id="1"' in ms_xml
         assert 'object id="99"' not in ms_xml
+
+
+def test_parse_sliced_3mf_project_settings_and_mixed_materials_interlocks(tmp_path: Path) -> None:
+    """M2 regression: flag xy_hole_compensation != 0, grid infill, and mixed PLA + PETG-CF."""
+    base_slice_info = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<config><plate>"
+        '<metadata key="prediction" value="600"/>'
+        '<metadata key="weight" value="12.0"/>'
+        '<filament id="1" type="PLA" color="#F8F9FA" used_m="4.0" used_g="11.6" flush_g="0.4"/>'
+        "</plate></config>"
+    )
+    base_gcode = "; total layer number: 40\nG28\n"
+
+    # 1. Non-zero xy_hole_compensation ([CAL-04]) -> hard-fail
+    xy_bad_path = tmp_path / "xy_comp_nonzero.gcode.3mf"
+    with zipfile.ZipFile(xy_bad_path, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", base_slice_info)
+        zf.writestr("Metadata/plate_1.gcode", base_gcode)
+        zf.writestr(
+            "Metadata/project_settings.config",
+            json.dumps({"xy_hole_compensation": "0.15", "sparse_infill_pattern": "gyroid"}),
+        )
+    rep_xy = parse_sliced_3mf(xy_bad_path)
+    assert rep_xy.ok is False
+    assert rep_xy.status == "fail"
+    assert any(w.code == "XY_HOLE_COMPENSATION_NONZERO" and w.is_hard_fail for w in rep_xy.warnings)
+
+    # 2. Grid infill ([CAL-05]) -> warning
+    grid_path = tmp_path / "grid_infill.gcode.3mf"
+    with zipfile.ZipFile(grid_path, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", base_slice_info)
+        zf.writestr("Metadata/plate_1.gcode", base_gcode)
+        zf.writestr(
+            "Metadata/project_settings.config",
+            json.dumps({"xy_hole_compensation": ["0"], "sparse_infill_pattern": "grid"}),
+        )
+    rep_grid = parse_sliced_3mf(grid_path)
+    assert rep_grid.ok is True
+    assert rep_grid.status == "warn"
+    assert any(
+        w.code == "INFILL_GRID_DISALLOWED" and w.severity is Severity.WARN
+        for w in rep_grid.warnings
+    )
+
+    # 3. Monolithic PLA + PETG-CF mixing ([CAL-06]) -> hard-fail ok=False
+    mixed_path = tmp_path / "mixed_pla_petgcf.gcode.3mf"
+    mixed_slice_info = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<config><plate>"
+        '<metadata key="prediction" value="1200"/>'
+        '<metadata key="weight" value="20.0"/>'
+        '<filament id="1" type="PLA" color="#F8F9FA" used_m="3.0" used_g="9.5" flush_g="0.5"/>'
+        '<filament id="4" type="PETG-CF" color="#1F2937" used_m="3.0" used_g="9.5" flush_g="0.5"/>'
+        "</plate></config>"
+    )
+    with zipfile.ZipFile(mixed_path, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", mixed_slice_info)
+        zf.writestr("Metadata/plate_1.gcode", base_gcode)
+        zf.writestr(
+            "Metadata/project_settings.config",
+            json.dumps({"xy_hole_compensation": "0", "sparse_infill_pattern": "gyroid"}),
+        )
+    rep_mixed = parse_sliced_3mf(mixed_path)
+    assert rep_mixed.ok is False
+    assert rep_mixed.status == "fail"
+    assert any(
+        w.code == "INCOMPATIBLE_MONOLITHIC_MATERIALS"
+        and w.is_hard_fail
+        and w.severity is Severity.CRITICAL
+        for w in rep_mixed.warnings
+    )

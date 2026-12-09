@@ -62,6 +62,15 @@ export function PreFlightTab({
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
   useEffect(() => {
+    setChecklist({
+      bed_clear_confirmed: false,
+      plate_clean_and_correct: false,
+      material_and_ventilation_ok: false,
+      nozzle_and_preview_verified: false,
+    });
+  }, [stagedPrint?.ticket_id, payload?.active_project_id, payload?.active_iteration]);
+
+  useEffect(() => {
     if (!stagedDry) return;
     setDryTempC(stagedDry.temp_c);
     setDryDurationH(stagedDry.duration_h);
@@ -122,8 +131,16 @@ export function PreFlightTab({
     telemetry?.state === "PREPARE" ||
     telemetry?.state === "PAUSE";
 
-  // HARD UI INTERLOCK: disable AMS Dry button on NaN/out-of-bounds OR >48°C with PLA/TPU/unknown tray OR unconfirmed removal
+  // HARD UI INTERLOCK: disable AMS Dry button on offline/unknown printer, NaN/out-of-bounds, OR >48°C with PLA/TPU/unknown tray OR unconfirmed removal
   const amsDryHardBlockedReason = (() => {
+    if (
+      telemetry?.online === false ||
+      telemetry?.state === "OFFLINE" ||
+      telemetry?.state === "UNKNOWN"
+    ) {
+      const stateLabel = telemetry?.online === false ? "OFFLINE" : (telemetry?.state ?? "OFFLINE");
+      return `HARD BLOCK: Printer is ${stateLabel} — reconnect P2S before starting AMS drying.`;
+    }
     if (!tempValid || dryTempC < 30 || dryTempC > 85) {
       return "Temperature outside 30–85 °C bounds";
     }
@@ -365,8 +382,8 @@ export function PreFlightTab({
           >
             <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
             <span>
-              Открыть в Bambu Studio
-              {payload && !payload.bambu_studio_available ? " (не установлен)" : ""}
+              Open in Bambu Studio
+              {payload && !payload.bambu_studio_available ? " (not installed)" : ""}
             </span>
           </button>
 

@@ -15,16 +15,20 @@ Exposes:
 from __future__ import annotations
 
 import argparse
+import ast
 import base64
 import binascii
+import contextlib
 import io
 import json
 import logging
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
@@ -40,6 +44,7 @@ from harness.asset_server import (
     resolve_safe_project_artifact,
     validate_project_id,
 )
+from harness.cad_lib.profiles import load_calibration_profile
 from harness.config import (
     MCP_APP_MIME_TYPE,
     MCP_STUDIO_RESOURCE_URI,
@@ -48,6 +53,7 @@ from harness.config import (
     PrintFiles,
     ProjectFiles,
     get_cache_dir,
+    get_p2s_template_path,
     get_projects_dir,
     get_studio_html_path,
     resolve_repo_root,
@@ -167,11 +173,154 @@ or set <code>HARNESS_STUDIO_HTML</code>.</p>
 </html>
 """
 
+_ALLOWED_CAD_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
+    {
+        "__future__",
+        "abc",
+        "bd_warehouse",
+        "bisect",
+        "build123d",
+        "cmath",
+        "collections",
+        "copy",
+        "dataclasses",
+        "decimal",
+        "enum",
+        "ezdxf",
+        "fractions",
+        "functools",
+        "heapq",
+        "itertools",
+        "json",
+        "library",
+        "manifold3d",
+        "math",
+        "numbers",
+        "numpy",
+        "OCP",
+        "operator",
+        "pathlib",
+        "PIL",
+        "pygltflib",
+        "re",
+        "scipy",
+        "shapely",
+        "statistics",
+        "string",
+        "svgpathtools",
+        "textwrap",
+        "trimesh",
+        "typing",
+        "uuid",
+    }
+)
+_ALLOWED_HARNESS_CAD_SUBMODULES: Final[frozenset[str]] = frozenset(
+    {"cad_lib", "config", "contracts"}
+)
+_FORBIDDEN_CAD_CALL_NAMES: Final[frozenset[str]] = frozenset(
+    {"eval", "exec", "__import__", "compile", "breakpoint"}
+)
+_FORBIDDEN_CAD_DUNDER_ATTRS: Final[frozenset[str]] = frozenset(
+    {
+        "__import__",
+        "__builtins__",
+        "__subclasses__",
+        "__globals__",
+        "__loader__",
+        "__spec__",
+        "__reduce__",
+        "__reduce_ex__",
+    }
+)
+_FORBIDDEN_CAD_METHOD_CALLS: Final[frozenset[str]] = frozenset(
+    {
+        "system",
+        "popen",
+        "rmtree",
+        "remove",
+        "unlink",
+        "rmdir",
+        "removedirs",
+        "posix_spawn",
+        "posix_spawnp",
+    }
+)
+
+
+def _is_allowed_cad_module(module_name: str) -> bool:
+    """Return True iff ``module_name`` is explicitly allowlisted for CAD scripts."""
+    parts = module_name.split(".")
+    if not parts or not parts[0]:
+        return False
+    root = parts[0]
+    if root == "harness":
+        return len(parts) >= 2 and parts[1] in _ALLOWED_HARNESS_CAD_SUBMODULES
+    return root in _ALLOWED_CAD_IMPORT_ROOTS
+
+
+def _validate_cad_script_ast(source_code: str) -> str | None:
+    """Fail-closed static AST validation for LLM/user-supplied CAD scripts.
+
+    Returns an error reason string if any forbidden import, dynamic eval/exec,
+    or destructive/network/hardware call is detected; returns ``None`` if safe.
+    """
+    if "\x00" in source_code:
+        return "CAD script contains NUL byte (rejected fail-closed)."
+    try:
+        tree = ast.parse(source_code)
+    except (SyntaxError, ValueError) as exc:
+        return f"CAD script failed syntax validation (fail-closed): {exc}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if not _is_allowed_cad_module(alias.name):
+                    return (
+                        f"Forbidden import {alias.name!r} in CAD script. "
+                        "Only allowlisted CAD/math modules (build123d, bd_warehouse, "
+                        "harness.cad_lib, library, math, json, pathlib, numpy, shapely, "
+                        "manifold3d, trimesh, OCP, etc.) are permitted."
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level != 0:
+                return "Relative imports are forbidden in CAD scripts (fail-closed)."
+            mod = node.module or ""
+            if mod == "harness":
+                for alias in node.names:
+                    if alias.name == "*" or alias.name not in _ALLOWED_HARNESS_CAD_SUBMODULES:
+                        return (
+                            f"Forbidden import 'from harness import {alias.name}' in CAD script."
+                        )
+            elif not _is_allowed_cad_module(mod):
+                return (
+                    f"Forbidden import from {mod!r} in CAD script. "
+                    "Network, hardware printer, keyring, subprocess, and filesystem-destruction "
+                    "modules are prohibited inside build_cad_iteration."
+                )
+        elif isinstance(node, ast.Name):
+            if node.id in {"__import__", "__builtins__"}:
+                return f"Forbidden builtin reference {node.id!r} in CAD script."
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_CAD_DUNDER_ATTRS:
+                return f"Forbidden reflection attribute {node.attr!r} in CAD script."
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CAD_CALL_NAMES:
+                return f"Forbidden call {node.func.id}() in CAD script."
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _FORBIDDEN_CAD_METHOD_CALLS
+            ):
+                return f"Forbidden call .{node.func.attr}() in CAD script."
+
+    return None
+
+
 _CAD_SUBPROCESS_RUNNER: Final[str] = r"""
 import json
 import os
 import runpy
 import sys
+import tempfile
 from pathlib import Path
 
 from harness.cad_lib.export import export_iteration_artifacts
@@ -179,9 +328,90 @@ from harness.config import IterationFiles
 
 iter_dir = Path(os.environ["HARNESS_ITER_DIR"]).resolve()
 model_py = Path(os.environ["HARNESS_MODEL_PY"]).resolve()
+cad_tmpdir = Path(os.environ.get("HARNESS_CAD_TMPDIR") or tempfile.gettempdir()).resolve()
+tempfile.tempdir = str(cad_tmpdir)
 material = os.environ.get("HARNESS_MATERIAL", "pla_basic")
 part_materials = json.loads(os.environ.get("HARNESS_PART_MATERIALS", "null"))
 part_slots = json.loads(os.environ.get("HARNESS_PART_SLOTS", "null"))
+
+_allowed_roots = (
+    os.path.realpath(str(iter_dir)),
+    os.path.realpath(str(cad_tmpdir)),
+)
+
+def _path_is_allowed_write(raw_path) -> bool:
+    if isinstance(raw_path, int):
+        return True
+    try:
+        p_str = os.fsdecode(raw_path)
+    except TypeError:
+        return False
+    if "\x00" in p_str:
+        return False
+    resolved = os.path.realpath(p_str)
+    if resolved == "/dev/null":
+        return True
+    for root in _allowed_roots:
+        if resolved == root or resolved.startswith(root + os.sep):
+            return True
+    return False
+
+_BLOCKED_NET_EVENTS = frozenset({
+    "socket.connect",
+    "socket.bind",
+    "socket.sendto",
+    "socket.sendmsg",
+})
+_BLOCKED_PROC_EVENTS = frozenset({
+    "subprocess.Popen",
+    "os.system",
+    "os.posix_spawn",
+    "os.posix_spawnp",
+    "os.exec",
+    "os.fork",
+    "os.forkpty",
+})
+_MUTATING_FS_EVENTS = frozenset({
+    "os.remove",
+    "os.unlink",
+    "os.rmdir",
+    "os.rename",
+    "os.replace",
+    "os.truncate",
+    "os.chmod",
+    "os.symlink",
+    "os.link",
+    "shutil.rmtree",
+    "shutil.move",
+    "shutil.copyfile",
+    "shutil.copytree",
+})
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+
+def _cad_audit_hook(event: str, args: tuple) -> None:
+    if event in _BLOCKED_NET_EVENTS:
+        raise PermissionError(f"CAD sandbox denied network operation: {event}")
+    if event in _BLOCKED_PROC_EVENTS:
+        raise PermissionError(f"CAD sandbox denied process execution: {event}")
+    if event == "open":
+        path_arg = args[0] if len(args) > 0 else None
+        mode_arg = args[1] if len(args) > 1 else None
+        flags_arg = args[2] if len(args) > 2 else None
+        is_write = (
+            (isinstance(mode_arg, str) and any(ch in mode_arg for ch in ("w", "a", "x", "+")))
+            or (isinstance(flags_arg, int) and bool(flags_arg & _WRITE_FLAGS))
+        )
+        if is_write and path_arg is not None and not _path_is_allowed_write(path_arg):
+            raise PermissionError(f"CAD sandbox denied write outside iteration dir: {path_arg!r}")
+    elif event in _MUTATING_FS_EVENTS:
+        for arg in args:
+            if isinstance(arg, (str, bytes, os.PathLike)):
+                if not _path_is_allowed_write(arg):
+                    raise PermissionError(
+                        f"CAD sandbox denied {event} outside iteration dir: {arg!r}"
+                    )
+
+sys.addaudithook(_cad_audit_hook)
 
 ns = runpy.run_path(str(model_py), run_name="__main__")
 
@@ -518,7 +748,9 @@ class HarnessFastMCP(FastMCP):
         )
 
     def close(self) -> None:
-        """Stop the companion loopback asset server cleanly."""
+        """Disconnect printer adapter and stop the companion loopback asset server cleanly."""
+        with contextlib.suppress(Exception):
+            self.adapter.disconnect()
         self.asset_server.stop()
 
     def __enter__(self) -> HarnessFastMCP:
@@ -777,6 +1009,12 @@ def create_mcp_server(
                 error_code="missing_cad_script",
             )
 
+        # Fail-closed static AST validation BEFORE allocating any iteration or writing model.py
+        if resolved_source_code is not None:
+            ast_err = _validate_cad_script_ast(resolved_source_code)
+            if ast_err is not None:
+                return _error_result(ast_err, error_code="cad_script_forbidden")
+
         cad_output_names = (
             IterationFiles.MODEL_PY,
             IterationFiles.MODEL_STEP,
@@ -823,6 +1061,10 @@ def create_mcp_server(
                     "or an existing iterations/vNNN/model.py.",
                     error_code="missing_cad_script",
                 )
+            else:
+                existing_err = _validate_cad_script_ast(model_py.read_text(encoding="utf-8"))
+                if existing_err is not None:
+                    return _error_result(existing_err, error_code="cad_script_forbidden")
         except (LockViolationError, ProjectError, OSError) as exc:
             return _error_result(str(exc), error_code="cad_prepare_failed")
 
@@ -831,6 +1073,7 @@ def create_mcp_server(
         src_dir = str((resolve_repo_root() / "src").resolve())
         existing_py = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = f"{src_dir}:{existing_py}" if existing_py else src_dir
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["HARNESS_REPO_ROOT"] = str(server.repo_root)
         env["HARNESS_PROJECT_DIR"] = str(proj_dir)
         env["HARNESS_ITER_DIR"] = str(iter_dir)
@@ -840,15 +1083,20 @@ def create_mcp_server(
         env["HARNESS_PART_SLOTS"] = json.dumps(part_slots)
 
         try:
-            proc = subprocess.run(
-                [sys.executable, "-c", _CAD_SUBPROCESS_RUNNER],
-                cwd=str(iter_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=clamped_timeout,
-                check=False,
-            )
+            with tempfile.TemporaryDirectory(prefix="harness-cad-tmp-") as cad_tmp:
+                env["HARNESS_CAD_TMPDIR"] = cad_tmp
+                env["TMPDIR"] = cad_tmp
+                env["TEMP"] = cad_tmp
+                env["TMP"] = cad_tmp
+                proc = subprocess.run(
+                    [sys.executable, "-B", "-c", _CAD_SUBPROCESS_RUNNER],
+                    cwd=str(iter_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=clamped_timeout,
+                    check=False,
+                )
         except subprocess.TimeoutExpired:
             return _error_result(
                 f"CAD build timed out after {clamped_timeout} s in {ver}.",
@@ -1002,11 +1250,13 @@ def create_mcp_server(
                 pass
 
         try:
+            cal_profile = load_calibration_profile(repo_root=server.repo_root)
             report = run_tier1_geometry_qa(
                 model_file,
                 step_path=step_file,
                 material=resolved_mat,
                 part_materials=part_materials,
+                profile=cal_profile,
                 ams_mode=ams_mode,
                 plate_coordinates=plate_coordinates,
             )
@@ -1098,6 +1348,7 @@ def create_mcp_server(
         report = run_tier2_slicer_qa(
             model_file,
             out_plate_path=iter_dir / IterationFiles.PLATE_GCODE_3MF,
+            template_path=get_p2s_template_path(server.repo_root),
             timeout_s=clamped_timeout,
         )
         if report.plate_path:
@@ -1231,31 +1482,31 @@ def create_mcp_server(
         except (AssetSecurityError, FileNotFoundError) as exc:
             return _error_result(str(exc), error_code="project_not_found")
 
-        existing = read_decisions(proj_dir)
-        resolved_id = (
-            decision_id.strip()
-            if decision_id and decision_id.strip()
-            else f"D-{len(existing) + 1:03d}"
-        )
-        state = load_project_state(proj_dir)
-        resolved_iter = iteration if iteration is not None else state.active_version
-
         try:
             focus_obj = CameraFocusTarget.model_validate(focus) if focus is not None else None
-            card = DecisionCard.model_validate(
-                {
-                    "id": resolved_id,
-                    "iteration": resolved_iter,
-                    "category": category,
-                    "title": title,
-                    "rationale": rationale,
-                    "alternatives": list(alternatives) if alternatives else [],
-                    "supersedes": supersedes,
-                    "focus": focus_obj,
-                    "metrics": dict(metrics) if metrics else {},
-                }
-            )
-            saved = append_decision(proj_dir, card, actor="mcp")
+            with _flock_directory(proj_dir):
+                existing = read_decisions(proj_dir)
+                resolved_id = (
+                    decision_id.strip()
+                    if decision_id and decision_id.strip()
+                    else f"D-{len(existing) + 1:03d}"
+                )
+                state = load_project_state(proj_dir)
+                resolved_iter = iteration if iteration is not None else state.active_version
+                card = DecisionCard.model_validate(
+                    {
+                        "id": resolved_id,
+                        "iteration": resolved_iter,
+                        "category": category,
+                        "title": title,
+                        "rationale": rationale,
+                        "alternatives": list(alternatives) if alternatives else [],
+                        "supersedes": supersedes,
+                        "focus": focus_obj,
+                        "metrics": dict(metrics) if metrics else {},
+                    }
+                )
+                saved = append_decision(proj_dir, card, actor="mcp")
         except (ValidationError, ValueError, OSError) as exc:
             return _error_result(str(exc), error_code="invalid_decision")
 
@@ -1582,16 +1833,32 @@ def create_mcp_server(
         except FileNotFoundError as exc:
             return _error_result(str(exc), error_code="artifact_not_found")
 
-        size_bytes = resolved_file.stat().st_size
-        if size_bytes > _MAX_ARTIFACT_B64_RAW_BYTES:
+        try:
+            with resolved_file.open("rb") as fh:
+                st = os.fstat(fh.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return _error_result(
+                        f"Artifact {rel_path!r} is not a regular file",
+                        error_code="forbidden_artifact",
+                    )
+                raw = fh.read(_MAX_ARTIFACT_B64_RAW_BYTES + 1)
+        except FileNotFoundError:
             return _error_result(
-                f"Artifact {rel_path!r} ({size_bytes} bytes) exceeds 6 MiB base64 fallback limit; "
-                "stream it over the loopback asset server instead.",
-                error_code="artifact_too_large",
-                details={"size_bytes": size_bytes, "max_bytes": _MAX_ARTIFACT_B64_RAW_BYTES},
+                f"Artifact not found: {rel_path!r}", error_code="artifact_not_found"
+            )
+        except OSError as exc:
+            return _error_result(
+                f"Failed to read artifact {rel_path!r}: {exc}", error_code="artifact_read_error"
             )
 
-        raw = resolved_file.read_bytes()
+        if len(raw) > _MAX_ARTIFACT_B64_RAW_BYTES:
+            return _error_result(
+                f"Artifact {rel_path!r} exceeds 6 MiB base64 fallback limit; "
+                "stream it over the loopback asset server instead.",
+                error_code="artifact_too_large",
+                details={"size_bytes": len(raw), "max_bytes": _MAX_ARTIFACT_B64_RAW_BYTES},
+            )
+
         encoded = base64.b64encode(raw).decode("ascii")
         return _tool_result(
             f"Loaded {rel_path} ({len(raw)} bytes, {mime_type}).",
@@ -1634,44 +1901,48 @@ def create_mcp_server(
         except (AssetSecurityError, FileNotFoundError, ProjectError) as exc:
             return _error_result(str(exc), error_code="feedback_target_invalid")
 
-        interventions_dir = proj_dir / ProjectFiles.INTERVENTIONS_DIR
-        interventions_dir.mkdir(parents=True, exist_ok=True)
-        next_num = _count_existing_pins(proj_dir, clean_iter) + 1
-
-        try:
-            validated_pin = _normalize_feedback_pin(pin, default_pin_number=next_num)
-        except (ValidationError, ValueError) as exc:
-            return _error_result(
-                f"Invalid feedback pin: {exc}", error_code="invalid_feedback_pin"
-            )
-
-        now = utc_now()
-        feedback_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(4)}"
-
-        screenshot_rel: str | None = None
-        screenshot_sha: str | None = None
+        png_bytes: bytes | None = None
         if screenshot_png_b64 is not None and screenshot_png_b64.strip():
             try:
                 png_bytes = _decode_validated_png_b64(screenshot_png_b64)
             except ValueError as exc:
                 return _error_result(str(exc), error_code="invalid_screenshot_png")
-            png_path = interventions_dir / f"feedback_{feedback_id}.png"
-            png_path.write_bytes(png_bytes)
-            screenshot_rel = str(png_path.relative_to(proj_dir))
-            screenshot_sha = sha256_bytes(png_bytes)
 
-        submission = FeedbackSubmission(
-            feedback_id=feedback_id,
-            project_id=proj_dir.name,
-            iteration=clean_iter,
-            created_at=now,
-            pins=[validated_pin],
-            general_comment=summary.strip(),
-            screenshot_rel_path=screenshot_rel,
-            screenshot_sha256=screenshot_sha,
-        )
-        json_path = interventions_dir / f"feedback_{feedback_id}.json"
-        _atomic_write_text(json_path, submission.model_dump_json(indent=2) + "\n")
+        interventions_dir = proj_dir / ProjectFiles.INTERVENTIONS_DIR
+        interventions_dir.mkdir(parents=True, exist_ok=True)
+
+        with _flock_directory(proj_dir):
+            next_num = _count_existing_pins(proj_dir, clean_iter) + 1
+            try:
+                validated_pin = _normalize_feedback_pin(pin, default_pin_number=next_num)
+            except (ValidationError, ValueError) as exc:
+                return _error_result(
+                    f"Invalid feedback pin: {exc}", error_code="invalid_feedback_pin"
+                )
+
+            now = utc_now()
+            feedback_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(4)}"
+
+            screenshot_rel: str | None = None
+            screenshot_sha: str | None = None
+            if png_bytes is not None:
+                png_path = interventions_dir / f"feedback_{feedback_id}.png"
+                png_path.write_bytes(png_bytes)
+                screenshot_rel = str(png_path.relative_to(proj_dir))
+                screenshot_sha = sha256_bytes(png_bytes)
+
+            submission = FeedbackSubmission(
+                feedback_id=feedback_id,
+                project_id=proj_dir.name,
+                iteration=clean_iter,
+                created_at=now,
+                pins=[validated_pin],
+                general_comment=summary.strip(),
+                screenshot_rel_path=screenshot_rel,
+                screenshot_sha256=screenshot_sha,
+            )
+            json_path = interventions_dir / f"feedback_{feedback_id}.json"
+            _atomic_write_text(json_path, submission.model_dump_json(indent=2) + "\n")
 
         append_ledger(
             proj_dir,

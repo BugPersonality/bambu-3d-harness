@@ -97,6 +97,10 @@ _ALLOWED_ORIGIN_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"^https?://\[::1\](?::\d{1,5})?$"),
     re.compile(r"^(?:vscode|antigravity)-webview://[A-Za-z0-9._-]+$"),
 )
+_LOOPBACK_HOST_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$",
+    re.IGNORECASE,
+)
 _RAW_FORBIDDEN_TOKENS: Final[tuple[str, ...]] = (
     "\x00",
     "\\",
@@ -666,7 +670,22 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
             extra_headers={"Allow": "GET, HEAD, OPTIONS"},
         )
 
+    def _is_valid_loopback_host(self) -> bool:
+        """Validate ``Host`` header strictly against loopback hosts (DNS rebinding guard)."""
+        hosts = self.headers.get_all("Host")
+        if hosts is None:
+            return True
+        if len(hosts) != 1:
+            return False
+        return bool(_LOOPBACK_HOST_RE.fullmatch(hosts[0].strip()))
+
     def do_OPTIONS(self) -> None:
+        if not self._is_valid_loopback_host():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "forbidden_host", "detail": "Non-loopback Host header rejected"},
+            )
+            return
         cors_origin = resolve_cors_origin(self.headers.get("Origin"))
         status = HTTPStatus.NO_CONTENT if cors_origin is not None else HTTPStatus.FORBIDDEN
         self.send_response(status)
@@ -692,6 +711,13 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         self._send_method_not_allowed()
 
     def _handle_read(self, *, head_only: bool) -> None:
+        if not self._is_valid_loopback_host():
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": "forbidden_host", "detail": "Non-loopback Host header rejected"},
+                head_only=head_only,
+            )
+            return
         raw_path, _, raw_query = self.path.partition("?")
         try:
             _reject_raw_wire_path(raw_path)
@@ -850,6 +876,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        headers_sent = False
         try:
             with resolved_file.open("rb") as fh:
                 st = os.fstat(fh.fileno())
@@ -866,6 +893,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
                     content_length=st.st_size,
                 )
                 self.end_headers()
+                headers_sent = True
                 if not head_only:
                     remaining = st.st_size
                     while remaining > 0:
@@ -876,7 +904,21 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
                         remaining -= len(chunk)
         except BrokenPipeError:
             return
+        except FileNotFoundError:
+            if not headers_sent:
+                self._send_json(
+                    HTTPStatus.NOT_FOUND,
+                    {"error": "artifact_not_found"},
+                    head_only=head_only,
+                )
+            return
         except OSError:
+            if not headers_sent:
+                self._send_json(
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    {"error": "artifact_unreadable"},
+                    head_only=head_only,
+                )
             return
 
 

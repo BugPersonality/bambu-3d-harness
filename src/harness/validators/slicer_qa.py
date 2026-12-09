@@ -8,6 +8,7 @@ a passing verdict.
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import subprocess
@@ -16,10 +17,12 @@ import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import trimesh
 
 from harness.cad_lib.export import compute_file_sha256
+from harness.cad_lib.profiles import has_incompatible_monolithic_materials
 from harness.config import (
     AMS_FLUSH_WARN_RATIO,
     IterationFiles,
@@ -91,6 +94,64 @@ def _is_safe_zip_member(name: str) -> bool:
         return False
     parts = PurePosixPath(name).parts
     return not any(p in ("", "..", "/") for p in parts)
+
+
+def _extract_first_scalar(val: Any) -> Any:
+    """Unwrap single-element JSON config arrays used by Bambu Studio settings."""
+    if isinstance(val, list):
+        return val[0] if val else None
+    return val
+
+
+def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
+    """Inspect optional ``Metadata/project_settings.config`` for P2S calibration traps."""
+    if len(raw_bytes) > _MAX_XML_BYTES:
+        raise ValueError(
+            f"Metadata/project_settings.config exceeds size cap ({len(raw_bytes)} bytes)"
+        )
+    try:
+        cfg = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(cfg, dict):
+        return []
+
+    found: list[SlicerWarning] = []
+
+    raw_xy_comp = _extract_first_scalar(cfg.get("xy_hole_compensation"))
+    if raw_xy_comp is not None and str(raw_xy_comp).strip() != "":
+        try:
+            xy_comp = float(raw_xy_comp)
+        except (TypeError, ValueError):
+            xy_comp = 0.0
+        if abs(xy_comp) > 1e-6:
+            found.append(
+                SlicerWarning(
+                    code="XY_HOLE_COMPENSATION_NONZERO",
+                    message=(
+                        f"[CAL-04] Slicer xy_hole_compensation is {xy_comp:g} mm "
+                        "(must be 0.0 mm; clearances live exclusively in CAD)."
+                    ),
+                    severity=Severity.FAIL,
+                    is_hard_fail=True,
+                )
+            )
+
+    raw_infill = _extract_first_scalar(cfg.get("sparse_infill_pattern"))
+    if isinstance(raw_infill, str) and raw_infill.strip().lower() == "grid":
+        found.append(
+            SlicerWarning(
+                code="INFILL_GRID_DISALLOWED",
+                message=(
+                    "[CAL-05] Slicer sparse_infill_pattern is 'grid', which risks nozzle "
+                    "scraping on P2S. Switch to 'gyroid' (15-25%)."
+                ),
+                severity=Severity.WARN,
+                is_hard_fail=False,
+            )
+        )
+
+    return found
 
 
 def _safe_xml_fromstring(xml_bytes: bytes) -> ET.Element:
@@ -537,6 +598,10 @@ def parse_sliced_3mf(
                 (n for n in names if n.lower() == "metadata/slice_info.config"),
                 None,
             )
+            project_settings_name = next(
+                (n for n in names if n.lower() == "metadata/project_settings.config"),
+                None,
+            )
             gcode_names = sorted(
                 n
                 for n in names
@@ -577,6 +642,36 @@ def parse_sliced_3mf(
                     warnings,
                     has_floating,
                 ) = _parse_slice_info_xml(zf.read(slice_info_name))
+
+            if project_settings_name is not None:
+                ps_info = zf.getinfo(project_settings_name)
+                if ps_info.file_size > _MAX_XML_BYTES:
+                    raise ValueError(
+                        "Metadata/project_settings.config exceeds size cap "
+                        f"({ps_info.file_size} bytes)"
+                    )
+                warnings.extend(_parse_project_settings_warnings(zf.read(project_settings_name)))
+
+            used_materials = [
+                f.material
+                for f in filaments
+                if f.material.strip() and (f.used_g > 0.0 or f.used_m > 0.0)
+            ]
+            if not used_materials:
+                used_materials = [f.material for f in filaments if f.material.strip()]
+            if len(used_materials) >= 2 and has_incompatible_monolithic_materials(used_materials):
+                warnings.append(
+                    SlicerWarning(
+                        code="INCOMPATIBLE_MONOLITHIC_MATERIALS",
+                        message=(
+                            "[CAL-06] Sliced plate mixes incompatible monolithic polymers "
+                            f"({', '.join(used_materials)}). Never fuse PLA and PETG/PETG-CF "
+                            "in one monolithic body."
+                        ),
+                        severity=Severity.CRITICAL,
+                        is_hard_fail=True,
+                    )
+                )
 
             layer_count = 0
             gcode_time_s = 0

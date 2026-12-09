@@ -442,6 +442,99 @@ def test_pre_tool_guard_locked_iterations_and_symlinks(tmp_path: Path) -> None:
     )
     assert res_read_py["decision"] == "allow"
 
+    # 10. H1 regression probes: subshells, command substitutions, backticks, brace groups,
+    # heredocs, rsync, dd, xargs, find -L/-delete/-exec, Path.open("w"), os.open(O_WRONLY),
+    # and NUL-byte fail-closed paths.
+    v1_str = str(v1)
+    for h1_locked_probe in (
+        f"echo $(rm -rf {v1_str})",
+        f"echo `rm -rf {v1_str}`",
+        f"(rm -rf {v1_str})",
+        f"{{ rm -rf {v1_str}; }}",
+        f"(echo x)>{v1_str}/model.py",
+        f"sh -c 'rm -rf {v1_str}'",
+        f"bash -c 'rm -rf {v1_str}'",
+        f"zsh -c 'rm -rf {v1_str}'",
+        f"printf '%s\\n' {v1_str} | xargs rm -rf",
+        f"printf '%s\\n' {v1_str} | xargs -I {{}} rm -rf {{}}",
+        f"find {v1_str} -delete",
+        f"find -L {v1_str} -delete",
+        f"find /tmp -exec rsync -a {{}} {v1_str}/model.py \\;",
+        f"rsync -a /tmp/x {v1_str}/model.py",
+        f"dd if=/dev/zero of={v1_str}/model.py",
+        f'python3 -c \'from pathlib import Path; Path("{v1_str}/model.py").open("w").write("x")\'',
+        f'python3 -c \'import os; os.open("{v1_str}/model.py", os.O_WRONLY)\'',
+        f'python3 -c \'import os; os.open("{v1_str}/model.py", os.O_RDWR | os.O_CREAT)\'',
+        (
+            "python3 << EOF\n"
+            "from pathlib import Path\n"
+            f'Path("{v1_str}/model.py").write_text("x")\n'
+            "EOF"
+        ),
+        (
+            "python3 <<'EOF'\n"
+            "from pathlib import Path\n"
+            f'Path("{v1_str}/model.py").open("w").write("x")\n'
+            "EOF"
+        ),
+    ):
+        res_h1 = _invoke_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(proj_dir),
+                "toolCall": {
+                    "id": "call_h1_lock",
+                    "name": "run_command",
+                    "args": {"CommandLine": h1_locked_probe},
+                },
+            }
+        )
+        assert res_h1["decision"] == "deny", f"H1 locked bypass allowed: {h1_locked_probe!r}"
+
+    # NUL byte in file path -> fail-closed deny
+    res_nul = _invoke_hook(
+        {
+            "hookEventName": "PreToolUse",
+            "cwd": str(proj_dir),
+            "toolCall": {
+                "id": "call_nul",
+                "name": "write_file",
+                "args": {"Path": "iterations/v001/model.py\x00.txt", "Content": "x"},
+            },
+        }
+    )
+    assert res_nul["decision"] == "deny"
+    assert "NUL" in res_nul["reason"]
+
+    # Unexpected runtime exception inside main() -> fail-closed deny
+    import importlib.util
+    import io
+
+    spec = importlib.util.spec_from_file_location("pre_tool_guard_mod", HOOK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    guard_mod: Any = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard_mod)
+
+    orig_eval = guard_mod.evaluate_hook_payload
+    orig_stdin, orig_stdout = sys.stdin, sys.stdout
+    try:
+
+        def _boom(_payload: Any) -> dict[str, str]:
+            raise RuntimeError("simulated guard failure")
+
+        guard_mod.evaluate_hook_payload = _boom
+        sys.stdin = io.StringIO('{"toolCall": {"name": "write_file", "args": {"Path": "x"}}}')
+        buf = io.StringIO()
+        sys.stdout = buf
+        rc = guard_mod.main()
+        assert rc == 0
+        fail_closed = json.loads(buf.getvalue())
+        assert fail_closed["decision"] == "deny"
+        assert "failed closed" in fail_closed["reason"].lower()
+    finally:
+        guard_mod.evaluate_hook_payload = orig_eval
+        sys.stdin, sys.stdout = orig_stdin, orig_stdout
+
 
 @pytest.mark.parametrize(
     "blocked_cmd",
@@ -469,6 +562,15 @@ def test_pre_tool_guard_locked_iterations_and_symlinks(tmp_path: Path) -> None:
         ),
         "uv run python -c \"import ftplib; f=ftplib.FTP_TLS(); f.connect('192.168.1.50', 990)\"",
         "echo '{}' > ~/.gemini/config/config.json",
+        # H1 regression probes: command substitutions, backticks, subshells, brace groups, heredocs
+        "echo $(mosquitto_pub -h 192.168.1.50 -p 8883 -t device/SN/request -m '{}')",
+        "echo `mosquitto_pub -h 192.168.1.50 -p 8883 -t device/SN/request -m '{}'`",
+        "(mosquitto_pub -h 192.168.1.50 -p 8883 -t device/SN/request -m '{}')",
+        "{ mosquitto_pub -h 192.168.1.50 -p 8883 -t device/SN/request -m '{}'; }",
+        "echo $(curl -T plate.3mf ftps://192.168.1.50:990/cache/plate.3mf)",
+        "python3 << EOF\nimport paho.mqtt.client as mqtt\nEOF",
+        "python3 <<'EOF'\nfrom harness.printer.p2s_adapter import ImplicitFTP_TLS\nEOF",
+        "echo $(python3 -c 'from harness.printer.p2s_adapter import BambuP2SLanAdapter')",
     ],
 )
 def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str) -> None:
@@ -490,8 +592,13 @@ def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str
     "safe_cmd",
     [
         "uv run pytest",
+        "uv run pytest -k mosquitto_pub",
+        "uv run python -m pytest -k BambuP2SLanAdapter",
         "uv run ruff check src tests",
         "rg 8883 src/harness/",
+        "rg :8883 src/harness/",
+        "grep -rn paho.mqtt src/",
+        'python3 -c "print(8883)"',
         "git status -sb",
         "make check",
         "uv run harness project list",

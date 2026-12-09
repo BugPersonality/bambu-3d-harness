@@ -143,10 +143,45 @@ _MUTATING_SHELL_CMDS: Final[frozenset[str]] = frozenset(
         "chmod",
         "dd",
         "install",
+        "rsync",
     }
 )
 
 _DELETE_SHELL_CMDS: Final[frozenset[str]] = frozenset({"rm", "unlink", "rmdir", "mv"})
+
+_BENIGN_SEARCH_OR_TEST_CMDS: Final[frozenset[str]] = frozenset(
+    {
+        "rg",
+        "grep",
+        "egrep",
+        "fgrep",
+        "ag",
+        "ack",
+        "pytest",
+        "ruff",
+        "mypy",
+        "git",
+        "man",
+        "which",
+        "type",
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "wc",
+        "ls",
+        "stat",
+        "file",
+        "diff",
+    }
+)
+
+_WHOLE_CMD_PRINTER_FALLBACK_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:\bmosquitto_pub\b|:(?:8883|990)\b|\b(?:ftps|mqtts|mqtt)://|"
+    r"\bBambuP2SLanAdapter\b|\bpaho\.mqtt\b|\bImplicitFTP_TLS\b)",
+    re.IGNORECASE,
+)
 
 _PATCH_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"^\*\*\*\s+(?:Update File|Delete File|Add File|Move to):\s*(.+?)\s*$",
@@ -175,16 +210,20 @@ _SCRIPT_NET_OR_ADAPTER_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _SCRIPT_ADAPTER_ACTUATION_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\bBambuP2SLanAdapter\b|\bp2s_adapter\b|\bapp_start_print\b|\bapp_start_ams_drying\b|"
+    r"(?:\bBambuP2SLanAdapter\b|\bp2s_adapter\b|\bImplicitFTP_TLS\b|\bpaho\.mqtt\b|"
+    r"\bmosquitto_pub\b|\bapp_start_print\b|\bapp_start_ams_drying\b|"
     r"\.\s*(?:start_print|start_ams_drying|upload_file)\s*\()",
     re.IGNORECASE,
 )
 
 _SCRIPT_FILE_MUTATION_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]|"
+    r"\.\s*open\s*\(\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]|"
+    r"\bos\.open\s*\([^)]*(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|,\s*[12]\b)|"
     r"write_text\b|write_bytes\b|"
     r"writeFile(?:Sync)?\b|appendFile(?:Sync)?\b|\bunlink\b|\brmtree\b|\bshutil\.|"
     r"\bos\.(?:remove|unlink|rename|replace|rmdir|removedirs|truncate|chmod|symlink|link)\b|"
+    r"\.\s*(?:rename|replace|touch|chmod|rmdir|symlink_to|hardlink_to)\s*\(|"
     r"\bfs\.(?:write|rm|unlink|rename|truncate|chmod|cp)\w*\b|"
     r"\bFile\.(?:write|delete|unlink|rename|open)\b|\btruncate\s*\()",
     re.IGNORECASE,
@@ -201,11 +240,11 @@ _QUOTED_LITERAL_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _REDIR_TARGET_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:^|[\s;&|])(?:\d?>>?|\d?>\||&>>?|\d?<>)\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|<>]+))"
+    r"(?:^|[\s;&|)}])(?:\d?>>?|\d?>\||&>>?|\d?<>)\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|<>]+))"
 )
 
 _HEREDOC_START_RE: Final[re.Pattern[str]] = re.compile(
-    r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_-]*))"
+    r"<<(-?)\s*(?:'([^']+)'|\"([^\"]+)\"|\\?([A-Za-z_][A-Za-z0-9_-]*))"
 )
 
 _MAX_SHELL_RECURSION: Final[int] = 6
@@ -262,8 +301,13 @@ def _check_single_path(
     for_delete: bool,
 ) -> dict[str, str] | None:
     """Return a camelCase deny response if ``raw_path`` is forbidden, else ``None``."""
+    if "\x00" in raw_path:
+        return {
+            "decision": "deny",
+            "reason": "Blocked path containing NUL byte (fail-closed).",
+        }
     cleaned = raw_path.strip()
-    if not cleaned or "\x00" in cleaned:
+    if not cleaned:
         return None
     candidate = _normalize_target_path(cleaned, agent_cwd)
     if _is_gemini_config_json(candidate):
@@ -284,15 +328,19 @@ def _check_single_path(
 def _split_shell_pipelines(command: str) -> list[list[str]]:
     """Split a shell command into sequential commands, each a list of ``|`` pipeline stages.
 
-    Preserves heredoc bodies (``<<EOF ... EOF``) inside the owning stage so multiline
-    ``python3 <<EOF`` scripts remain attached to their runner.
+    Preserves heredoc bodies (``<<EOF ... EOF``), subshells ``(...)``, command
+    substitutions ``$(...)`` / backticks, and brace groups ``{ ...; }`` inside their
+    owning stage so multiline scripts and compound groups stay intact for unwrapping.
     """
     commands: list[list[str]] = []
     cur_pipeline: list[str] = []
     buf: list[str] = []
     in_single = False
     in_double = False
+    in_backtick = False
     escape = False
+    paren_depth = 0
+    brace_depth = 0
     pending_heredocs: list[tuple[str, bool]] = []
     idx = 0
     length = len(command)
@@ -321,7 +369,7 @@ def _split_shell_pipelines(command: str) -> list[list[str]]:
             escape = True
             idx += 1
             continue
-        if ch == "'" and not in_double:
+        if ch == "'" and not in_double and not in_backtick:
             in_single = not in_single
             buf.append(ch)
             idx += 1
@@ -331,72 +379,270 @@ def _split_shell_pipelines(command: str) -> list[list[str]]:
             buf.append(ch)
             idx += 1
             continue
+        if ch == "`" and not in_single:
+            in_backtick = not in_backtick
+            buf.append(ch)
+            idx += 1
+            continue
 
-        if not in_single and not in_double:
-            # Detect heredoc operator `<<` or `<<-` (not herestring `<<<`)
-            if ch == "<" and idx + 1 < length and command[idx + 1] == "<":
-                if idx + 2 < length and command[idx + 2] == "<":
-                    buf.append("<<<")
-                    idx += 3
-                    continue
-                hd_match = _HEREDOC_START_RE.match(command, idx)
-                if hd_match:
-                    strip_tabs = hd_match.group(1) == "-"
-                    delim = hd_match.group(2) or hd_match.group(3) or hd_match.group(4) or ""
-                    if delim:
-                        pending_heredocs.append((delim, strip_tabs))
-                    buf.append(hd_match.group(0))
-                    idx = hd_match.end()
-                    continue
-
-            if ch == "\n":
-                if pending_heredocs:
-                    # Consume all pending heredoc bodies verbatim into current buffer
-                    buf.append("\n")
+        if not in_single and not in_double and not in_backtick:
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                idx += 1
+                continue
+            if ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+                buf.append(ch)
+                idx += 1
+                continue
+            if ch == "{" and paren_depth == 0:
+                # Command-position brace group: `{ cmd; }`
+                next_ch = command[idx + 1] if idx + 1 < length else ""
+                if (
+                    (not "".join(buf).strip() or brace_depth > 0)
+                    and (not next_ch or next_ch.isspace())
+                ):
+                    brace_depth += 1
+                    buf.append(ch)
                     idx += 1
-                    for delim, strip_tabs in pending_heredocs:
-                        while idx < length:
-                            nl_pos = command.find("\n", idx)
-                            if nl_pos == -1:
-                                line = command[idx:]
-                                idx = length
-                            else:
-                                line = command[idx:nl_pos]
-                                idx = nl_pos + 1
-                            buf.append(line)
-                            if nl_pos != -1:
-                                buf.append("\n")
-                            check_line = line.lstrip("\t") if strip_tabs else line
-                            if check_line.rstrip("\r") == delim:
-                                break
-                    pending_heredocs.clear()
-                    _flush_pipeline()
                     continue
-                _flush_pipeline()
-                idx += 1
-                continue
+            if ch == "}" and brace_depth > 0 and paren_depth == 0:
+                prev_ch = buf[-1] if buf else ""
+                if not prev_ch or prev_ch.isspace() or prev_ch == ";":
+                    brace_depth -= 1
+                    buf.append(ch)
+                    idx += 1
+                    continue
 
-            if ch == ";":
-                _flush_pipeline()
-                idx += 1
-                continue
+            if paren_depth == 0 and brace_depth == 0:
+                # Detect heredoc operator `<<` or `<<-` (not herestring `<<<`)
+                if ch == "<" and idx + 1 < length and command[idx + 1] == "<":
+                    if idx + 2 < length and command[idx + 2] == "<":
+                        buf.append("<<<")
+                        idx += 3
+                        continue
+                    hd_match = _HEREDOC_START_RE.match(command, idx)
+                    if hd_match:
+                        strip_tabs = hd_match.group(1) == "-"
+                        delim = (
+                            hd_match.group(2)
+                            or hd_match.group(3)
+                            or hd_match.group(4)
+                            or ""
+                        )
+                        if delim:
+                            pending_heredocs.append((delim, strip_tabs))
+                        buf.append(hd_match.group(0))
+                        idx = hd_match.end()
+                        continue
 
-            if ch in "&|" and idx + 1 < length and command[idx + 1] == ch:
-                _flush_pipeline()
-                idx += 2
-                continue
+                if ch == "\n":
+                    if pending_heredocs:
+                        # Consume all pending heredoc bodies verbatim into current buffer
+                        buf.append("\n")
+                        idx += 1
+                        for delim, strip_tabs in pending_heredocs:
+                            while idx < length:
+                                nl_pos = command.find("\n", idx)
+                                if nl_pos == -1:
+                                    line = command[idx:]
+                                    idx = length
+                                else:
+                                    line = command[idx:nl_pos]
+                                    idx = nl_pos + 1
+                                buf.append(line)
+                                if nl_pos != -1:
+                                    buf.append("\n")
+                                check_line = line.lstrip("\t") if strip_tabs else line
+                                if check_line.rstrip("\r") == delim:
+                                    break
+                        pending_heredocs.clear()
+                        _flush_pipeline()
+                        continue
+                    _flush_pipeline()
+                    idx += 1
+                    continue
 
-            # Distinguish `>|` (noclobber redirect) from pipe `|`
-            if ch == "|" and (not buf or buf[-1] != ">"):
-                _flush_stage()
-                idx += 1
-                continue
+                if ch == ";":
+                    _flush_pipeline()
+                    idx += 1
+                    continue
+
+                if ch in "&|" and idx + 1 < length and command[idx + 1] == ch:
+                    _flush_pipeline()
+                    idx += 2
+                    continue
+
+                # Distinguish `>|` (noclobber redirect) from pipe `|`
+                if ch == "|" and (not buf or buf[-1] != ">"):
+                    _flush_stage()
+                    idx += 1
+                    continue
 
         buf.append(ch)
         idx += 1
 
     _flush_pipeline()
     return commands
+
+
+def _extract_command_substitutions(text: str) -> list[str]:
+    """Extract inner commands from ``$(...)``, ``<(...)``, ``>(...)``, and backticks."""
+    subs: list[str] = []
+    in_single = False
+    in_double = False
+    escape = False
+    idx = 0
+    length = len(text)
+
+    while idx < length:
+        ch = text[idx]
+        if escape:
+            escape = False
+            idx += 1
+            continue
+        if ch == "\\" and not in_single:
+            escape = True
+            idx += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            idx += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            idx += 1
+            continue
+
+        if not in_single:
+            is_cmd_sub = ch == "$" and idx + 1 < length and text[idx + 1] == "("
+            is_proc_sub = (
+                not in_double
+                and ch in "<>"
+                and idx + 1 < length
+                and text[idx + 1] == "("
+            )
+            if is_cmd_sub or is_proc_sub:
+                start = idx + 2
+                cur = start
+                depth = 1
+                sub_single = False
+                sub_double = False
+                sub_escape = False
+                while cur < length and depth > 0:
+                    c = text[cur]
+                    if sub_escape:
+                        sub_escape = False
+                    elif c == "\\" and not sub_single:
+                        sub_escape = True
+                    elif c == "'" and not sub_double:
+                        sub_single = not sub_single
+                    elif c == '"' and not sub_single:
+                        sub_double = not sub_double
+                    elif not sub_single and not sub_double:
+                        if c == "(":
+                            depth += 1
+                        elif c == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                    cur += 1
+                inner = text[start:cur].strip()
+                if inner:
+                    subs.append(inner)
+                idx = cur + 1 if cur < length else length
+                continue
+
+            if ch == "`":
+                start = idx + 1
+                cur = start
+                bt_escape = False
+                while cur < length:
+                    c = text[cur]
+                    if bt_escape:
+                        bt_escape = False
+                    elif c == "\\":
+                        bt_escape = True
+                    elif c == "`":
+                        break
+                    cur += 1
+                inner = text[start:cur].strip()
+                if inner:
+                    subs.append(inner)
+                idx = cur + 1 if cur < length else length
+                continue
+
+        idx += 1
+
+    return subs
+
+
+def _unwrap_grouped_stage(stage: str) -> str | None:
+    """Unwrap outer subshell ``( ... )`` or brace group ``{ ...; }`` from a stage."""
+    s = stage.strip()
+    if not s:
+        return None
+
+    if s.startswith("("):
+        depth = 0
+        in_single = False
+        in_double = False
+        escape = False
+        for i, c in enumerate(s):
+            if escape:
+                escape = False
+                continue
+            if c == "\\" and not in_single:
+                escape = True
+                continue
+            if c == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if c == '"' and not in_single:
+                in_double = not in_double
+                continue
+            if not in_single and not in_double:
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        inner = s[1:i].strip()
+                        return inner or None
+        inner = s[1:].rstrip(")").strip()
+        return inner or None
+
+    if s.startswith("{") and (len(s) == 1 or s[1].isspace()):
+        depth = 0
+        in_single = False
+        in_double = False
+        escape = False
+        for i, c in enumerate(s):
+            if escape:
+                escape = False
+                continue
+            if c == "\\" and not in_single:
+                escape = True
+                continue
+            if c == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if c == '"' and not in_single:
+                in_double = not in_double
+                continue
+            if not in_single and not in_double:
+                if c == "{":
+                    depth += 1
+                elif c == "}":
+                    depth -= 1
+                    if depth == 0:
+                        inner = s[1:i].strip()
+                        return inner or None
+        inner = s[1:].rstrip("}").strip()
+        return inner or None
+
+    return None
 
 
 def _tokenize_segment(segment: str) -> list[str]:
@@ -503,7 +749,7 @@ def _extract_shell_c_payload(rest: list[str]) -> str | None:
                     next_idx += 1
                 return rest[next_idx]
             return None
-        if tok in {"-o", "+o"} and idx + 1 < len(rest):
+        if tok in {"-o", "+o", "-O", "+O", "--rcfile", "--init-file"} and idx + 1 < len(rest):
             idx += 2
             continue
         idx += 1
@@ -675,33 +921,68 @@ def _check_find_destructive(
     rest: list[str],
     *,
     effective_cwd: str | None,
+    depth: int = 0,
 ) -> dict[str, str] | None:
-    """Block ``find <path> -delete`` and ``find <path> -exec rm|mv|sh ...`` on LOCKED paths."""
+    """Block ``find <path> -delete`` and destructive ``-exec`` on LOCKED paths."""
     destructive = False
-    for idx, tok in enumerate(rest):
+    exec_payloads: list[str] = []
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
         if tok == "-delete":
             destructive = True
-            break
-        if tok in {"-exec", "-execdir", "-ok", "-okdir"} and idx + 1 < len(rest):
-            exec_cmd = os.path.basename(rest[idx + 1]).lower()
-            if (
-                exec_cmd in _MUTATING_SHELL_CMDS
-                or exec_cmd in _SHELL_WRAPPERS
-                or exec_cmd in {"sed", "perl", "ruby", "mosquitto_pub"}
-                or _SCRIPT_RUNNER_RE.match(exec_cmd)
-            ):
-                destructive = True
-                break
+        elif tok in {"-exec", "-execdir", "-ok", "-okdir"} and idx + 1 < len(rest):
+            exec_tokens: list[str] = []
+            cur = idx + 1
+            while cur < len(rest) and rest[cur] not in {";", "+"}:
+                exec_tokens.append(rest[cur])
+                cur += 1
+            if exec_tokens:
+                exec_cmd = os.path.basename(exec_tokens[0]).lower()
+                if (
+                    exec_cmd in _MUTATING_SHELL_CMDS
+                    or exec_cmd in _SHELL_WRAPPERS
+                    or exec_cmd in _DIRECT_NET_CLIENTS
+                    or exec_cmd in {"sed", "perl", "ruby", "mosquitto_pub"}
+                    or _SCRIPT_RUNNER_RE.match(exec_cmd)
+                ):
+                    destructive = True
+                exec_payloads.append(" ".join(shlex.quote(t) for t in exec_tokens))
+            idx = cur + 1
+            continue
+        idx += 1
+
+    # Always inspect -exec payloads (catches `find /tmp -exec cp {} <locked> \;` or mosquitto_pub)
+    for exec_cmd_str in exec_payloads:
+        deny_exec = _evaluate_shell_command(
+            exec_cmd_str, initial_cwd=effective_cwd, depth=depth + 1
+        )
+        if deny_exec is not None:
+            return deny_exec
 
     if not destructive:
         return None
 
-    # Starting directories precede the first predicate (`-flag`, `!`, `(`, `,`)
+    # Starting directories precede the first predicate (`-flag`, `!`, `(`, `,`),
+    # skipping leading POSIX/BSD find options (`-H`, `-L`, `-P`, `-O*`, `-D opt`, `-f path`).
     start_paths: list[str] = []
-    for tok in rest:
+    pos = 0
+    while pos < len(rest):
+        tok = rest[pos]
+        if tok in {"-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"} or tok.startswith("-O"):
+            pos += 1
+            continue
+        if tok == "-D" and pos + 1 < len(rest):
+            pos += 2
+            continue
+        if tok == "-f" and pos + 1 < len(rest):
+            start_paths.append(rest[pos + 1])
+            pos += 2
+            continue
         if tok.startswith("-") or tok in {"!", "(", ")", ","}:
             break
         start_paths.append(tok)
+        pos += 1
     if not start_paths:
         start_paths = ["."]
 
@@ -710,6 +991,63 @@ def _check_find_destructive(
         if deny is not None:
             return deny
     return None
+
+
+def _is_benign_python_tool(effective_cmd: str, effective_rest: list[str]) -> bool:
+    """Return True for safe ``python -m pytest|ruff|mypy|...`` invocations."""
+    if not effective_cmd or not _SCRIPT_RUNNER_RE.match(effective_cmd):
+        return False
+    if len(effective_rest) >= 2 and effective_rest[0] == "-m":
+        mod = effective_rest[1].lower()
+        return mod in {"pytest", "ruff", "mypy", "harness.validators.instruction_qa"}
+    return False
+
+
+_XARGS_VALUE_FLAGS: Final[frozenset[str]] = frozenset(
+    {
+        "-a",
+        "-d",
+        "-E",
+        "-e",
+        "-I",
+        "-J",
+        "-L",
+        "-l",
+        "-n",
+        "-P",
+        "-R",
+        "-S",
+        "-s",
+        "--arg-file",
+        "--delimiter",
+        "--eof",
+        "--replace",
+        "--max-lines",
+        "--max-args",
+        "--max-procs",
+        "--max-chars",
+    }
+)
+
+
+def _extract_xargs_target(rest: list[str]) -> tuple[str, list[str]]:
+    """Skip xargs option flags (including those taking a value) and return ``(cmd, args)``."""
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok in _XARGS_VALUE_FLAGS:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    if idx >= len(rest):
+        return "", []
+    return _extract_primary_cmd(rest[idx:])
 
 
 def _check_shell_printer_bypass(
@@ -749,6 +1087,20 @@ def _check_shell_printer_bypass(
                 ),
             }
 
+    # Whole-command fallback for printer protocols/ports/adapters on non-search/test commands
+    if (
+        effective_cmd not in _BENIGN_SEARCH_OR_TEST_CMDS
+        and not _is_benign_python_tool(effective_cmd, effective_rest)
+        and _WHOLE_CMD_PRINTER_FALLBACK_RE.search(segment)
+    ):
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Blocked command ({effective_cmd}) referencing direct printer MQTT :8883 / "
+                "FTPS :990 / Bambu adapter bypassing 3D Studio."
+            ),
+        }
+
     return None
 
 
@@ -758,10 +1110,12 @@ def _check_shell_locked_writes(
     segment: str,
     *,
     effective_cwd: str | None,
+    depth: int = 0,
 ) -> dict[str, str] | None:
     """Block destructive/mutating shell operations targeting LOCKED iterations or config.json."""
-    # 1. Check shell output redirections (`>`, `>>`, `>|`, `&>`, `<>`)
-    for match in _REDIR_TARGET_RE.finditer(segment):
+    # 1. Check shell output redirections (`>`, `>>`, `>|`, `&>`, `<>`) on the command header
+    header_line = segment.split("\n", 1)[0]
+    for match in _REDIR_TARGET_RE.finditer(header_line):
         target = match.group(1) or match.group(2) or match.group(3)
         if target and target not in {"/dev/null", "&1", "&2"}:
             deny = _check_single_path(target, agent_cwd=effective_cwd, for_delete=False)
@@ -773,18 +1127,32 @@ def _check_shell_locked_writes(
 
     # 2. Destructive `find` (`-delete` or `-exec rm|mv|...`)
     if effective_cmd == "find":
-        return _check_find_destructive(effective_rest, effective_cwd=effective_cwd)
+        return _check_find_destructive(
+            effective_rest, effective_cwd=effective_cwd, depth=depth
+        )
 
     # 3. Mutating shell commands and in-place `sed`/`perl`/`ruby` edits
     is_inplace = _is_inplace_flag(effective_cmd, effective_rest)
     if effective_cmd in _MUTATING_SHELL_CMDS or is_inplace:
         for_delete = effective_cmd in _DELETE_SHELL_CMDS
+        if effective_cmd == "rsync" and any(
+            t == "--delete" or t.startswith("--delete-") or t == "--remove-source-files"
+            for t in effective_rest
+        ):
+            for_delete = True
+
         non_flag_args = [tok for tok in effective_rest if tok and not tok.startswith("-")]
-        targets_to_check = (
-            non_flag_args[-1:]
-            if effective_cmd == "cp" and len(non_flag_args) >= 2
-            else non_flag_args
-        )
+        if effective_cmd == "cp" and len(non_flag_args) >= 2:
+            targets_to_check = non_flag_args[-1:]
+        elif effective_cmd == "rsync" and len(non_flag_args) >= 2:
+            targets_to_check = (
+                non_flag_args
+                if "--remove-source-files" in effective_rest
+                else non_flag_args[-1:]
+            )
+        else:
+            targets_to_check = non_flag_args
+
         for tok in targets_to_check:
             if effective_cmd == "dd":
                 if tok.startswith("of="):
@@ -833,6 +1201,11 @@ def _evaluate_shell_command(
     depth: int = 0,
 ) -> dict[str, str] | None:
     """Evaluate a shell command string with CWD tracking, pipelines, and shell unwrapping."""
+    if "\x00" in command:
+        return {
+            "decision": "deny",
+            "reason": "Blocked shell command containing NUL byte (fail-closed).",
+        }
     if depth > _MAX_SHELL_RECURSION or not command.strip():
         return None
 
@@ -842,6 +1215,31 @@ def _evaluate_shell_command(
     for pipeline in _split_shell_pipelines(command):
         upstream_stages: list[str] = []
         for stage in pipeline:
+            # 0a. Unwrap command/process substitutions (`$(...)`, backticks, `<(...)`, `>(...)`)
+            for sub_cmd in _extract_command_substitutions(stage):
+                deny_sub = _evaluate_shell_command(
+                    sub_cmd, initial_cwd=current_cwd, depth=depth + 1
+                )
+                if deny_sub is not None:
+                    return deny_sub
+
+            # 0b. Recursively unwrap outer subshells `( ... )` and brace groups `{ ...; }`
+            grouped_inner = _unwrap_grouped_stage(stage)
+            if grouped_inner is not None:
+                # Check any trailing redirection on the outer group first (e.g. `(echo x) > locked`)
+                deny_grp_redir = _check_shell_locked_writes(
+                    "", [], stage, effective_cwd=current_cwd, depth=depth
+                )
+                if deny_grp_redir is not None:
+                    return deny_grp_redir
+                deny_grp = _evaluate_shell_command(
+                    grouped_inner, initial_cwd=current_cwd, depth=depth + 1
+                )
+                if deny_grp is not None:
+                    return deny_grp
+                upstream_stages.append(stage)
+                continue
+
             tokens = _tokenize_segment(stage)
             raw_cmd, raw_rest = _extract_primary_cmd(tokens)
             effective_cmd, effective_rest, effective_cwd = _unwrap_uv_run(
@@ -849,19 +1247,19 @@ def _evaluate_shell_command(
             )
             upstream_text = "\n".join(upstream_stages)
 
-            # 1. Direct network client / mosquitto_pub checks
+            # 1. Direct network client / mosquitto_pub / whole-command printer fallback checks
             deny_net = _check_shell_printer_bypass(effective_cmd, effective_rest, stage)
             if deny_net is not None:
                 return deny_net
 
-            # 2. Shell redirections, find -delete, rm/mv/cp/sed -i checks
+            # 2. Shell redirections, find -delete, rm/mv/cp/rsync/dd/sed -i checks
             deny_lock = _check_shell_locked_writes(
-                effective_cmd, effective_rest, stage, effective_cwd=effective_cwd
+                effective_cmd, effective_rest, stage, effective_cwd=effective_cwd, depth=depth
             )
             if deny_lock is not None:
                 return deny_lock
 
-            # 3. Recursive shell wrapper unwrapping (`sh -c`, `bash -lc`, `zsh -c`, piped `| sh`)
+            # 3. Recursive shell wrappers (`sh -c`, `bash -lc`, `zsh -c`, heredoc, piped `| sh`)
             if effective_cmd in _SHELL_WRAPPERS:
                 inner_cmd = _extract_shell_c_payload(effective_rest)
                 if inner_cmd:
@@ -909,21 +1307,41 @@ def _evaluate_shell_command(
                     if deny_script is not None:
                         return deny_script
 
-            # 6. Piped `xargs rm|mv|...` using paths emitted by upstream `find`/`echo`
-            if effective_cmd == "xargs" and upstream_stages:
-                xargs_non_flags = [tok for tok in effective_rest if not tok.startswith("-")]
-                xargs_cmd = os.path.basename(xargs_non_flags[0]).lower() if xargs_non_flags else ""
-                if xargs_cmd in _MUTATING_SHELL_CMDS or xargs_cmd in _SHELL_WRAPPERS:
-                    for up_stage in upstream_stages:
-                        up_tokens = _tokenize_segment(up_stage)
-                        for tok in up_tokens[1:]:
-                            if tok.startswith("-"):
-                                continue
-                            deny_x = _check_single_path(
-                                tok, agent_cwd=effective_cwd, for_delete=True
-                            )
-                            if deny_x is not None:
-                                return deny_x
+            # 6. Piped `xargs rm|mv|rsync|sh|...` using paths from upstream `find`/`echo`/`printf`
+            if effective_cmd == "xargs":
+                xargs_cmd, xargs_rest = _extract_xargs_target(effective_rest)
+                if xargs_cmd:
+                    # Evaluate the xargs target command itself (e.g. `xargs sh -c ...`, `xargs cp`)
+                    xargs_cmd_str = " ".join(shlex.quote(t) for t in [xargs_cmd, *xargs_rest])
+                    deny_xc = _evaluate_shell_command(
+                        xargs_cmd_str, initial_cwd=effective_cwd, depth=depth + 1
+                    )
+                    if deny_xc is not None:
+                        return deny_xc
+
+                    is_xargs_mutator = (
+                        xargs_cmd in _MUTATING_SHELL_CMDS
+                        or xargs_cmd in _SHELL_WRAPPERS
+                        or xargs_cmd in {"sed", "perl", "ruby"}
+                        or bool(_SCRIPT_RUNNER_RE.match(xargs_cmd))
+                    )
+                    if is_xargs_mutator and upstream_stages:
+                        for up_stage in upstream_stages:
+                            up_tokens = _tokenize_segment(up_stage)
+                            for tok in up_tokens[1:]:
+                                if tok.startswith("-"):
+                                    continue
+                                deny_x = _check_single_path(
+                                    tok, agent_cwd=effective_cwd, for_delete=True
+                                )
+                                if deny_x is not None:
+                                    return deny_x
+                            for cand in _extract_script_path_candidates(up_stage):
+                                deny_xcand = _check_single_path(
+                                    cand, agent_cwd=effective_cwd, for_delete=True
+                                )
+                                if deny_xcand is not None:
+                                    return deny_xcand
 
             # 7. Track CWD updates (`cd`/`pushd`/`popd`) for non-piped commands
             if len(pipeline) == 1 and raw_cmd in {"cd", "pushd", "popd"}:
@@ -968,7 +1386,7 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         for_delete = norm_tool in _DELETE_TOOLS
         for key in _PATH_ARG_KEYS:
             val = tool_args.get(key)
-            if isinstance(val, str) and val.strip():
+            if isinstance(val, str) and ("\x00" in val or val.strip()):
                 deny = _check_single_path(val, agent_cwd=agent_cwd, for_delete=for_delete)
                 if deny is not None:
                     return deny
@@ -1025,10 +1443,12 @@ def main() -> int:
         else:
             try:
                 result = evaluate_hook_payload(payload)
-            except Exception as exc:  # pragma: no cover - defensive fallback
+            except Exception as exc:  # pragma: no cover - defensive fail-closed fallback
                 result = {
-                    "decision": "allow",
-                    "reason": f"Hook guard skipped unexpected input safely: {type(exc).__name__}",
+                    "decision": "deny",
+                    "reason": (
+                        f"Hook guard failed closed on unexpected error: {type(exc).__name__}"
+                    ),
                 }
 
     sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")

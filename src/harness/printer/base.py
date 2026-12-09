@@ -1,0 +1,212 @@
+"""Abstract ``PrinterAdapter`` base class with Template Method safety-gate enforcement.
+
+``start_print`` and ``start_ams_drying`` are ``@final`` Template Methods that ALWAYS run
+``verify_print_execution`` (with zero-TOCTOU single-read ``plate_bytes``) and
+``validate_ams_drying`` BEFORE invoking subclass ``_execute_start_print`` /
+``_execute_start_ams_drying``. No adapter subclass can accidentally skip safety gates.
+"""
+
+from __future__ import annotations
+
+import contextlib
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import final
+
+from harness.contracts import (
+    AmsTrayInfo,
+    HmsAlert,
+    PrintChecklistAck,
+    PrinterRunState,
+    PrinterTelemetrySnapshot,
+    SafetyGateResult,
+    StagedPrintTicket,
+)
+from harness.guards.print_guard import (
+    PrintGuardError,
+    validate_ams_drying,
+    verify_print_execution,
+)
+
+
+class PrinterAdapter(ABC):
+    """Abstract interface for Bambu Lab P2S + AMS 2 Pro telemetry and safety-gated actuation."""
+
+    @abstractmethod
+    def connect(self) -> None:
+        """Establish telemetry connection to the printer."""
+
+    @abstractmethod
+    def disconnect(self) -> None:
+        """Close any active network connections cleanly."""
+
+    @abstractmethod
+    def get_telemetry(self) -> PrinterTelemetrySnapshot:
+        """Return the latest normalized telemetry snapshot."""
+
+    def get_ams_trays(self) -> list[AmsTrayInfo]:
+        """Return current AMS 2 Pro slot states."""
+        return list(self.get_telemetry().ams_trays)
+
+    def get_hms_alerts(self) -> list[HmsAlert]:
+        """Return current decoded HMS alerts."""
+        return list(self.get_telemetry().hms_alerts)
+
+    @abstractmethod
+    def list_files(self, remote_dir: str | None = None) -> list[str]:
+        """List files stored on the printer's internal eMMC."""
+
+    @abstractmethod
+    def upload_plate(self, local_plate_path: Path, remote_filename: str | None = None) -> str:
+        """Upload a ``plate.gcode.3mf`` file and return its printer-side URI."""
+
+    def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
+        """Optional lock context around telemetry check + hardware actuation (e.g. mock state)."""
+        return contextlib.nullcontext()
+
+    def _on_start_print_blocked(
+        self,
+        staged_ticket: StagedPrintTicket,
+        gate: SafetyGateResult,
+    ) -> None:
+        """Optional hook called when ``verify_print_execution`` blocks ``start_print``."""
+        _ = (staged_ticket, gate)
+
+    @abstractmethod
+    def _execute_start_print(
+        self,
+        *,
+        staged_ticket: StagedPrintTicket,
+        plate_path: Path,
+        plate_bytes: bytes,
+        remote_name: str,
+        use_ams: bool,
+        ams_mapping: list[int] | None,
+    ) -> None:
+        """Transmit verified ``plate_bytes`` and start the print after safety checks pass."""
+
+    @final
+    def start_print(
+        self,
+        staged_ticket: StagedPrintTicket,
+        plate_path: Path,
+        checklist_ack: PrintChecklistAck,
+        *,
+        use_ams: bool = True,
+        ams_mapping: list[int] | None = None,
+        raise_on_block: bool = False,
+    ) -> SafetyGateResult:
+        """Verify Pre-Flight safety gate (zero-TOCTOU), upload plate, and start the print job."""
+        # Read bytes once BEFORE lock/gate to eliminate TOCTOU swaps between verify and upload
+        plate_bytes = plate_path.read_bytes() if plate_path.is_file() else None
+        remote_name = f"{staged_ticket.project_id}_{staged_ticket.iteration}_{plate_path.name}"
+
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            gate = verify_print_execution(
+                staged_ticket,
+                plate_path,
+                checklist_ack,
+                telemetry,
+                plate_bytes=plate_bytes,
+            )
+            if not gate.allowed:
+                self._on_start_print_blocked(staged_ticket, gate)
+            else:
+                assert plate_bytes is not None
+                self._execute_start_print(
+                    staged_ticket=staged_ticket,
+                    plate_path=plate_path,
+                    plate_bytes=plate_bytes,
+                    remote_name=remote_name,
+                    use_ams=use_ams,
+                    ams_mapping=ams_mapping,
+                )
+
+        if not gate.allowed and raise_on_block:
+            raise PrintGuardError(gate.reasons)
+        return gate
+
+    @abstractmethod
+    def pause_print(self) -> bool:
+        """Pause the currently running print (safe reversible intervention)."""
+
+    def _on_start_ams_drying_blocked(
+        self,
+        *,
+        temp_c: float,
+        duration_h: float,
+        gate: SafetyGateResult,
+    ) -> None:
+        """Optional hook called when ``validate_ams_drying`` blocks ``start_ams_drying``."""
+        _ = (temp_c, duration_h, gate)
+
+    @abstractmethod
+    def _execute_start_ams_drying(
+        self,
+        *,
+        temp_c: float,
+        duration_h: float,
+        rotate_tray: bool,
+        ams_id: int,
+    ) -> None:
+        """Send AMS 2 Pro drying command after safety interlocks pass."""
+
+    @final
+    def start_ams_drying(
+        self,
+        temp_c: float,
+        duration_h: float,
+        *,
+        human_pla_removed_confirmed: bool = False,
+        rotate_tray: bool = False,
+        ams_id: int = 0,
+        raise_on_block: bool = False,
+    ) -> SafetyGateResult:
+        """Verify AMS 2 Pro safety interlocks and start filament drying."""
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            effective_state = (
+                PrinterRunState.OFFLINE if not telemetry.online else telemetry.state
+            )
+            gate = validate_ams_drying(
+                temp_c=temp_c,
+                duration_h=duration_h,
+                trays=telemetry.ams_trays,
+                human_pla_removed_confirmed=human_pla_removed_confirmed,
+                has_external_24v_adapter=telemetry.has_external_24v_adapter,
+                printer_state=effective_state,
+                rotate_tray=rotate_tray,
+            )
+            if not gate.allowed:
+                self._on_start_ams_drying_blocked(
+                    temp_c=temp_c,
+                    duration_h=duration_h,
+                    gate=gate,
+                )
+            else:
+                self._execute_start_ams_drying(
+                    temp_c=temp_c,
+                    duration_h=duration_h,
+                    rotate_tray=rotate_tray,
+                    ams_id=ams_id,
+                )
+
+        if not gate.allowed and raise_on_block:
+            raise PrintGuardError(gate.reasons)
+        return gate
+
+    @abstractmethod
+    def stop_ams_drying(self, ams_id: int = 0) -> bool:
+        """Stop an active AMS 2 Pro drying cycle."""
+
+    @abstractmethod
+    def set_chamber_light(self, on: bool) -> bool:
+        """Turn the P2S chamber LED light ON or OFF."""
+
+    @abstractmethod
+    def capture_bed_snapshot(self, output_path: Path) -> Path:
+        """Capture a single bed camera frame to ``output_path``."""
+
+
+__all__ = ["PrinterAdapter"]

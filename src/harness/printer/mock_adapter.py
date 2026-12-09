@@ -1,0 +1,449 @@
+"""Offline ``MockP2SAdapter`` simulator and default AMS 2 Pro tray loadout."""
+
+from __future__ import annotations
+
+import contextlib
+import threading
+from pathlib import Path
+from typing import Any, Final
+
+from harness.cad_lib.profiles import default_calibration_profile
+from harness.config import DEFAULT_PLATE_TYPE, NOZZLE_DIAMETER_MM, PRINTER_MODEL
+from harness.contracts import (
+    AmsTrayInfo,
+    HmsAlert,
+    MaterialId,
+    PrinterConnectionMode,
+    PrinterRunState,
+    PrinterTelemetrySnapshot,
+    SafetyGateResult,
+    StagedPrintTicket,
+    normalize_material_id,
+    utc_now,
+)
+from harness.printer.base import PrinterAdapter
+
+_MOCK_DEFAULT_REMAIN_PCT: Final[dict[int, int]] = {
+    1: 85,
+    2: 92,
+    3: 78,
+    4: 95,
+}
+
+_MATERIAL_TRAY_LABELS: Final[dict[str, tuple[str, str, str]]] = {
+    str(MaterialId.PLA_BASIC): ("PLA", "PLA Basic", "PLA"),
+    str(MaterialId.PLA_PLUS): ("PLA+", "PLA+", "PLA_PLUS"),
+    str(MaterialId.PETG_CF): ("PETG-CF", "PETG-CF", "PETG_CF"),
+    str(MaterialId.TPU): ("TPU", "TPU 95A", "TPU"),
+}
+
+
+def default_p2s_ams_trays() -> list[AmsTrayInfo]:
+    """Default 4-slot AMS 2 Pro loadout derived from ``default_calibration_profile()``."""
+    profile = default_calibration_profile()
+    trays: list[AmsTrayInfo] = []
+    for slot_cfg in profile.ams_slots:
+        mat_id = normalize_material_id(slot_cfg.material_id)
+        mat_cal = profile.materials.get(mat_id)
+        mat_type, sub_brand, tag_mat = _MATERIAL_TRAY_LABELS.get(
+            mat_id,
+            (slot_cfg.material_id.upper(), slot_cfg.material_id, mat_id.upper()),
+        )
+        nozzle_nominal = mat_cal.nozzle_temp_c if mat_cal is not None else 220
+        nozzle_min = nozzle_nominal - (20 if "petg" in mat_id else 30)
+        nozzle_max = nozzle_nominal + 10
+        dry_temp = mat_cal.recommended_drying_temp_c if mat_cal is not None else 45.0
+        dry_hours = mat_cal.recommended_drying_hours if mat_cal is not None else 8.0
+        color_tag = slot_cfg.color_name.strip().upper().replace(" ", "_") or "SLOT"
+        trays.append(
+            AmsTrayInfo(
+                ams_id=0,
+                slot=slot_cfg.slot,
+                tray_id=slot_cfg.slot - 1,
+                present=True,
+                material_type=mat_type,
+                tray_sub_brands=sub_brand,
+                color_hex=slot_cfg.color_hex,
+                remain_pct=_MOCK_DEFAULT_REMAIN_PCT.get(slot_cfg.slot, 85),
+                nozzle_temp_min_c=nozzle_min,
+                nozzle_temp_max_c=nozzle_max,
+                drying_temp_c=dry_temp,
+                drying_time_h=dry_hours,
+                tag_uid=f"MOCK_{tag_mat}_{color_tag}_{slot_cfg.slot:02d}",
+            )
+        )
+    return trays
+
+
+class MockP2SAdapter(PrinterAdapter):
+    """Full offline simulation of Bambu Lab P2S Combo (EU) + AMS 2 Pro.
+
+    Initialized with 3x PLA Basic (Yellow, White, Red) + 1x PETG-CF (Black),
+    0.4 mm hardened steel nozzle, Textured PEI plate, and ``has_external_24v_adapter=False``.
+    Inherits the exact same ``PrinterAdapter`` Template Method safety gates
+    (``verify_print_execution`` and ``validate_ams_drying``) as ``BambuP2SLanAdapter``.
+    """
+
+    def __init__(
+        self,
+        *,
+        online: bool = True,
+        state: PrinterRunState = PrinterRunState.IDLE,
+        nozzle_diameter_mm: float = NOZZLE_DIAMETER_MM,
+        plate_type: str = DEFAULT_PLATE_TYPE,
+        has_external_24v_adapter: bool = False,
+        ams_trays: list[AmsTrayInfo] | None = None,
+        ams_humidity_pct: int = 24,
+        ams_humidity_level: int = 2,
+        ams_temp_c: float = 23.5,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._connected = online
+        self._files: dict[str, bytes] = {}
+        self._command_log: list[dict[str, Any]] = []
+        effective_state = PrinterRunState.OFFLINE if not online else state
+        self._telemetry = PrinterTelemetrySnapshot(
+            captured_at=utc_now(),
+            mode=PrinterConnectionMode.MOCK,
+            online=online,
+            printer_model=PRINTER_MODEL,
+            firmware_version="01.03.00.00",
+            state=effective_state,
+            nozzle_diameter_mm=nozzle_diameter_mm,
+            nozzle_temp_c=26.0,
+            nozzle_target_c=0.0,
+            bed_temp_c=24.0,
+            bed_target_c=0.0,
+            chamber_temp_c=24.5,
+            plate_type=plate_type,
+            chamber_light_on=True,
+            ams_humidity_pct=ams_humidity_pct,
+            ams_humidity_level=ams_humidity_level,
+            ams_temp_c=ams_temp_c,
+            ams_dry_time_remaining_min=0,
+            ams_trays=list(ams_trays) if ams_trays is not None else default_p2s_ams_trays(),
+            hms_alerts=[],
+            has_external_24v_adapter=has_external_24v_adapter,
+        )
+
+    def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
+        return self._lock
+
+    @property
+    def command_log(self) -> list[dict[str, Any]]:
+        """Return recorded mock hardware commands (never contains secrets)."""
+        with self._lock:
+            return list(self._command_log)
+
+    def connect(self) -> None:
+        with self._lock:
+            self._connected = True
+            new_state = (
+                PrinterRunState.IDLE
+                if self._telemetry.state is PrinterRunState.OFFLINE
+                else self._telemetry.state
+            )
+            self._telemetry = self._telemetry.model_copy(
+                update={"online": True, "state": new_state, "captured_at": utc_now()}
+            )
+
+    def disconnect(self) -> None:
+        with self._lock:
+            self._connected = False
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "online": False,
+                    "state": PrinterRunState.OFFLINE,
+                    "captured_at": utc_now(),
+                }
+            )
+
+    def get_telemetry(self) -> PrinterTelemetrySnapshot:
+        with self._lock:
+            return self._telemetry.model_copy(update={"captured_at": utc_now()})
+
+    def set_state(self, state: PrinterRunState) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"state": state, "captured_at": utc_now()}
+            )
+
+    def set_temperatures(
+        self,
+        *,
+        nozzle_temp_c: float,
+        bed_temp_c: float,
+        nozzle_target_c: float = 0.0,
+        bed_target_c: float = 0.0,
+    ) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "nozzle_temp_c": nozzle_temp_c,
+                    "bed_temp_c": bed_temp_c,
+                    "nozzle_target_c": nozzle_target_c,
+                    "bed_target_c": bed_target_c,
+                    "captured_at": utc_now(),
+                }
+            )
+
+    def set_nozzle_diameter(self, diameter_mm: float) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"nozzle_diameter_mm": diameter_mm, "captured_at": utc_now()}
+            )
+
+    def set_plate_type(self, plate_type: str | None) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"plate_type": plate_type, "captured_at": utc_now()}
+            )
+
+    def set_external_24v_adapter(self, installed: bool) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"has_external_24v_adapter": installed, "captured_at": utc_now()}
+            )
+
+    def set_ams_trays(self, trays: list[AmsTrayInfo]) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"ams_trays": list(trays), "captured_at": utc_now()}
+            )
+
+    def remove_pla_spools(self) -> None:
+        """Simulate physically removing all low-temp meltable spools from the AMS 2 Pro."""
+        with self._lock:
+            updated = [
+                tray.model_copy(
+                    update={
+                        "present": False,
+                        "material_type": "",
+                        "tray_sub_brands": "",
+                        "color_hex": None,
+                        "remain_pct": None,
+                        "tag_uid": None,
+                    }
+                )
+                if tray.is_low_temp_meltable()
+                else tray
+                for tray in self._telemetry.ams_trays
+            ]
+            self._telemetry = self._telemetry.model_copy(
+                update={"ams_trays": updated, "captured_at": utc_now()}
+            )
+
+    def add_hms_alert(self, alert: HmsAlert) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "hms_alerts": [*self._telemetry.hms_alerts, alert],
+                    "captured_at": utc_now(),
+                }
+            )
+
+    def clear_hms_alerts(self) -> None:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"hms_alerts": [], "captured_at": utc_now()}
+            )
+
+    def advance_print_progress(self, progress_pct: int, layer_num: int) -> None:
+        with self._lock:
+            clamped = min(100, max(0, progress_pct))
+            new_state = PrinterRunState.FINISH if clamped == 100 else self._telemetry.state
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "progress_pct": clamped,
+                    "layer_num": max(0, layer_num),
+                    "state": new_state,
+                    "captured_at": utc_now(),
+                }
+            )
+
+    def list_files(self, remote_dir: str | None = None) -> list[str]:
+        _ = remote_dir
+        with self._lock:
+            return sorted(self._files.keys())
+
+    def upload_plate(self, local_plate_path: Path, remote_filename: str | None = None) -> str:
+        if not local_plate_path.is_file():
+            raise FileNotFoundError(f"Plate file not found: {local_plate_path}")
+        name = remote_filename or local_plate_path.name
+        data = local_plate_path.read_bytes()
+        with self._lock:
+            self._files[name] = data
+            self._command_log.append(
+                {"action": "upload_plate", "filename": name, "bytes": len(data)}
+            )
+        return f"ftp:///cache/{name}"
+
+    def _on_start_print_blocked(
+        self,
+        staged_ticket: StagedPrintTicket,
+        gate: SafetyGateResult,
+    ) -> None:
+        self._command_log.append(
+            {
+                "action": "start_print_blocked",
+                "ticket_id": staged_ticket.ticket_id,
+                "reasons": list(gate.reasons),
+            }
+        )
+
+    def _execute_start_print(
+        self,
+        *,
+        staged_ticket: StagedPrintTicket,
+        plate_path: Path,
+        plate_bytes: bytes,
+        remote_name: str,
+        use_ams: bool,
+        ams_mapping: list[int] | None,
+    ) -> None:
+        _ = plate_path
+        self._files[remote_name] = plate_bytes
+        self._command_log.append(
+            {"action": "upload_plate", "filename": remote_name, "bytes": len(plate_bytes)}
+        )
+        remote_uri = f"ftp:///cache/{remote_name}"
+        is_petg = any("petg" in m.lower() for m in staged_ticket.material_ids)
+        nozzle_target = 260.0 if is_petg else 220.0
+        bed_target = 70.0 if is_petg else 55.0
+        self._telemetry = self._telemetry.model_copy(
+            update={
+                "state": PrinterRunState.RUNNING,
+                "active_job_name": staged_ticket.ticket_id,
+                "nozzle_target_c": nozzle_target,
+                "nozzle_temp_c": nozzle_target,
+                "bed_target_c": bed_target,
+                "bed_temp_c": bed_target,
+                "progress_pct": 1,
+                "layer_num": 1,
+                "total_layer_num": max(1, staged_ticket.estimated_time_s // 20),
+                "remaining_time_min": max(1, staged_ticket.estimated_time_s // 60),
+                "captured_at": utc_now(),
+            }
+        )
+        self._command_log.append(
+            {
+                "action": "start_print",
+                "ticket_id": staged_ticket.ticket_id,
+                "remote_uri": remote_uri,
+                "plate_sha256": staged_ticket.plate_sha256,
+                "use_ams": use_ams,
+                "ams_mapping": ams_mapping,
+            }
+        )
+
+    def pause_print(self) -> bool:
+        with self._lock:
+            if self._telemetry.state not in {PrinterRunState.RUNNING, PrinterRunState.PREPARE}:
+                return False
+            self._telemetry = self._telemetry.model_copy(
+                update={"state": PrinterRunState.PAUSE, "captured_at": utc_now()}
+            )
+            self._command_log.append({"action": "pause_print"})
+            return True
+
+    def _on_start_ams_drying_blocked(
+        self,
+        *,
+        temp_c: float,
+        duration_h: float,
+        gate: SafetyGateResult,
+    ) -> None:
+        self._command_log.append(
+            {
+                "action": "start_ams_drying_blocked",
+                "temp_c": temp_c,
+                "duration_h": duration_h,
+                "reasons": list(gate.reasons),
+            }
+        )
+
+    def _execute_start_ams_drying(
+        self,
+        *,
+        temp_c: float,
+        duration_h: float,
+        rotate_tray: bool,
+        ams_id: int,
+    ) -> None:
+        self._telemetry = self._telemetry.model_copy(
+            update={
+                "ams_temp_c": float(temp_c),
+                "ams_dry_time_remaining_min": round(duration_h * 60),
+                "captured_at": utc_now(),
+            }
+        )
+        self._command_log.append(
+            {
+                "action": "start_ams_drying",
+                "ams_id": ams_id,
+                "temp_c": temp_c,
+                "duration_h": duration_h,
+                "rotate_tray": bool(rotate_tray),
+            }
+        )
+
+    def stop_ams_drying(self, ams_id: int = 0) -> bool:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "ams_dry_time_remaining_min": 0,
+                    "ams_temp_c": 24.0,
+                    "captured_at": utc_now(),
+                }
+            )
+            self._command_log.append({"action": "stop_ams_drying", "ams_id": ams_id})
+            return True
+
+    def set_chamber_light(self, on: bool) -> bool:
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"chamber_light_on": on, "captured_at": utc_now()}
+            )
+            self._command_log.append({"action": "set_chamber_light", "on": on})
+            return True
+
+    def capture_bed_snapshot(self, output_path: Path) -> Path:
+        # Lazy Pillow import keeps mock_adapter/p2s_adapter free of eager PIL load
+        from PIL import Image, ImageDraw
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        snap = self.get_telemetry()
+
+        img = Image.new("RGB", (640, 360), color=(15, 17, 23))
+        draw = ImageDraw.Draw(img)
+        # Simulated Textured PEI build plate rectangle + front-left cutter keep-out
+        draw.rectangle([120, 60, 520, 300], fill=(42, 46, 56), outline=(120, 130, 145), width=2)
+        draw.rectangle([120, 260, 155, 300], fill=(120, 36, 36), outline=(220, 38, 38), width=2)
+        draw.text(
+            (20, 16),
+            f"MOCK P2S BED SNAPSHOT | STATE: {snap.state.value}",
+            fill=(240, 244, 248),
+        )
+        draw.text(
+            (20, 320),
+            f"Plate: {snap.plate_type} | Nozzle: {snap.nozzle_diameter_mm}mm | "
+            f"AMS RH: {snap.ams_humidity_pct}% | LED: {snap.chamber_light_on}",
+            fill=(160, 174, 192),
+        )
+        fmt = "PNG" if output_path.suffix.lower() == ".png" else "JPEG"
+        img.save(output_path, format=fmt)
+
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"bed_snapshot_path": str(output_path), "bed_snapshot_at": utc_now()}
+            )
+            self._command_log.append(
+                {"action": "capture_bed_snapshot", "output_path": str(output_path)}
+            )
+        return output_path
+
+
+__all__ = [
+    "MockP2SAdapter",
+    "default_p2s_ams_trays",
+]

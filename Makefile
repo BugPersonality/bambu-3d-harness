@@ -9,7 +9,7 @@ lint:
 	uv run ruff check src tests $(wildcard scripts) $(wildcard plugin/hooks)
 
 typecheck:
-	uv run mypy src tests
+	uv run mypy src tests plugin/hooks
 
 test:
 	uv run pytest

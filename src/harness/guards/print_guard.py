@@ -38,7 +38,6 @@ from harness.config import (
 from harness.contracts import (
     AmsTrayInfo,
     CriticReviewRecord,
-    GeometryQAReport,
     LedgerEntry,
     MaterialId,
     PrintChecklistAck,
@@ -47,11 +46,14 @@ from harness.contracts import (
     ReviewVerdict,
     SafetyGateResult,
     Severity,
-    SlicerQAReport,
     StagedAmsDryTicket,
     StagedPrintTicket,
     has_incompatible_monolithic_materials,
     normalize_material_id,
+)
+from harness.guards._artifact_proofs import (
+    verify_geometry_qa_artifact,
+    verify_slicer_qa_artifact,
 )
 from harness.io_atomic import atomic_write_text, flock_directory, sha256_bytes, sha256_file
 from harness.project import (
@@ -195,96 +197,32 @@ def stage_print_job(
     else:
         plate_sha = sha256_file(plate_path)
 
-    # 2. Verify Tier 1 qa-geometry.json (single read)
-    geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-    geom_report: GeometryQAReport | None = None
-    actual_geom_sha: str | None = None
-    actual_model_sha: str | None = None
-    if not geom_path.is_file():
-        reasons.append(f"Missing Tier 1 {IterationFiles.QA_GEOMETRY} in {iteration}")
-    else:
-        try:
-            geom_bytes = geom_path.read_bytes()
-            actual_geom_sha = sha256_bytes(geom_bytes)
-            geom_report = GeometryQAReport.model_validate_json(geom_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
-            reasons.append(f"Corrupt {IterationFiles.QA_GEOMETRY}: {exc}")
-        else:
-            if not geom_report.ok:
-                reasons.append(f"Tier 1 geometry QA failed (status={geom_report.status})")
-            if geom_report.mixed_incompatible_materials:
-                reasons.append("Tier 1 QA flagged mixed incompatible materials (PLA + PETG-CF)")
-
-            # Locate and hash model artifact (fail-closed if explicit model_path escapes iter_dir)
-            resolved_model: Path | None = None
-            if geom_report.model_path:
-                if "\x00" in geom_report.model_path:
-                    reasons.append(f"Invalid NUL byte in qa-geometry model_path in {iteration}")
-                else:
-                    for base in (resolved_project, iter_dir):
-                        raw_mp = Path(geom_report.model_path)
-                        cand = (
-                            raw_mp.resolve()
-                            if raw_mp.is_absolute()
-                            else (base / raw_mp).resolve()
-                        )
-                        if cand.is_relative_to(iter_dir):
-                            resolved_model = cand
-                            break
-                    if resolved_model is None:
-                        reasons.append(
-                            f"qa-geometry model_path {geom_report.model_path!r} escapes {iteration}"
-                        )
-            else:
-                for default_name in (
-                    IterationFiles.MODEL_3MF,
-                    IterationFiles.MODEL_STEP,
-                    IterationFiles.MODEL_STL,
-                ):
-                    cand = iter_dir / default_name
-                    if cand.is_file():
-                        resolved_model = cand
-                        break
-
-            if resolved_model is None or not resolved_model.is_file():
-                reasons.append(f"Model file missing in {iteration}")
-            else:
-                actual_model_sha = sha256_file(resolved_model)
-                if geom_report.model_sha256 is None:
-                    reasons.append(f"{IterationFiles.QA_GEOMETRY} is missing model_sha256")
-                elif not hmac.compare_digest(actual_model_sha, geom_report.model_sha256):
-                    reasons.append("Model artifact SHA-256 differs from qa-geometry.json")
+    # 2. Verify Tier 1 qa-geometry.json + model artifact SHA-256 binding
+    geom_proof = verify_geometry_qa_artifact(
+        resolved_project,
+        iter_dir,
+        iteration,
+        check_mixed_incompatible=True,
+    )
+    reasons.extend(geom_proof.reasons)
+    geom_report = geom_proof.report
+    actual_geom_sha = geom_proof.qa_sha256
+    actual_model_sha = geom_proof.model_sha256
 
     # 3. Verify Tier 2 qa-slice.json (single read + strict plate/model SHA-256 binding)
-    slice_path = iter_dir / IterationFiles.QA_SLICE
-    slice_report: SlicerQAReport | None = None
-    actual_slice_sha: str | None = None
-    if not slice_path.is_file():
-        reasons.append(f"Missing Tier 2 {IterationFiles.QA_SLICE} in {iteration}")
-    else:
-        try:
-            slice_bytes = slice_path.read_bytes()
-            actual_slice_sha = sha256_bytes(slice_bytes)
-            slice_report = SlicerQAReport.model_validate_json(slice_bytes.decode("utf-8"))
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError) as exc:
-            reasons.append(f"Corrupt {IterationFiles.QA_SLICE}: {exc}")
-        else:
-            if not slice_report.ok:
-                reasons.append(f"Tier 2 slicer QA failed (status={slice_report.status})")
-            if slice_report.has_floating_region_warning:
-                reasons.append("Tier 2 slicer QA detected floating region warning")
-            if slice_report.plate_sha256 is None:
-                reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
-            elif plate_sha is not None and not hmac.compare_digest(
-                plate_sha, slice_report.plate_sha256
-            ):
-                reasons.append("plate.gcode.3mf SHA-256 differs from qa-slice.json")
-            if slice_report.model_sha256 is None:
-                reasons.append(f"{IterationFiles.QA_SLICE} is missing model_sha256 integrity hash")
-            elif actual_model_sha is not None and not hmac.compare_digest(
-                actual_model_sha, slice_report.model_sha256
-            ):
-                reasons.append("Model SHA-256 differs from qa-slice.json")
+    slice_proof = verify_slicer_qa_artifact(
+        resolved_project,
+        iter_dir,
+        iteration,
+        actual_model_sha=actual_model_sha,
+        actual_plate_sha=plate_sha,
+        require_plate_binding=True,
+        allow_slicer_unavailable=False,
+        check_floating_warning=True,
+    )
+    reasons.extend(slice_proof.reasons)
+    slice_report = slice_proof.report
+    actual_slice_sha = slice_proof.qa_sha256
 
     # 4. Verify Tier 3 review.json (iteration + full evidence SHA-256 binding)
     review_path = iter_dir / IterationFiles.REVIEW_JSON

@@ -1,0 +1,347 @@
+"""Shared fail-closed Tier 1 / Tier 2 iteration artifact & SHA-256 proof verifier.
+
+Single source of truth for ``review_guard.py`` and ``print_guard.py``:
+- Containment checks (rejects ``..`` traversal, NUL bytes, and symlink escapes outside ``iter_dir``)
+- Single-read byte hashing + constant-time ``hmac.compare_digest`` verification
+- Strict cross-artifact SHA-256 binding across ``model.*``, ``qa-geometry.json``,
+  ``qa-slice.json``, and ``plate.gcode.3mf``
+"""
+
+from __future__ import annotations
+
+import hmac
+from dataclasses import dataclass
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from harness.config import IterationFiles
+from harness.contracts import GeometryQAReport, SlicerQAReport
+from harness.io_atomic import sha256_bytes, sha256_file
+
+
+@dataclass(frozen=True)
+class GeometryArtifactProof:
+    """Verified Tier 1 ``qa-geometry.json`` and primary model artifact hashes."""
+
+    report: GeometryQAReport | None
+    qa_sha256: str | None
+    model_path: Path | None
+    model_sha256: str | None
+    reasons: list[str]
+
+
+@dataclass(frozen=True)
+class SlicerArtifactProof:
+    """Verified Tier 2 ``qa-slice.json`` and optional ``plate.gcode.3mf`` hashes."""
+
+    report: SlicerQAReport | None
+    qa_sha256: str | None
+    plate_path: Path | None
+    plate_sha256: str | None
+    reasons: list[str]
+    warnings: list[str]
+
+
+def resolve_contained(base_dir: Path, rel_or_name: str) -> Path | None:
+    """Resolve ``rel_or_name`` strictly within ``base_dir`` (rejecting traversal/escapes)."""
+    if not rel_or_name or "\x00" in rel_or_name:
+        return None
+    base_resolved = base_dir.resolve()
+    raw = Path(rel_or_name)
+    candidate = raw.resolve() if raw.is_absolute() else (base_resolved / raw).resolve()
+    if not candidate.is_relative_to(base_resolved):
+        return None
+    return candidate
+
+
+def resolve_iter_artifact(project_dir: Path, iter_dir: Path, rel_or_abs: str) -> Path | None:
+    """Resolve a project-relative or iter-relative path strictly inside ``iter_dir``."""
+    resolved_iter = iter_dir.resolve()
+    for root in (project_dir, resolved_iter):
+        candidate = resolve_contained(root, rel_or_abs)
+        if candidate is not None and candidate.is_relative_to(resolved_iter):
+            return candidate
+    return None
+
+
+def resolve_model_file(
+    project_dir: Path,
+    iter_dir: Path,
+    geom: GeometryQAReport,
+) -> Path | None:
+    """Locate the primary model file referenced by ``qa-geometry.json`` inside ``iter_dir``.
+
+    Fail-closed: when ``geom.model_path`` is explicitly set and escapes ``iter_dir``,
+    returns ``None`` rather than falling back to default filenames.
+    """
+    if geom.model_path:
+        return resolve_iter_artifact(project_dir, iter_dir, geom.model_path)
+
+    for default_name in (
+        IterationFiles.MODEL_3MF,
+        IterationFiles.MODEL_STEP,
+        IterationFiles.MODEL_STL,
+    ):
+        fallback = iter_dir / default_name
+        if fallback.is_file():
+            return fallback
+    return None
+
+
+def verify_geometry_qa_artifact(
+    project_dir: Path,
+    iter_dir: Path,
+    iteration: str,
+    *,
+    expected_qa_sha256: str | None = None,
+    require_expected_qa_sha256: bool = False,
+    expected_model_sha256: str | None = None,
+    require_expected_model_sha256: bool = False,
+    check_step_file: bool = False,
+    check_mixed_incompatible: bool = False,
+) -> GeometryArtifactProof:
+    """Single-read verify ``qa-geometry.json`` and cryptographically bind the model artifact."""
+    reasons: list[str] = []
+    geom_path = iter_dir / IterationFiles.QA_GEOMETRY
+    geom_report: GeometryQAReport | None = None
+    actual_geom_sha: str | None = None
+    model_path: Path | None = None
+    actual_model_sha: str | None = None
+
+    if not geom_path.is_file():
+        reasons.append(f"Missing {IterationFiles.QA_GEOMETRY} in {iteration}")
+        return GeometryArtifactProof(None, None, None, None, reasons)
+
+    try:
+        geom_bytes = geom_path.read_bytes()
+    except OSError as exc:
+        reasons.append(f"Unreadable {IterationFiles.QA_GEOMETRY}: {exc}")
+        return GeometryArtifactProof(None, None, None, None, reasons)
+
+    actual_geom_sha = sha256_bytes(geom_bytes)
+    if (require_expected_qa_sha256 or expected_qa_sha256 is not None) and (
+        expected_qa_sha256 is None or not hmac.compare_digest(actual_geom_sha, expected_qa_sha256)
+    ):
+        reasons.append(
+            f"SHA-256 mismatch for {IterationFiles.QA_GEOMETRY}: "
+            f"disk={actual_geom_sha} vs review={expected_qa_sha256}"
+        )
+
+    try:
+        geom_report = GeometryQAReport.model_validate_json(geom_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValidationError, ValueError) as exc:
+        reasons.append(f"Invalid {IterationFiles.QA_GEOMETRY}: {exc}")
+        return GeometryArtifactProof(None, actual_geom_sha, None, None, reasons)
+
+    if not geom_report.ok:
+        reasons.append(
+            f"{IterationFiles.QA_GEOMETRY} has ok=False (status={geom_report.status})"
+        )
+    if check_mixed_incompatible and geom_report.mixed_incompatible_materials:
+        reasons.append("Tier 1 QA flagged mixed incompatible materials (PLA + PETG-CF)")
+
+    # Resolve model artifact strictly inside iter_dir (fail-closed on escape or NUL byte)
+    if geom_report.model_path:
+        if "\x00" in geom_report.model_path:
+            reasons.append(f"Invalid NUL byte in qa-geometry model_path in {iteration}")
+        else:
+            model_path = resolve_iter_artifact(project_dir, iter_dir, geom_report.model_path)
+            if model_path is None:
+                reasons.append(
+                    f"qa-geometry model_path {geom_report.model_path!r} escapes {iteration}"
+                )
+            elif not model_path.is_file():
+                reasons.append(
+                    f"Model artifact referenced by {IterationFiles.QA_GEOMETRY} "
+                    f"({geom_report.model_path!r}) is missing on disk"
+                )
+    else:
+        model_path = resolve_model_file(project_dir, iter_dir, geom_report)
+        if model_path is None or not model_path.is_file():
+            reasons.append(f"Model file missing in {iteration}")
+
+    if model_path is not None and model_path.is_file():
+        actual_model_sha = sha256_file(model_path)
+        if geom_report.model_sha256 is None:
+            reasons.append(
+                f"{IterationFiles.QA_GEOMETRY} is missing model_sha256 integrity hash"
+            )
+        elif not hmac.compare_digest(actual_model_sha, geom_report.model_sha256):
+            reasons.append(
+                f"Model file {model_path.name} tampered after geometry QA: "
+                f"disk={actual_model_sha} vs qa={geom_report.model_sha256}"
+            )
+        if (require_expected_model_sha256 or expected_model_sha256 is not None) and (
+            expected_model_sha256 is None
+            or not hmac.compare_digest(actual_model_sha, expected_model_sha256)
+        ):
+            reasons.append(
+                f"Model SHA-256 mismatch between disk and review.evidence: "
+                f"disk={actual_model_sha} vs review={expected_model_sha256}"
+            )
+
+    if check_step_file and geom_report.step_path and geom_report.step_sha256:
+        step_file = resolve_iter_artifact(project_dir, iter_dir, geom_report.step_path)
+        if step_file is None or not step_file.is_file():
+            reasons.append(f"STEP file {geom_report.step_path!r} is missing on disk")
+        else:
+            actual_step_sha = sha256_file(step_file)
+            if not hmac.compare_digest(actual_step_sha, geom_report.step_sha256):
+                reasons.append(
+                    f"STEP file SHA-256 mismatch: disk={actual_step_sha} "
+                    f"vs qa={geom_report.step_sha256}"
+                )
+
+    return GeometryArtifactProof(
+        report=geom_report,
+        qa_sha256=actual_geom_sha,
+        model_path=model_path,
+        model_sha256=actual_model_sha,
+        reasons=reasons,
+    )
+
+
+def verify_slicer_qa_artifact(
+    project_dir: Path,
+    iter_dir: Path,
+    iteration: str,
+    *,
+    actual_model_sha: str | None,
+    actual_plate_sha: str | None = None,
+    require_plate_binding: bool = True,
+    allow_slicer_unavailable: bool = False,
+    slicer_available: bool = True,
+    slicer_unavailable_acknowledged: bool = False,
+    expected_qa_sha256: str | None = None,
+    require_expected_qa_sha256: bool = False,
+    expected_plate_sha256: str | None = None,
+    check_floating_warning: bool = False,
+) -> SlicerArtifactProof:
+    """Single-read verify ``qa-slice.json`` and cryptographically bind model & plate hashes."""
+    reasons: list[str] = []
+    warnings: list[str] = []
+    slice_path = iter_dir / IterationFiles.QA_SLICE
+
+    if not slice_path.is_file():
+        if allow_slicer_unavailable:
+            if slicer_available:
+                reasons.append(
+                    f"Missing {IterationFiles.QA_SLICE} while Bambu Studio CLI is available"
+                )
+            elif not slicer_unavailable_acknowledged:
+                reasons.append(
+                    f"Missing {IterationFiles.QA_SLICE}: PASS requires either valid slicer QA "
+                    "or explicit slicer_unavailable_acknowledged=True when slicer is absent"
+                )
+            else:
+                warnings.append("Tier 2 qa-slice.json absent (slicer_unavailable acknowledged)")
+        else:
+            reasons.append(f"Missing Tier 2 {IterationFiles.QA_SLICE} in {iteration}")
+        return SlicerArtifactProof(None, None, None, actual_plate_sha, reasons, warnings)
+
+    try:
+        slice_bytes = slice_path.read_bytes()
+    except OSError as exc:
+        reasons.append(f"Unreadable {IterationFiles.QA_SLICE}: {exc}")
+        return SlicerArtifactProof(None, None, None, actual_plate_sha, reasons, warnings)
+
+    actual_slice_sha = sha256_bytes(slice_bytes)
+    try:
+        slice_report = SlicerQAReport.model_validate_json(slice_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValidationError, ValueError) as exc:
+        reasons.append(f"Invalid {IterationFiles.QA_SLICE}: {exc}")
+        return SlicerArtifactProof(
+            None, actual_slice_sha, None, actual_plate_sha, reasons, warnings
+        )
+
+    if allow_slicer_unavailable and slice_report.status == "slicer_unavailable":
+        if slicer_available:
+            reasons.append(
+                f"{IterationFiles.QA_SLICE} reports slicer_unavailable while "
+                "Bambu Studio CLI is available"
+            )
+        elif not slicer_unavailable_acknowledged:
+            reasons.append(
+                "PASS with slicer_unavailable requires slicer_unavailable_acknowledged=True"
+            )
+        else:
+            warnings.append("Tier 2 slicer QA skipped (slicer_unavailable acknowledged)")
+        return SlicerArtifactProof(
+            slice_report, actual_slice_sha, None, actual_plate_sha, reasons, warnings
+        )
+
+    if not slice_report.ok:
+        reasons.append(f"{IterationFiles.QA_SLICE} has ok=False (status={slice_report.status})")
+    if check_floating_warning and slice_report.has_floating_region_warning:
+        reasons.append("Tier 2 slicer QA detected floating region warning")
+
+    if (require_expected_qa_sha256 or expected_qa_sha256 is not None) and (
+        expected_qa_sha256 is None
+        or not hmac.compare_digest(actual_slice_sha, expected_qa_sha256)
+    ):
+        reasons.append(
+            f"SHA-256 mismatch for {IterationFiles.QA_SLICE}: "
+            f"disk={actual_slice_sha} vs review={expected_qa_sha256}"
+        )
+
+    if slice_report.model_sha256 is None:
+        reasons.append(f"{IterationFiles.QA_SLICE} is missing model_sha256 integrity binding")
+    elif actual_model_sha is not None and not hmac.compare_digest(
+        actual_model_sha, slice_report.model_sha256
+    ):
+        reasons.append(f"Model SHA-256 mismatch between disk and {IterationFiles.QA_SLICE}")
+
+    resolved_plate: Path | None = None
+    verified_plate_sha = actual_plate_sha
+
+    if actual_plate_sha is not None:
+        if slice_report.plate_sha256 is None:
+            reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
+        elif not hmac.compare_digest(actual_plate_sha, slice_report.plate_sha256):
+            reasons.append("plate.gcode.3mf SHA-256 mismatch vs qa-slice.json")
+    elif require_plate_binding:
+        if slice_report.plate_sha256 is None:
+            reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
+    else:
+        default_plate = iter_dir / IterationFiles.PLATE_GCODE_3MF
+        if (
+            slice_report.plate_path
+            or slice_report.plate_sha256
+            or expected_plate_sha256
+            or default_plate.is_file()
+        ):
+            plate_rel = slice_report.plate_path or IterationFiles.PLATE_GCODE_3MF
+            resolved_plate = resolve_iter_artifact(project_dir, iter_dir, plate_rel)
+            if resolved_plate is None or not resolved_plate.is_file():
+                reasons.append(f"Sliced plate file missing on disk: {plate_rel!r}")
+            else:
+                verified_plate_sha = sha256_file(resolved_plate)
+                if slice_report.plate_sha256 is None:
+                    reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 binding")
+                elif not hmac.compare_digest(verified_plate_sha, slice_report.plate_sha256):
+                    reasons.append("plate.gcode.3mf SHA-256 mismatch vs qa-slice.json")
+                if expected_plate_sha256 and not hmac.compare_digest(
+                    verified_plate_sha, expected_plate_sha256
+                ):
+                    reasons.append("plate.gcode.3mf SHA-256 mismatch vs review.evidence")
+
+    return SlicerArtifactProof(
+        report=slice_report,
+        qa_sha256=actual_slice_sha,
+        plate_path=resolved_plate,
+        plate_sha256=verified_plate_sha,
+        reasons=reasons,
+        warnings=warnings,
+    )
+
+
+__all__ = [
+    "GeometryArtifactProof",
+    "SlicerArtifactProof",
+    "resolve_contained",
+    "resolve_iter_artifact",
+    "resolve_model_file",
+    "verify_geometry_qa_artifact",
+    "verify_slicer_qa_artifact",
+]

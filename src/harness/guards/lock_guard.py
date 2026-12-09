@@ -291,34 +291,24 @@ def evaluate_pre_tool_lock(
     tool_args: dict[str, Any],
     *,
     for_delete: bool = False,
+    agent_cwd: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate tool arguments for an Antigravity ``PreToolUse`` hook.
 
-    Inspects common path keys (including rename/move ``old_path``/``new_path``/``src``/``dst``)
-    and returns camelCase ``{"decision": "allow"|"deny", "reason": ...}``.
+    Delegates directly to ``harness.guards.pre_tool.path_policy.evaluate_file_tool_args``
+    so path-key handling, ``file://`` URI normalization, ``~/.gemini/config/config.json``
+    protection, and ``apply_patch`` checks share a single source of truth.
     """
-    path_keys = (
-        "Path",
-        "TargetFile",
-        "AbsolutePath",
-        "FilePath",
-        "Directory",
-        "TargetDirectory",
-        "path",
-        "file_path",
-        "destination",
-        "target_path",
-        "old_path",
-        "new_path",
-        "src",
-        "dst",
+    from harness.guards.pre_tool.path_policy import evaluate_file_tool_args
+
+    deny = evaluate_file_tool_args(
+        tool_args,
+        agent_cwd=agent_cwd,
+        for_delete=for_delete,
+        check_patches=True,
     )
-    for key in path_keys:
-        val = tool_args.get(key)
-        if isinstance(val, str) and val.strip():
-            res = check_path_lock(val, for_delete=for_delete)
-            if not res.allowed:
-                return {"decision": "deny", "reason": res.reason}
+    if deny is not None:
+        return deny
     return {"decision": "allow", "reason": "No locked iteration paths affected"}
 
 

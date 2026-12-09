@@ -198,6 +198,7 @@ export function QaReviewTab({
                             ],
                             target_cad_mm: f.location_cad_mm,
                             overlay: f.code.toLowerCase().includes("overhang") ? "overhang" : "none",
+                            brep_face_index: null,
                           })
                         }
                         className="shrink-0 inline-flex items-center gap-0.5 text-[10px] text-sky-300 hover:text-sky-200 cursor-pointer"

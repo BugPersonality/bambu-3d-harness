@@ -58,7 +58,12 @@ export function normalThreeToCad(n: Vec3 | THREE.Vector3): Vec3 {
  */
 export function resolveModelTransform(
   format: "glb" | "stl" | "3mf",
-  extras: GlbAssetExtras | null
+  extras:
+    | (Omit<Partial<GlbAssetExtras>, "harness_up_axis" | "harness_units"> & {
+        harness_up_axis?: string;
+        harness_units?: string;
+      })
+    | null
 ): { scale: number; rotation: Vec3 } {
   if (format === "glb") {
     const up = extras?.harness_up_axis ?? "Y";

@@ -1,4 +1,4 @@
-.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions studio-build check
+.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions sync-studio-types check-studio-types studio-test studio-build check
 
 PLUGIN_INSTALL_DIR ?= $(HOME)/.gemini/config/plugins/3d-harness
 
@@ -9,7 +9,7 @@ lint:
 	uv run ruff check src tests $(wildcard scripts) $(wildcard plugin/hooks)
 
 typecheck:
-	uv run mypy src tests plugin/hooks
+	uv run mypy src tests scripts plugin/hooks
 
 test:
 	uv run pytest
@@ -25,6 +25,15 @@ install-plugin: sync-adapters
 check-instructions:
 	uv run python -m harness.validators.instruction_qa
 
+sync-studio-types:
+	uv run python scripts/sync_studio_types.py
+
+check-studio-types:
+	uv run python scripts/sync_studio_types.py --check
+
+studio-test:
+	pnpm --dir studio test
+
 studio-build:
 	@if [ -f studio/package.json ]; then \
 		pnpm --dir studio build; \
@@ -32,4 +41,4 @@ studio-build:
 		echo "[skip] studio not present yet (Stage M3)"; \
 	fi
 
-check: lint typecheck test check-instructions studio-build
+check: lint typecheck test check-instructions check-studio-types studio-test studio-build

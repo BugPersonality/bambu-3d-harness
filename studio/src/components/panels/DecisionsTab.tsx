@@ -56,7 +56,7 @@ export function DecisionsTab({
       )}
 
       {decisions.map((card) => {
-        const focus = card.focus ?? card.camera_focus ?? null;
+        const focus = card.focus ?? null;
         const badgeStyle =
           CATEGORY_COLORS[card.category] ?? "bg-slate-800 text-slate-300 border-slate-700";
         const isSuperseded = card.status === "superseded";

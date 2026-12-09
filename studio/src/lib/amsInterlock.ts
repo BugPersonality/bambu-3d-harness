@@ -40,7 +40,7 @@ export interface AmsDryingInterlockInput {
   plaRemovedConfirmed: boolean;
   rotateTray: boolean;
   telemetry: PrinterTelemetrySnapshot | null | undefined;
-  calibration: CalibrationProfile | null | undefined;
+  calibration: Partial<CalibrationProfile> | null | undefined;
 }
 
 export interface AmsDryingInterlockResult {
@@ -61,7 +61,7 @@ export interface AmsDryingInterlockResult {
  * the PLA Vicat softening interlock.
  */
 export function resolveAmsPlaMaxTempC(
-  calibration: CalibrationProfile | null | undefined
+  calibration: Partial<CalibrationProfile> | null | undefined
 ): number {
   const raw = calibration?.ams_pla_max_dry_temp_c;
   if (typeof raw === "number" && Number.isFinite(raw) && raw >= AMS_DRY_MIN_TEMP_C) {
@@ -74,7 +74,7 @@ export function resolveAmsPlaMaxTempC(
  * Resolve the AMS flush waste warning ratio from `CalibrationProfile` (default 25%).
  */
 export function resolveFlushWarnRatio(
-  calibration: CalibrationProfile | null | undefined
+  calibration: Partial<CalibrationProfile> | null | undefined
 ): number {
   const raw = calibration?.ams_flush_warn_ratio;
   if (typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= 1) {
@@ -123,18 +123,26 @@ export function isTrayPlaSensitiveOrUnknown(tray: {
  */
 export function resolveTraysToCheck(
   telemetry: PrinterTelemetrySnapshot | null | undefined,
-  calibration: CalibrationProfile | null | undefined
+  calibration: Partial<CalibrationProfile> | null | undefined
 ): AmsTrayInfo[] {
   if (telemetry && telemetry.ams_trays.length > 0) {
     return telemetry.ams_trays;
   }
   if (calibration?.ams_slots && calibration.ams_slots.length > 0) {
     return calibration.ams_slots.map((s) => ({
+      ams_id: 0,
       slot: s.slot,
+      tray_id: s.slot - 1,
       present: true,
       material_type: s.material_id,
       tray_sub_brands: `${s.color_name} ${s.material_id}`,
       color_hex: s.color_hex,
+      remain_pct: null,
+      nozzle_temp_min_c: null,
+      nozzle_temp_max_c: null,
+      drying_temp_c: null,
+      drying_time_h: null,
+      tag_uid: null,
     }));
   }
   return [];

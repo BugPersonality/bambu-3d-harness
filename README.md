@@ -1,97 +1,105 @@
-# `bambu-3d-harness`
+<h1 align="center">bambu-3d-harness</h1>
 
-Antigravity-first agentic **3D CAD, deterministic DfAM QA, embedded 3D Studio MCP App, and physical safety harness** for **Bambu Lab** printers (tuned out of the box for **Bambu Lab P2S Combo (EU) + AMS 2 Pro**, compatible with the Bambu Lab `256³ mm` CoreXY / LAN MQTT+FTPS / Bambu Studio ecosystem).
+<p align="center">
+  <strong>AI-assisted 3D CAD, automated printability QA, and a human-gated 3D Studio for Bambu Lab printers.</strong>
+</p>
 
-Full parity across **Antigravity** (primary cockpit + embedded MCP App plugin), **Claude Code** (`.claude/`, `CLAUDE.md`, `.mcp.json`), and **Codex** (`.agents/`, `.codex/config.toml`).
+<p align="center">
+  <img src="docs/assets/hero.jpg" alt="Isometric workshop of tiny agents designing, inspecting, and 3D printing a bracket inside a Bambu Lab printer with AMS spools" width="420" />
+</p>
 
----
+## What is this?
 
-## Core Architecture
+`bambu-3d-harness` is a personal agentic workflow for turning plain-language ideas into verified, printable 3D parts. AI agents handle parametric CAD modeling, mesh checks, headless slicing, and visual inspection, while **you always stay in control of the physical printer** inside an embedded **3D Studio** viewer.
 
-```text
-Chat / Agent Loop (Antigravity / Claude Code / Codex)
-  ├─ Layer 1 Kernel & Skills   AGENTS.md + 6 modular skills + 4 roles (research, architect, cad, critic)
-  ├─ Track A Parametric CAD    build123d 0.14 + harness.cad_lib + native C++ OCCT -> glTF 2.0 (brep_faces)
-  ├─ 3-Tier Verification
-  │   ├─ Tier 1 Geometry QA    BRepCheck + manifold3d + layered Z-slice shapely (walls, islands, bridges, overhangs, CoM)
-  │   ├─ Tier 2 Slicer QA      Bambu Studio headless CLI + .gcode.3mf parser (flush %, M620 swaps, CAL checks)
-  │   └─ Tier 3 Visual Critic  4-sheet diagnostic Render Pack + clean-context CADCodeVerify VQA + fail-closed log_review
-  ├─ Embedded 3D Studio App    Single-file React 19 + R3F v9 MCP App (< 2 MiB, 0 external CDN requests)
-  └─ Hardware Safety Boundary  Human-only MCP visibility:["app"] actuation + SHA-256 plate binding + >48°C AMS PLA-melt interlock
+It is tuned out of the box for a **Bambu Lab P2S Combo (EU) + AMS 2 Pro** (`0.4 mm` hardened nozzle, Textured PEI plate, PLA Basic & PETG-CF) in a `15 m²` home office, and works across **Antigravity**, **Claude Code**, and **Codex** from a single shared instruction kernel.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["1. Brief"] --> B["2. CAD / Hybrid Build"]
+    B --> C["3. 3-Tier QA & Visual Critic"]
+    C -->|"Needs fix (max 3 loops)"| B
+    C -->|"Pass"| D["4. 3D Studio Human Pre-Flight"]
+    D -->|"Approved"| E["5. Print & Calibrate"]
 ```
 
-### Physical Safety & Verification Invariants
+1. **Brief** — Clarify fit, material, and trade-offs in plain language and scaffold a durable project folder under `projects/`.
+2. **CAD / Hybrid Build** — Agents write parametric `build123d` Python parts (or hybrid organic assemblies) inside a sandboxed subprocess and export Z-up `.step`, `.3mf`, `.stl`, and an interactive `preview.glb`.
+3. **3-Tier QA & Visual Critic** — Every iteration passes deterministic geometry checks (walls, islands, bridges, overhangs, center of mass), headless Bambu Studio slicer checks (flush waste, AMS swaps, clearance rules), and a clean-context **Visual Critic** inspecting a 4-sheet diagnostic Render Pack.
+4. **3D Studio Human Pre-Flight** — Inspect the model on a virtual P2S build plate, place spatial feedback pins if anything needs tweaking, complete the physical safety checklist, and trigger the print or drying cycle yourself.
+5. **Print & Calibrate** — After printing, feed back photos and caliper measurements to separate one-off geometry fixes from durable printer calibration updates in `workshop/`.
 
-1. **Zero Agent Self-Approval of Physical Hardware:** `app_start_print` and `app_start_ams_drying` are declared with `_meta.ui.visibility = ["app"]` — completely invisible to the LLM and callable only by the human operator inside **3D Studio**.
-2. **Defense-in-Depth Isolation:**
-   - `build_cad_iteration` validates scripts with a fail-closed AST allowlist and runs inside a subprocess with `sys.addaudithook` blocking outbound sockets, subprocesses, and writes outside the active iteration folder.
-   - `plugin/hooks/pre_tool_guard.py` (`PreToolUse`) blocks edits inside `LOCKED` iterations and direct MQTT `:8883` / FTPS `:990` shell bypasses.
-   - P2S LAN credentials are stored strictly in **macOS Keychain** (`keyring`), never in project files.
-3. **Bambu Lab P2S + AMS 2 Pro Hardware Guards:**
-   - **AMS 2 Pro `> 48 °C` PLA-Melt Hard Interlock:** Hard-blocks drying above `48 °C` whenever PLA/PLA+/TPU/unknown spools are present or physical PLA removal has not been explicitly confirmed; blocks drying during active printing without an external 24V/4A adapter.
-   - **SHA-256 Print Binding:** `app_start_print` verifies the exact SHA-256 hash of `plate.gcode.3mf` against the staged ticket (1-byte tamper = hard reject) plus a 4-box physical Pre-Flight checklist.
-   - **Single-Source Clearances:** Enforces slicer `xy_hole_compensation = 0.0` (preventing double compensation), CAD per-side clearances (`workshop/printer-calibration.json`), `18 × 28 mm` front-left cutter keep-out zone, `Gyroid` infill, and monolithic `PLA + PETG-CF` hard-fail.
+## Core ideas & why it's safe
 
-### Embedded `3D Studio` MCP App (`studio/`)
+- **Zero agent self-approval of physical hardware** — `app_start_print` and `app_start_ams_drying` are strictly app-only MCP tools (`visibility: ["app"]`), invisible to the LLM. Only the human operator can start a print or drying cycle from **3D Studio**, backed by SHA-256 plate verification and a physical Pre-Flight checklist.
+- **3-tier verification with a circuit breaker** — Geometry QA, headless slicer QA, and a read-only visual critic with zero builder excuses run before anything reaches the printer. Autonomous fix loops stop after `3` attempts (or oscillation) and escalate to you with clear `A / B` choices.
+- **Hardware & 15 m² home-office interlocks** — Hard-blocks AMS 2 Pro drying above `48 °C` whenever PLA/TPU spools are loaded (PLA softens at `57 °C`), enforces the `18 × 28 mm` front-left cutter keep-out zone and `245 × 245 × 250 mm` safe AMS envelope, keeps clearances single-source in CAD (`xy_hole_compensation_mm = 0.0`), rejects monolithic `PLA + PETG-CF` mixes, and encodes room air filtration / carbon-fiber safety rules.
+- **Sandboxed CAD & immutable `LOCKED` iterations** — CAD scripts run through a fail-closed AST allowlist and `sys.addaudithook` subprocess blocking outbound sockets and out-of-folder writes. Once an iteration is `LOCKED`, both the CLI and a `PreToolUse` safety hook block edits to it as well as direct LAN MQTT/FTPS bypasses. Printer credentials stay strictly in **macOS Keychain**.
+- **Single-file embedded 3D Studio (`studio/`)** — Bundles into one self-contained HTML MCP App with zero external CDN calls: virtual P2S bed with real-world scale props (€1 coin, credit card, AA battery), bed-aware overhang heatmap, solid X/Y/Z section planes, 3D caliper, synchronized iteration diff, G-code layer scrubber, and 3D spatial pin annotations.
+- **Cross-agent parity** — One canonical `AGENTS.md` kernel, 6 modular skills, and 4 specialized roles (`research-scout`, `design-architect`, `cad-worker`, `critic-reviewer`) stay byte-synchronized across **Antigravity**, **Claude Code**, and **Codex**.
 
-Single-file self-contained HTML bundle (`vite-plugin-singlefile`, **~1.79 MiB**, zero external CDN calls):
-- Virtual **Bambu Lab P2S** build plate (`256 × 256 × 256 mm`), `18 × 28 mm` red hatched cutter exclusion zone, safe AMS envelope (`245 × 245 × 250 mm`), realistic PLA/PETG-CF material presets, and real-world scale props (€1 coin, credit card, AA battery).
-- **Bed-Aware Overhang Heatmap** custom GLSL shader (`Z <= 0.15 mm` emerald bed contact, PLA `45°/55°`, PETG-CF `40°/50°`).
-- **Solid Section Planes (X/Y/Z)** via custom two-pass stencil cap, **3D Caliper** (`three-mesh-bvh`), **B-Rep face highlighting** (`brep_faces`), **Synchronized Diff** (`v(n-1) ↔ v(n)`), **G-code Layer Scrubber** (`.gcode.3mf` + Bambu `M620 → T<n>` normalizer), and **AR Quick Look `.usdz`** export.
-- **HITL Panels:** Decision Cards (`[Focus]` / `[Override]`), **3D Spatial Pin Annotations** (`Shift+Click` → CAD mm + normal + `brep_face_index` + canvas PNG), **Pre-Flight Safety Gate**, and **AMS 2 Pro Drying Card**.
-
----
-
-## Quick Start (macOS / Apple Silicon)
+## Quickstart
 
 ### Prerequisites
-- Python **3.12** managed via [`uv`](https://docs.astral.sh/uv/)
-- Node.js 22+ & `pnpm`
-- Optional for local Tier 2 headless slicing: `brew install --cask bambu-studio`
 
-### Install & Verify
+- macOS (Apple Silicon) with Python **3.12** managed via [`uv`](https://docs.astral.sh/uv/)
+- Node.js **22+** and `pnpm`
+- Optional for local headless Tier 2 slicing: `brew install --cask bambu-studio`
+
+### Install & verify
 
 ```bash
 git clone https://github.com/BugPersonality/bambu-3d-harness.git
 cd bambu-3d-harness
 
-# 1. Python 3.12 environment
+# 1. Install the Python 3.12 environment
 make sync
 
-# 2. Build 3D Studio single-file bundle (< 8 MiB)
+# 2. Build the single-file 3D Studio MCP App
 pnpm --dir studio install
 pnpm --dir studio build
 
-# 3. Sync cross-agent adapters (.agents / .claude / .codex / plugin) and run all gates
-make sync-adapters
+# 3. Run linters, type checks, tests, instruction parity, and Studio checks
 make check
 ```
 
-### Install Antigravity Plugin
+### Run with your agent or CLI
 
-> **Note:** Update the local `uv` and repository paths in `.mcp.json` and `plugin/hooks.json` to match your machine before running `make install-plugin`, then run:
+- **Antigravity plugin (includes embedded 3D Studio):** Update the local `uv` and repository paths in `.mcp.json` and `plugin/hooks.json` for your machine, then run:
 
-```bash
-make install-plugin
-```
+  ```bash
+  make install-plugin
+  ```
 
-This installs the plugin bundle into `~/.gemini/config/plugins/3d-harness/` (automatically discovered by Antigravity without touching `~/.gemini/config/config.json`).
+  This syncs cross-agent adapters and installs the bundle into `~/.gemini/config/plugins/3d-harness/`.
 
----
+- **MCP server (Claude Code / Codex / standalone):**
 
-## Repository Layout
+  ```bash
+  uv run harness-mcp
+  ```
 
-| Path | Description |
+  Serves `14` model-visible tools, `8` human-only app tools, and the `3D Studio` UI resource over `stdio`.
+
+- **CLI helpers:**
+
+  ```bash
+  uv run harness project --help
+  uv run harness memory search "<query>"
+  uv run harness check-lock <path>
+  ```
+
+## Repository map
+
+| Path | What lives here |
 | :--- | :--- |
-| `src/harness/contracts.py`, `config.py` | Frozen Pydantic v2 schemas and P2S hardware constants |
-| `src/harness/cad_lib/`, `library/` | Parametric `build123d 0.14` primitives, joints, CNC Kitchen inserts, magnets, calibration coupons, native OCCT→glTF 2.0 (`brep_faces`) |
-| `src/harness/validators/` | Tier 1 `geometry_qa.py`, Tier 2 `slicer_qa.py`, and `instruction_qa.py` |
-| `src/harness/guards/` | `lock_guard.py`, fail-closed `review_guard.py`, `circuit_breaker.py`, `print_guard.py` |
-| `src/harness/memory/` | 0-token `design_compile.py`, SQLite `FTS5` `fts_search.py`, P6 `retro_harvest.py` |
-| `src/harness/printer/` | `MacOSKeychainStore`, `BambuP2SLanAdapter` (MQTT `:8883` + Implicit FTPS `:990` + RTSPS `:322`), `MockP2SAdapter` |
-| `src/harness/mcp_server.py`, `asset_server.py`, `render/` | Unified MCP server (`14` model + `8` app-only tools), loopback `127.0.0.1` asset server, 4-sheet diagnostic Render Pack |
-| `studio/` | Embedded Antigravity MCP App (`3D Studio`) |
-| `workshop/` | Operator profile, ACE printer playbook (`printer-profile.md`), machine calibration (`printer-calibration.json`), evolution log |
-| `.agents/`, `.claude/`, `.codex/`, `plugin/` | Synchronized skills, subagent roles, `AGENTS.md`, `PreToolUse` safety hook, and Antigravity plugin bundle |
-| `docs/stage-notes/` | Stage-by-stage technical research notes (`m0`–`m5`) |
-| `tests/` | Unit, adversarial security, MCP wire-level, Render Pack, instruction parity, and full 11-step Playwright E2E lifecycle suite (`117` tests) |
+| `src/harness/` | Core engine: Pydantic contracts, sandboxed `build123d` runner, `cad_lib/`, Tier 1/2 QA validators, Render Pack generator, safety guards, 5-layer memory, P2S LAN/mock printer adapters, CLI, and unified MCP server |
+| `studio/` | Embedded React 19 + React Three Fiber `3D Studio` MCP App (`vite-plugin-singlefile`) |
+| `workshop/` | Durable workshop truth: operator profile (`maker.md`), ACE printer playbook (`printer-profile.md`), calibrated clearances & limits (`printer-calibration.json`), and evolution log |
+| `plugin/` | Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `PreToolUse` safety guard, synced rules/skills/agents) |
+| `.agents/`, `.claude/`, `.codex/` | Canonical and byte-synchronized skills, subagent roles, and agent host configs (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`) |
+| `docs/` | Hero artwork (`docs/assets/`) and stage-by-stage technical design notes (`docs/stage-notes/`) |
+| `library/` | Workspace-level re-exports of `harness.cad_lib` primitives (clearances, joints, inserts, magnets, coupons) for project CAD scripts |
+| `tests/` | Unit, security/adversarial, MCP wire-level, Render Pack, instruction parity, and Playwright 3D Studio E2E tests |

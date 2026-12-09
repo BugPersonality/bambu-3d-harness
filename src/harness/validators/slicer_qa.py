@@ -29,6 +29,7 @@ from harness.config import (
 from harness.contracts import (
     CalibrationProfile,
     FilamentUsage,
+    PlateObjectInfo,
     Severity,
     SlicerQAReport,
     SlicerWarning,
@@ -275,10 +276,134 @@ def _is_hard_fail_warning(code: str, message: str) -> bool:
     return any(tok in msg_l for tok in _HARD_FAIL_KEYWORDS)
 
 
+def _parse_bool_flag(raw: str | None) -> bool:
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _parse_plate_json_bboxes(
+    raw_bytes: bytes,
+) -> dict[int, tuple[tuple[float, float, float, float] | None, float | None, str | None]]:
+    """Parse optional ``Metadata/plate_1.json`` ``bbox_objects`` into a map keyed by object ID."""
+    if len(raw_bytes) > _MAX_XML_BYTES:
+        raise ValueError(f"Metadata/plate_1.json exceeds size cap ({len(raw_bytes)} bytes)")
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw_objs = data.get("bbox_objects")
+    if not isinstance(raw_objs, list):
+        return {}
+
+    result: dict[
+        int, tuple[tuple[float, float, float, float] | None, float | None, str | None]
+    ] = {}
+    for entry in raw_objs:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("id")
+        if isinstance(raw_id, bool) or not isinstance(raw_id, (int, float, str)):
+            continue
+        try:
+            obj_id = int(raw_id)
+        except (TypeError, ValueError):
+            continue
+        if obj_id < 0:
+            continue
+
+        bbox_tuple: tuple[float, float, float, float] | None = None
+        raw_bbox = entry.get("bbox")
+        if isinstance(raw_bbox, list) and len(raw_bbox) == 4:
+            try:
+                coords = [float(v) for v in raw_bbox]
+            except (TypeError, ValueError):
+                coords = []
+            if len(coords) == 4 and all(math.isfinite(c) for c in coords):
+                bbox_tuple = (
+                    round(coords[0], 3),
+                    round(coords[1], 3),
+                    round(coords[2], 3),
+                    round(coords[3], 3),
+                )
+
+        area_mm2: float | None = None
+        raw_area = entry.get("area")
+        if (
+            isinstance(raw_area, (int, float))
+            and not isinstance(raw_area, bool)
+            and math.isfinite(raw_area)
+            and raw_area >= 0.0
+        ):
+            area_mm2 = round(float(raw_area), 3)
+
+        raw_name = entry.get("name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        result[obj_id] = (bbox_tuple, area_mm2, name)
+
+    return result
+
+
+def _merge_plate_objects(
+    xml_objects: list[PlateObjectInfo],
+    bbox_map: dict[
+        int, tuple[tuple[float, float, float, float] | None, float | None, str | None]
+    ],
+) -> list[PlateObjectInfo]:
+    """Join ``Metadata/slice_info.config`` objects with ``Metadata/plate_1.json`` bounding boxes."""
+    if not xml_objects and not bbox_map:
+        return []
+    merged: list[PlateObjectInfo] = []
+    seen_ids: set[int] = set()
+    for obj in xml_objects:
+        seen_ids.add(obj.identify_id)
+        extra = bbox_map.get(obj.identify_id)
+        if extra is not None:
+            bbox_mm, area_mm2, json_name = extra
+            merged.append(
+                obj.model_copy(
+                    update={
+                        "name": obj.name or json_name or f"Object {obj.identify_id}",
+                        "bbox_mm": bbox_mm if bbox_mm is not None else obj.bbox_mm,
+                        "area_mm2": area_mm2 if area_mm2 is not None else obj.area_mm2,
+                    }
+                )
+            )
+        else:
+            merged.append(obj)
+
+    if not xml_objects:
+        for obj_id in sorted(bbox_map):
+            if obj_id in seen_ids:
+                continue
+            bbox_mm, area_mm2, json_name = bbox_map[obj_id]
+            merged.append(
+                PlateObjectInfo(
+                    identify_id=obj_id,
+                    name=json_name or f"Object {obj_id}",
+                    bbox_mm=bbox_mm,
+                    area_mm2=area_mm2,
+                    skipped=False,
+                )
+            )
+    return merged
+
+
 def _parse_slice_info_xml(
     xml_bytes: bytes,
-) -> tuple[str | None, int, float, list[FilamentUsage], list[SlicerWarning], bool]:
-    """Parse ``Metadata/slice_info.config`` into structured slicer stats and warnings."""
+) -> tuple[
+    str | None,
+    int,
+    float,
+    list[FilamentUsage],
+    list[SlicerWarning],
+    bool,
+    bool,
+    list[PlateObjectInfo],
+]:
+    """Parse ``Metadata/slice_info.config`` into structured stats, warnings, and plate objects."""
     root = _safe_xml_fromstring(xml_bytes)
 
     slicer_version: str | None = None
@@ -300,6 +425,8 @@ def _parse_slice_info_xml(
     filament_map: dict[int, FilamentUsage] = {}
     warnings: list[SlicerWarning] = []
     has_floating = False
+    label_object_enabled = False
+    object_map: dict[int, PlateObjectInfo] = {}
 
     plates = root.findall("plate")
     if not plates:
@@ -314,6 +441,9 @@ def _parse_slice_info_xml(
                 estimated_time_s += _parse_int(meta_val, 0)
             elif key == "weight":
                 weight_meta_g += _parse_float(meta_val, 0.0)
+            elif key == "label_object_enabled":
+                if _parse_bool_flag(meta_val):
+                    label_object_enabled = True
             elif not key:
                 # Variant nested XML (<metadata><print_time>...</print_time>...</metadata>)
                 pt_el = meta.find("print_time")
@@ -322,6 +452,25 @@ def _parse_slice_info_xml(
                 w_el = meta.find("weight")
                 if w_el is not None and w_el.text:
                     weight_meta_g += _parse_float(w_el.text, 0.0)
+
+        # Handle <object identify_id="..." name="..." skipped="..."/> entries for Skip Objects
+        for obj_el in plate.findall("object"):
+            raw_oid = obj_el.attrib.get("identify_id") or obj_el.attrib.get("id")
+            if raw_oid is None:
+                continue
+            try:
+                oid = int(raw_oid.strip())
+            except ValueError:
+                continue
+            if oid < 0 or oid in object_map:
+                continue
+            name = (obj_el.attrib.get("name") or "").strip() or f"Object {oid}"
+            skipped = _parse_bool_flag(obj_el.attrib.get("skipped"))
+            object_map[oid] = PlateObjectInfo(
+                identify_id=oid,
+                name=name,
+                skipped=skipped,
+            )
 
         # Handle <filament .../> directly under <plate> or nested inside <metadata>
         for fil_el in plate.findall(".//filament"):
@@ -409,7 +558,65 @@ def _parse_slice_info_xml(
             )
 
     filaments = [filament_map[k] for k in sorted(filament_map)]
-    return (slicer_version, estimated_time_s, weight_meta_g, filaments, warnings, has_floating)
+    plate_objects = list(object_map.values())
+    return (
+        slicer_version,
+        estimated_time_s,
+        weight_meta_g,
+        filaments,
+        warnings,
+        has_floating,
+        label_object_enabled,
+        plate_objects,
+    )
+
+
+def extract_plate_objects_from_3mf(
+    plate_path: Path | str,
+) -> tuple[bool, list[PlateObjectInfo]]:
+    """Extract ``(label_object_enabled, plate_objects)`` from a sliced ``.gcode.3mf``."""
+    p_path = Path(plate_path)
+    if not p_path.is_file() or not zipfile.is_zipfile(p_path):
+        return False, []
+    try:
+        with zipfile.ZipFile(p_path, "r") as zf:
+            names = zf.namelist()
+            for name in names:
+                if not _is_safe_zip_member(name):
+                    return False, []
+            slice_info_name = next(
+                (n for n in names if n.lower() == "metadata/slice_info.config"),
+                None,
+            )
+            plate_json_names = sorted(
+                n
+                for n in names
+                if n.lower().startswith("metadata/plate_") and n.lower().endswith(".json")
+            )
+            label_enabled = False
+            xml_objects: list[PlateObjectInfo] = []
+            if slice_info_name is not None:
+                slice_bytes = _read_zip_member_bounded(zf, slice_info_name, _MAX_XML_BYTES)
+                (
+                    _ver,
+                    _time,
+                    _wt,
+                    _fils,
+                    _warns,
+                    _flt,
+                    label_enabled,
+                    xml_objects,
+                ) = _parse_slice_info_xml(slice_bytes)
+
+            bbox_map: dict[
+                int, tuple[tuple[float, float, float, float] | None, float | None, str | None]
+            ] = {}
+            for pj_name in plate_json_names:
+                pj_bytes = _read_zip_member_bounded(zf, pj_name, _MAX_XML_BYTES)
+                bbox_map.update(_parse_plate_json_bboxes(pj_bytes))
+            return label_enabled, _merge_plate_objects(xml_objects, bbox_map)
+    except (ET.ParseError, zipfile.BadZipFile, zlib.error, ValueError, OSError):
+        return False, []
 
 
 def _iter_bounded_gcode_lines(
@@ -563,6 +770,13 @@ def parse_sliced_3mf(
             filaments: list[FilamentUsage] = []
             warnings: list[SlicerWarning] = []
             has_floating = False
+            label_object_enabled = False
+            xml_plate_objects: list[PlateObjectInfo] = []
+            plate_json_names = sorted(
+                n
+                for n in names
+                if n.lower().startswith("metadata/plate_") and n.lower().endswith(".json")
+            )
 
             if slice_info_name is not None:
                 slice_bytes = _read_zip_member_bounded(zf, slice_info_name, _MAX_XML_BYTES)
@@ -573,7 +787,17 @@ def parse_sliced_3mf(
                     filaments,
                     warnings,
                     has_floating,
+                    label_object_enabled,
+                    xml_plate_objects,
                 ) = _parse_slice_info_xml(slice_bytes)
+
+            bbox_map: dict[
+                int, tuple[tuple[float, float, float, float] | None, float | None, str | None]
+            ] = {}
+            for pj_name in plate_json_names:
+                pj_bytes = _read_zip_member_bounded(zf, pj_name, _MAX_XML_BYTES)
+                bbox_map.update(_parse_plate_json_bboxes(pj_bytes))
+            plate_objects = _merge_plate_objects(xml_plate_objects, bbox_map)
 
             if project_settings_name is not None:
                 ps_bytes = _read_zip_member_bounded(zf, project_settings_name, _MAX_XML_BYTES)
@@ -717,6 +941,8 @@ def parse_sliced_3mf(
         filament_usage=filaments,
         toolchanges=toolchanges,
         toolchange_count=len(toolchanges),
+        label_object_enabled=label_object_enabled,
+        plate_objects=plate_objects,
         has_floating_region_warning=has_floating,
         warnings=warnings,
         message=summary,
@@ -823,6 +1049,7 @@ def run_slicer_qa(
 
 __all__ = [
     "detect_bambu_studio_cli",
+    "extract_plate_objects_from_3mf",
     "inject_model_into_template",
     "parse_sliced_3mf",
     "run_slicer_qa",

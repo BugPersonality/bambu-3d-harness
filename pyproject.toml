@@ -11,6 +11,7 @@ dependencies = [
     "build123d>=0.14.0,<0.15.0",
     "bd-warehouse>=0.3.0,<0.4.0",
     "numpy>=2.0.0",
+    "scipy>=1.14.0",
     "trimesh>=4.5.0",
     "manifold3d>=3.0.0",
     "shapely>=2.0.0",
@@ -24,6 +25,12 @@ dependencies = [
     "uvicorn>=0.34.0",
     "pyyaml>=6.0.0",
     "httpx>=0.28.0",
+]
+
+[project.optional-dependencies]
+topopt = [
+    "pyamg>=5.2.0",
+    "PyMCubes>=0.1.6",
 ]
 
 [project.scripts]
@@ -85,6 +92,8 @@ module = [
     "keyring.*",
     "PIL.*",
     "scipy.*",
+    "pyamg.*",
+    "mcubes.*",
 ]
 ignore_missing_imports = true
 

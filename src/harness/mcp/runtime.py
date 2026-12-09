@@ -23,9 +23,17 @@ from harness.config import (
     VERSION_RE,
     get_studio_html_path,
 )
-from harness.contracts import ProjectPhase, ProjectState, StagedAmsDryTicket
+from harness.contracts import (
+    PrinterTelemetrySnapshot,
+    ProjectPhase,
+    ProjectState,
+    StagedAmsDryTicket,
+    StagedPrintTicket,
+)
+from harness.printer.edge_cv import EdgeDefectDetector, create_edge_defect_detector
 from harness.printer.keychain import MacOSKeychainStore
 from harness.printer.p2s_adapter import BambuP2SLanAdapter, MockP2SAdapter, PrinterAdapter
+from harness.printer.watchdog import PrintWatchdog
 from harness.project import (
     ProjectError,
     get_iteration_dir,
@@ -52,6 +60,7 @@ MODEL_VISIBLE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "create_project",
     "get_project_state",
     "build_cad_iteration",
+    "run_topology_optimization",
     "run_geometry_qa",
     "run_slicer_qa",
     "generate_render_pack",
@@ -60,6 +69,7 @@ MODEL_VISIBLE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "stage_print_job",
     "stage_ams_dry",
     "get_printer_telemetry",
+    "get_print_monitor_status",
     "pause_print",
     "open_studio",
 )
@@ -73,6 +83,11 @@ APP_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "app_start_ams_drying",
     "app_capture_bed_snapshot",
     "app_select_concept",
+    "app_resume_print",
+    "app_stop_print",
+    "app_skip_objects",
+    "app_set_chamber_light",
+    "app_acknowledge_watchdog_alert",
 )
 
 MAX_MODEL_TOOL_RESULT_BYTES: Final[int] = 950_000  # Strictly below Antigravity's 1 MiB cap
@@ -254,6 +269,8 @@ class HarnessFastMCP(FastMCP):
         self._staged_ams_dry_lock = threading.Lock()
         self._staged_ams_dry_by_project: dict[str | None, StagedAmsDryTicket] = {}
         self._last_staged_ams_dry_key: str | None = None
+        self._watchdog_lock = threading.RLock()
+        self._watchdog: PrintWatchdog | None = None
 
     @property
     def mcp_server(self) -> LowLevelMCPServer[Any, Any]:
@@ -331,26 +348,84 @@ class HarnessFastMCP(FastMCP):
             return self.studio_html_path
         return get_studio_html_path(self.repo_root)
 
+    def start_watchdog(
+        self,
+        project_dir: Path,
+        ticket: StagedPrintTicket,
+        *,
+        initial_telemetry: PrinterTelemetrySnapshot | None = None,
+        detector: EdgeDefectDetector | None = None,
+    ) -> PrintWatchdog:
+        """Start (or replace) the event-driven P5 ``PrintWatchdog`` for an active print job."""
+        with self._watchdog_lock:
+            if self._watchdog is not None:
+                with contextlib.suppress(Exception):
+                    self._watchdog.stop()
+            watchdog = PrintWatchdog(
+                self.adapter,
+                project_dir,
+                ticket,
+                detector=detector or create_edge_defect_detector(),
+            )
+            watchdog.start(initial_telemetry=initial_telemetry, evaluate_initial=False)
+            self._watchdog = watchdog
+            return watchdog
+
+    def get_watchdog(
+        self,
+        *,
+        project_id: str | None = None,
+        print_id: str | None = None,
+    ) -> PrintWatchdog | None:
+        """Return current ``PrintWatchdog`` if it matches optional ``project_id``/``print_id``."""
+        with self._watchdog_lock:
+            wd = self._watchdog
+            if wd is None:
+                return None
+            if project_id is not None and wd.project_id != project_id:
+                return None
+            if print_id is not None and wd.print_id != print_id:
+                return None
+            return wd
+
+    def stop_watchdog(self) -> None:
+        """Stop and finalize any running ``PrintWatchdog`` cleanly."""
+        with self._watchdog_lock:
+            wd = self._watchdog
+            if wd is not None:
+                with contextlib.suppress(Exception):
+                    wd.stop()
+
     def build_studio_state(
         self,
         project_id: str | None = None,
         iteration: str | None = None,
         asset_base_url: str | None = None,
     ) -> dict[str, Any]:
-        """Build the canonical ``StudioStatePayload`` using live adapter telemetry."""
+        """Build the canonical ``StudioStatePayload`` using live adapter telemetry & watchdog."""
         origin = asset_base_url if asset_base_url is not None else self.asset_server.base_url
         clean_pid = project_id.strip() if project_id is not None and project_id.strip() else None
+        live_tel = self.adapter.get_telemetry()
+        wd = (
+            self.get_watchdog(project_id=clean_pid)
+            if clean_pid is not None
+            else self.get_watchdog()
+        )
+        monitor_status = wd.get_status(live_telemetry=live_tel) if wd is not None else None
         return build_studio_state_payload(
             self.repo_root,
             origin,
             project_id=project_id,
             iteration=iteration,
-            telemetry=self.adapter.get_telemetry(),
+            telemetry=live_tel,
             staged_ams_dry=self.get_staged_ams_dry(clean_pid),
+            print_monitor=monitor_status,
         )
 
     def close(self) -> None:
-        """Disconnect printer adapter and stop the companion loopback asset server cleanly."""
+        """Stop watchdog, disconnect printer adapter, and stop loopback asset server cleanly."""
+        with contextlib.suppress(Exception):
+            self.stop_watchdog()
         with contextlib.suppress(Exception):
             self.adapter.disconnect()
         self.asset_server.stop()

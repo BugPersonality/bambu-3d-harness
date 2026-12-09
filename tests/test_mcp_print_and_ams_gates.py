@@ -158,8 +158,10 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
             assert "print_blocked" in events
             assert "print_started" in events
 
-            # Pause active print
-            pause_res = await session.call_tool("pause_print", {"project_id": pid})
+            # Pause active print (explicit human request allowed while RUNNING)
+            pause_res = await session.call_tool(
+                "pause_print", {"project_id": pid, "human_requested": True}
+            )
             assert not pause_res.isError
             assert pause_res.structuredContent is not None
             assert pause_res.structuredContent["paused"] is True

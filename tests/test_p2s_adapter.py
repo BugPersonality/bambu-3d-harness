@@ -548,6 +548,12 @@ def test_implicit_ftps_retrlines_retrbinary_unwrap_and_publish_checks(
             return self._info
 
     adapter._client = _FakeMqttClient(_FakeMsgInfo(mqtt.MQTT_ERR_NO_CONN, False))  # type: ignore[assignment]
+    # pause_print enforces online + RUNNING/PREPARE state before publishing
+    assert adapter.pause_print() is False
+    adapter.ingest_mqtt_message({"print": {"gcode_state": "IDLE"}})
+    assert adapter.pause_print() is False
+
+    adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING"}})
     with pytest.raises(RuntimeError, match="error code"):
         adapter.pause_print()
 

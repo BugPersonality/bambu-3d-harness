@@ -40,6 +40,35 @@ export type Severity = "info" | "warn" | "fail" | "critical";
 
 export type TrackType = "parametric_cad" | "organic_sculpt" | "hybrid_assembly";
 
+export type WatchdogHealth =
+  | "idle"
+  | "preparing"
+  | "green"
+  | "yellow"
+  | "verifying"
+  | "paused_by_watchdog"
+  | "paused_by_printer"
+  | "paused_by_user"
+  | "completed"
+  | "cancelled"
+  | "failed"
+  | "offline";
+
+export interface AirQualityTimerState {
+  material_profile: "pla_basic" | "petg_cf" | "other";
+  window_ventilation_required: boolean;
+  hepa_carbon_required: boolean;
+  pla_2h_threshold_reached: boolean;
+  elapsed_print_s: number;
+  post_print_purify_active: boolean;
+  post_print_purify_remaining_s: number;
+  post_print_purify_target_s: number;
+  petg_cf_cooldown_active: boolean;
+  bed_temp_c: number;
+  bed_safe_to_remove: boolean;
+  advisory_text: string;
+}
+
 export interface AmsSpoolSlotConfig {
   slot: number;
   material_id: string;
@@ -173,6 +202,22 @@ export interface DecisionCard {
   supersedes: string | null;
   focus: CameraFocusTarget | null;
   metrics: Record<string, unknown>;
+}
+
+export interface EdgeCvVerdict {
+  available: boolean;
+  backend: "none" | "http" | "onnx";
+  evaluated_at: string | null;
+  raw_score: number | null;
+  ewma_score: number | null;
+  ewma_alpha: number;
+  yellow_threshold: number;
+  verify_threshold: number;
+  consecutive_defect_frames: number;
+  required_consecutive_frames: number;
+  defect_class: string | null;
+  masked_by_stage: boolean;
+  status_note: string;
 }
 
 export interface EscalationOption {
@@ -323,6 +368,8 @@ export interface LedgerEntry {
     | "iteration_locked"
     | "lock_denied"
     | "cad_built"
+    | "topopt_previewed"
+    | "topopt_solved"
     | "geometry_qa"
     | "slicer_qa"
     | "render_pack"
@@ -334,6 +381,12 @@ export interface LedgerEntry {
     | "print_started"
     | "print_blocked"
     | "print_paused"
+    | "print_resumed"
+    | "print_stopped"
+    | "objects_skipped"
+    | "watchdog_alert"
+    | "watchdog_auto_paused"
+    | "chamber_light_toggled"
     | "print_completed"
     | "print_failed"
     | "ams_dry_staged"
@@ -392,11 +445,95 @@ export interface OverhangSummary {
   high_risk_triangle_ratio: number;
 }
 
+export interface PlateObjectInfo {
+  identify_id: number;
+  name: string;
+  bbox_mm: [number, number, number, number] | null;
+  area_mm2: number | null;
+  skipped: boolean;
+}
+
 export interface PrintChecklistAck {
   bed_clear_confirmed: boolean;
   plate_clean_and_correct: boolean;
   material_and_ventilation_ok: boolean;
   nozzle_and_preview_verified: boolean;
+}
+
+export interface PrintMonitorStatus {
+  active: boolean;
+  project_id: string | null;
+  print_id: string | null;
+  iteration: string | null;
+  health: WatchdogHealth;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  camera_degraded: boolean;
+  verifying_frames_collected: number;
+  verifying_frames_required: number;
+  latest_snapshot_url: string | null;
+  latest_snapshot_sha256: string | null;
+  latest_snapshot_at: string | null;
+  milestones: WatchdogMilestoneSnapshot[];
+  edge_cv: EdgeCvVerdict;
+  air_timers: AirQualityTimerState;
+  events: WatchdogEvent[];
+  active_alerts: WatchdogEvent[];
+  plate_objects: PlateObjectInfo[];
+  label_object_enabled: boolean;
+  skipped_object_ids: number[];
+  can_pause: boolean;
+  can_resume: boolean;
+  can_stop: boolean;
+  can_skip_objects: boolean;
+  temp_history: [number, number, number, number, number][];
+  telemetry_log_rel_path: string | null;
+}
+
+export interface PrintTelemetryLog {
+  schema_version: string;
+  project_id: string;
+  print_id: string;
+  iteration: string;
+  material_ids: string[];
+  started_at: string;
+  finished_at: string | null;
+  duration_s: number;
+  final_health: WatchdogHealth;
+  final_printer_state: PrinterRunState;
+  max_layer_reached: number;
+  total_layers: number;
+  peak_nozzle_temp_c: number;
+  peak_bed_temp_c: number;
+  peak_chamber_temp_c: number | null;
+  max_ams_humidity_pct: number | null;
+  pause_count: number;
+  auto_pause_count: number;
+  skipped_object_ids: number[];
+  hms_codes_seen: string[];
+  print_errors_seen: string[];
+  inferred_defects: string[];
+  events: WatchdogEvent[];
+  milestones: WatchdogMilestoneSnapshot[];
+  snapshot_rel_paths: string[];
+  samples: PrintTelemetrySample[];
+}
+
+export interface PrintTelemetrySample {
+  timestamp: string;
+  elapsed_s: number;
+  state: PrinterRunState;
+  stage_code: number | null;
+  layer_num: number;
+  progress_pct: number;
+  nozzle_temp_c: number;
+  nozzle_target_c: number;
+  bed_temp_c: number;
+  bed_target_c: number;
+  chamber_temp_c: number | null;
+  ams_humidity_pct: number | null;
+  cv_ewma_score: number | null;
 }
 
 export interface PrinterTelemetrySnapshot {
@@ -428,6 +565,19 @@ export interface PrinterTelemetrySnapshot {
   has_external_24v_adapter: boolean;
   bed_snapshot_path: string | null;
   bed_snapshot_at: string | null;
+  stage_code: number | null;
+  stage_label: string | null;
+  print_error_code: string | null;
+  mc_print_error_code: string | null;
+  speed_level: number | null;
+  skipped_object_ids: number[];
+  active_ams_tray: number | null;
+  xcam_enabled: boolean | null;
+  xcam_spaghetti_detector: boolean | null;
+  xcam_first_layer_inspector: boolean | null;
+  xcam_buildplate_marker_detector: boolean | null;
+  xcam_print_halt: boolean | null;
+  xcam_halt_sensitivity: string | null;
 }
 
 export interface ProjectState {
@@ -507,6 +657,8 @@ export interface SlicerQAReport {
   filament_usage: FilamentUsage[];
   toolchanges: string[];
   toolchange_count: number;
+  label_object_enabled: boolean;
+  plate_objects: PlateObjectInfo[];
   has_floating_region_warning: boolean;
   warnings: SlicerWarning[];
   message: string;
@@ -562,6 +714,8 @@ export interface StagedPrintTicket {
   total_weight_g: number;
   flush_ratio: number;
   filament_usage: FilamentUsage[];
+  label_object_enabled: boolean;
+  plate_objects: PlateObjectInfo[];
   tier1_qa_ok: boolean;
   tier2_slice_ok: boolean;
   tier3_review_verdict: ReviewVerdict | null;
@@ -609,6 +763,7 @@ export interface StudioStatePayload {
   staged_print: StagedPrintTicket | null;
   staged_ams_dry: StagedAmsDryTicket | null;
   telemetry: PrinterTelemetrySnapshot | null;
+  print_monitor: PrintMonitorStatus | null;
   calibration: CalibrationProfile | null;
   bambu_studio_available: boolean;
   studio_mode: "phase0_offline" | "phase1_lan";
@@ -630,4 +785,68 @@ export interface WallThicknessSummary {
   target_mm: number;
   sample_layers_checked: number;
   thin_regions_cad_mm: Vec3[];
+}
+
+export interface WatchdogEvent {
+  event_id: string;
+  created_at: string;
+  severity: Severity;
+  category:
+    | "spaghetti"
+    | "nozzle_clumping"
+    | "nozzle_clog"
+    | "thermal_anomaly"
+    | "ams_fault"
+    | "build_plate_marker"
+    | "camera_degraded"
+    | "air_quality_2h_pla"
+    | "air_quality_post_print"
+    | "petg_cf_cooldown"
+    | "printer_paused_fault"
+    | "milestone"
+    | "verification"
+    | "watchdog_auto_pause"
+    | "human_action"
+    | "other";
+  title: string;
+  message: string;
+  hms_codes: string[];
+  print_error_code: string | null;
+  cv_raw_score: number | null;
+  cv_ewma_score: number | null;
+  snapshot_rel_url: string | null;
+  snapshot_sha256: string | null;
+  recommended_action:
+    | "monitor"
+    | "inspect"
+    | "pause"
+    | "skip_object"
+    | "ventilate"
+    | "wait_cooldown";
+  auto_paused: boolean;
+  acknowledged: boolean;
+}
+
+export interface WatchdogMilestoneSnapshot {
+  milestone:
+    | "L001"
+    | "L003"
+    | "P25"
+    | "P50"
+    | "P75"
+    | "FINAL"
+    | "VERIFY"
+    | "HMS"
+    | "THERMAL"
+    | "AUTO_PAUSE"
+    | "MANUAL";
+  captured_at: string;
+  layer_num: number;
+  progress_pct: number;
+  rel_path: string;
+  url: string | null;
+  sha256: string;
+  cv_raw_score: number | null;
+  cv_ewma_score: number | null;
+  note: string;
 }

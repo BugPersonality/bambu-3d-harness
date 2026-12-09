@@ -177,6 +177,23 @@ class PrinterRunState(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class WatchdogHealth(StrEnum):
+    """High-level Phase P5 Live Print Watchdog state machine status."""
+
+    IDLE = "idle"
+    PREPARING = "preparing"
+    GREEN = "green"
+    YELLOW = "yellow"
+    VERIFYING = "verifying"
+    PAUSED_BY_WATCHDOG = "paused_by_watchdog"
+    PAUSED_BY_PRINTER = "paused_by_printer"
+    PAUSED_BY_USER = "paused_by_user"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    FAILED = "failed"
+    OFFLINE = "offline"
+
+
 # ---------------------------------------------------------------------------
 # Project State, Iterations, Locking & Concepts (state.json, params.json)
 # ---------------------------------------------------------------------------
@@ -562,6 +579,16 @@ class SlicerWarning(HarnessModel):
     is_hard_fail: bool = False
 
 
+class PlateObjectInfo(HarnessModel):
+    """Single sliced object instance from ``Metadata/slice_info.config`` + ``plate_1.json``."""
+
+    identify_id: int = Field(ge=0)
+    name: str = Field(min_length=1)
+    bbox_mm: tuple[float, float, float, float] | None = None
+    area_mm2: float | None = Field(default=None, ge=0.0)
+    skipped: bool = False
+
+
 class SlicerQAReport(HarnessModel):
     """Tier 2 Bambu Studio CLI slicing report (``qa-slice.json``)."""
 
@@ -582,6 +609,8 @@ class SlicerQAReport(HarnessModel):
     filament_usage: list[FilamentUsage] = Field(default_factory=list)
     toolchanges: list[str] = Field(default_factory=list)
     toolchange_count: int = Field(default=0, ge=0)
+    label_object_enabled: bool = False
+    plate_objects: list[PlateObjectInfo] = Field(default_factory=list)
     has_floating_region_warning: bool = False
     warnings: list[SlicerWarning] = Field(default_factory=list)
     message: str = ""
@@ -884,6 +913,19 @@ class PrinterTelemetrySnapshot(HarnessModel):
     has_external_24v_adapter: bool = False
     bed_snapshot_path: str | None = None
     bed_snapshot_at: datetime | None = None
+    stage_code: int | None = None
+    stage_label: str | None = None
+    print_error_code: str | None = None
+    mc_print_error_code: str | None = None
+    speed_level: int | None = Field(default=None, ge=1, le=4)
+    skipped_object_ids: list[int] = Field(default_factory=list)
+    active_ams_tray: int | None = Field(default=None, ge=0, le=255)
+    xcam_enabled: bool | None = None
+    xcam_spaghetti_detector: bool | None = None
+    xcam_first_layer_inspector: bool | None = None
+    xcam_buildplate_marker_detector: bool | None = None
+    xcam_print_halt: bool | None = None
+    xcam_halt_sensitivity: str | None = None
 
 
 class PrintChecklistAck(HarnessModel):
@@ -924,6 +966,8 @@ class StagedPrintTicket(HarnessModel):
     total_weight_g: float = Field(default=0.0, ge=0.0)
     flush_ratio: float = Field(default=0.0, ge=0.0)
     filament_usage: list[FilamentUsage] = Field(default_factory=list)
+    label_object_enabled: bool = False
+    plate_objects: list[PlateObjectInfo] = Field(default_factory=list)
     tier1_qa_ok: bool
     tier2_slice_ok: bool
     tier3_review_verdict: ReviewVerdict | None = None
@@ -982,6 +1026,8 @@ class LedgerEntry(HarnessModel):
         "iteration_locked",
         "lock_denied",
         "cad_built",
+        "topopt_previewed",
+        "topopt_solved",
         "geometry_qa",
         "slicer_qa",
         "render_pack",
@@ -993,6 +1039,12 @@ class LedgerEntry(HarnessModel):
         "print_started",
         "print_blocked",
         "print_paused",
+        "print_resumed",
+        "print_stopped",
+        "objects_skipped",
+        "watchdog_alert",
+        "watchdog_auto_paused",
+        "chamber_light_toggled",
         "print_completed",
         "print_failed",
         "ams_dry_staged",
@@ -1009,6 +1061,192 @@ class LedgerEntry(HarnessModel):
     artifact_sha256: Sha256Hex | None = None
     summary: str = ""
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Phase P5 Live Print Watchdog, Edge CV, Air Timers & P6 Telemetry Log
+# ---------------------------------------------------------------------------
+class EdgeCvVerdict(HarnessModel):
+    """Latest local PrintGuard ONNX/HTTP edge CV inference + harness EWMA state."""
+
+    available: bool = False
+    backend: Literal["none", "http", "onnx"] = "none"
+    evaluated_at: datetime | None = None
+    raw_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    ewma_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    ewma_alpha: float = Field(default=0.30, gt=0.0, le=1.0)
+    yellow_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
+    verify_threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    consecutive_defect_frames: int = Field(default=0, ge=0)
+    required_consecutive_frames: int = Field(default=3, ge=1)
+    defect_class: str | None = None
+    masked_by_stage: bool = False
+    status_note: str = ""
+
+
+class WatchdogEvent(HarnessModel):
+    """Structured anomaly, milestone, or operational event raised by the P5 Watchdog."""
+
+    event_id: str = Field(min_length=1)
+    created_at: datetime = Field(default_factory=utc_now)
+    severity: Severity = Severity.INFO
+    category: Literal[
+        "spaghetti",
+        "nozzle_clumping",
+        "nozzle_clog",
+        "thermal_anomaly",
+        "ams_fault",
+        "build_plate_marker",
+        "camera_degraded",
+        "air_quality_2h_pla",
+        "air_quality_post_print",
+        "petg_cf_cooldown",
+        "printer_paused_fault",
+        "milestone",
+        "verification",
+        "watchdog_auto_pause",
+        "human_action",
+        "other",
+    ] = "other"
+    title: str = Field(min_length=1)
+    message: str = Field(min_length=1)
+    hms_codes: list[str] = Field(default_factory=list)
+    print_error_code: str | None = None
+    cv_raw_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    cv_ewma_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    snapshot_rel_url: str | None = None
+    snapshot_sha256: Sha256Hex | None = None
+    recommended_action: Literal[
+        "monitor", "inspect", "pause", "skip_object", "ventilate", "wait_cooldown"
+    ] = "monitor"
+    auto_paused: bool = False
+    acknowledged: bool = False
+
+
+class WatchdogMilestoneSnapshot(HarnessModel):
+    """Recorded bed camera snapshot for a print milestone or anomaly event."""
+
+    milestone: Literal[
+        "L001",
+        "L003",
+        "P25",
+        "P50",
+        "P75",
+        "FINAL",
+        "VERIFY",
+        "HMS",
+        "THERMAL",
+        "AUTO_PAUSE",
+        "MANUAL",
+    ]
+    captured_at: datetime = Field(default_factory=utc_now)
+    layer_num: int = Field(default=0, ge=0)
+    progress_pct: int = Field(default=0, ge=0, le=100)
+    rel_path: str = Field(min_length=1)
+    url: str | None = None
+    sha256: Sha256Hex
+    cv_raw_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    cv_ewma_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    note: str = ""
+
+
+class AirQualityTimerState(HarnessModel):
+    """15 m² home-office air quality & PETG-CF plate cooldown timer state."""
+
+    material_profile: Literal["pla_basic", "petg_cf", "other"] = "pla_basic"
+    window_ventilation_required: bool = False
+    hepa_carbon_required: bool = True
+    pla_2h_threshold_reached: bool = False
+    elapsed_print_s: int = Field(default=0, ge=0)
+    post_print_purify_active: bool = False
+    post_print_purify_remaining_s: int = Field(default=0, ge=0)
+    post_print_purify_target_s: int = Field(default=1200, ge=0)
+    petg_cf_cooldown_active: bool = False
+    bed_temp_c: float = 0.0
+    bed_safe_to_remove: bool = True
+    advisory_text: str = ""
+
+
+class PrintMonitorStatus(HarnessModel):
+    """Live P5 print monitor snapshot embedded in ``StudioStatePayload`` & MCP status."""
+
+    active: bool = False
+    project_id: str | None = None
+    print_id: str | None = None
+    iteration: VersionTag | None = None
+    health: WatchdogHealth = WatchdogHealth.IDLE
+    updated_at: datetime = Field(default_factory=utc_now)
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    camera_degraded: bool = False
+    verifying_frames_collected: int = Field(default=0, ge=0)
+    verifying_frames_required: int = Field(default=2, ge=1)
+    latest_snapshot_url: str | None = None
+    latest_snapshot_sha256: Sha256Hex | None = None
+    latest_snapshot_at: datetime | None = None
+    milestones: list[WatchdogMilestoneSnapshot] = Field(default_factory=list)
+    edge_cv: EdgeCvVerdict = Field(default_factory=EdgeCvVerdict)
+    air_timers: AirQualityTimerState = Field(default_factory=AirQualityTimerState)
+    events: list[WatchdogEvent] = Field(default_factory=list)
+    active_alerts: list[WatchdogEvent] = Field(default_factory=list)
+    plate_objects: list[PlateObjectInfo] = Field(default_factory=list)
+    label_object_enabled: bool = False
+    skipped_object_ids: list[int] = Field(default_factory=list)
+    can_pause: bool = False
+    can_resume: bool = False
+    can_stop: bool = False
+    can_skip_objects: bool = False
+    temp_history: list[tuple[int, float, float, float, float]] = Field(default_factory=list)
+    telemetry_log_rel_path: str | None = None
+
+
+class PrintTelemetrySample(HarnessModel):
+    """Downsampled time-series telemetry sample persisted for P6 postmortem."""
+
+    timestamp: datetime = Field(default_factory=utc_now)
+    elapsed_s: int = Field(default=0, ge=0)
+    state: PrinterRunState
+    stage_code: int | None = None
+    layer_num: int = Field(default=0, ge=0)
+    progress_pct: int = Field(default=0, ge=0, le=100)
+    nozzle_temp_c: float = 0.0
+    nozzle_target_c: float = 0.0
+    bed_temp_c: float = 0.0
+    bed_target_c: float = 0.0
+    chamber_temp_c: float | None = None
+    ams_humidity_pct: int | None = None
+    cv_ewma_score: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class PrintTelemetryLog(HarnessModel):
+    """Durable P5 -> P6 telemetry handoff persisted to ``prints/pNNN/telemetry.json``."""
+
+    schema_version: str = "1.0"
+    project_id: str = Field(min_length=1)
+    print_id: str = Field(min_length=1)
+    iteration: VersionTag
+    material_ids: list[str] = Field(default_factory=list)
+    started_at: datetime = Field(default_factory=utc_now)
+    finished_at: datetime | None = None
+    duration_s: int = Field(default=0, ge=0)
+    final_health: WatchdogHealth = WatchdogHealth.IDLE
+    final_printer_state: PrinterRunState = PrinterRunState.UNKNOWN
+    max_layer_reached: int = Field(default=0, ge=0)
+    total_layers: int = Field(default=0, ge=0)
+    peak_nozzle_temp_c: float = 0.0
+    peak_bed_temp_c: float = 0.0
+    peak_chamber_temp_c: float | None = None
+    max_ams_humidity_pct: int | None = None
+    pause_count: int = Field(default=0, ge=0)
+    auto_pause_count: int = Field(default=0, ge=0)
+    skipped_object_ids: list[int] = Field(default_factory=list)
+    hms_codes_seen: list[str] = Field(default_factory=list)
+    print_errors_seen: list[str] = Field(default_factory=list)
+    inferred_defects: list[str] = Field(default_factory=list)
+    events: list[WatchdogEvent] = Field(default_factory=list)
+    milestones: list[WatchdogMilestoneSnapshot] = Field(default_factory=list)
+    snapshot_rel_paths: list[str] = Field(default_factory=list)
+    samples: list[PrintTelemetrySample] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -1061,12 +1299,14 @@ class StudioStatePayload(HarnessModel):
     staged_print: StagedPrintTicket | None = None
     staged_ams_dry: StagedAmsDryTicket | None = None
     telemetry: PrinterTelemetrySnapshot | None = None
+    print_monitor: PrintMonitorStatus | None = None
     calibration: CalibrationProfile | None = None
     bambu_studio_available: bool = False
     studio_mode: Literal["phase0_offline", "phase1_lan"] = "phase0_offline"
 
 
 __all__ = [
+    "AirQualityTimerState",
     "AmsSpoolSlotConfig",
     "AmsTrayInfo",
     "BRepFaceMeta",
@@ -1078,6 +1318,7 @@ __all__ = [
     "ConceptSelection",
     "CriticReviewRecord",
     "DecisionCard",
+    "EdgeCvVerdict",
     "EscalationOption",
     "EscalationPacket",
     "FeedbackPin",
@@ -1097,7 +1338,11 @@ __all__ = [
     "MaterialCalibration",
     "MaterialId",
     "OverhangSummary",
+    "PlateObjectInfo",
     "PrintChecklistAck",
+    "PrintMonitorStatus",
+    "PrintTelemetryLog",
+    "PrintTelemetrySample",
     "PrinterConnectionMode",
     "PrinterRunState",
     "PrinterTelemetrySnapshot",
@@ -1125,6 +1370,9 @@ __all__ = [
     "VersionTag",
     "VqaCheckItem",
     "WallThicknessSummary",
+    "WatchdogEvent",
+    "WatchdogHealth",
+    "WatchdogMilestoneSnapshot",
     "has_incompatible_monolithic_materials",
     "normalize_material_id",
     "utc_now",

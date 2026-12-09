@@ -1,21 +1,25 @@
 """Unified command-line interface for 3d-harness (``uv run harness ...``).
 
-Provides stage-only / read-only project, memory, and lock-guard commands:
+Provides stage-only / read-only project, memory, lock-guard, and live watchdog monitor commands:
 - ``harness project create|list|status|next-iteration|lock`` (strictly NO ``--force-unlock``!)
 - ``harness memory compile|search|retro``
 - ``harness check-lock <path>`` (exit code ``0`` if writable, ``2`` if LOCKED or corrupt)
+- ``harness print watch`` (strictly monitor/watchdog-only; ZERO start/resume/stop/skip flags!)
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from harness.contracts import CeremonyTier, MaterialId, TrackType
+from harness.config import PRINT_ID_RE, PrintFiles, ProjectFiles
+from harness.contracts import CeremonyTier, MaterialId, StagedPrintTicket, TrackType
 from harness.guards.lock_guard import check_path_lock
 from harness.memory.design_compile import (
     DesignCompileError,
@@ -169,6 +173,42 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_check.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
+    # ------------------------------------------------------------------
+    # harness print watch (strictly monitor/watchdog-only; NO start/resume/stop/skip!)
+    # ------------------------------------------------------------------
+    p_print = sub.add_parser(
+        "print",
+        help="Phase P5 live print watchdog monitor (strictly read/monitor/reversible-pause only).",
+    )
+    p_print_sub = p_print.add_subparsers(dest="print_cmd", required=True)
+
+    p_watch = p_print_sub.add_parser(
+        "watch",
+        help="Run the deterministic P5 Live Print Watchdog (0 LLM tokens) and finalize telemetry.",
+    )
+    p_watch.add_argument(
+        "--project",
+        required=True,
+        help="Project ID or path to project directory.",
+    )
+    p_watch.add_argument(
+        "--print-id",
+        default=None,
+        help="Optional print ticket ID (e.g. p001); defaults to latest staged/started ticket.",
+    )
+    p_watch.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use offline MockP2SAdapter instead of live LAN printer adapter.",
+    )
+    p_watch.add_argument(
+        "--duration",
+        type=float,
+        default=0.0,
+        help="Seconds to watch before finalizing (0 = evaluate current telemetry snapshot & exit).",
+    )
+    p_watch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
     return parser
 
 
@@ -185,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_memory(args, repo_root)
         if args.command == "check-lock":
             return _handle_check_lock(args)
+        if args.command == "print":
+            return _handle_print(args, repo_root)
     except (
         FileNotFoundError,
         FileExistsError,
@@ -347,6 +389,99 @@ def _handle_check_lock(args: argparse.Namespace) -> int:
         text=f"{'ALLOWED' if result.allowed else 'DENIED'}: {result.reason}",
     )
     return 0 if result.allowed else 2
+
+
+def _resolve_print_ticket(proj_dir: Path, print_id: str | None) -> StagedPrintTicket:
+    prints_dir = proj_dir / ProjectFiles.PRINTS_DIR
+    if print_id is not None and print_id.strip():
+        clean_pid = print_id.strip()
+        if not PRINT_ID_RE.fullmatch(clean_pid):
+            raise ValueError(f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001)")
+        staged_path = prints_dir / clean_pid / PrintFiles.STAGED_JSON
+        if not staged_path.is_file():
+            raise FileNotFoundError(f"Staged print ticket not found: {staged_path}")
+        return StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
+
+    if not prints_dir.is_dir():
+        raise FileNotFoundError(f"No prints directory found in project {proj_dir.name}")
+    tickets: list[StagedPrintTicket] = []
+    for pdir in sorted(prints_dir.iterdir()):
+        staged_path = pdir / PrintFiles.STAGED_JSON
+        if pdir.is_dir() and staged_path.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                tickets.append(
+                    StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
+                )
+    if not tickets:
+        raise FileNotFoundError(f"No staged print tickets found in project {proj_dir.name}")
+    started = [t for t in tickets if t.status == "started"]
+    pool = started if started else tickets
+    pool.sort(key=lambda t: (t.created_at, t.ticket_id), reverse=True)
+    return pool[0]
+
+
+def _handle_print(args: argparse.Namespace, repo_root: Path | None) -> int:
+    if args.print_cmd != "watch":
+        return 1
+
+    duration_s = float(args.duration)
+    if duration_s < 0.0:
+        raise ValueError(f"--duration must be >= 0, got {duration_s}")
+
+    proj_dir = resolve_project_dir(args.project, repo_root=repo_root)
+    ticket = _resolve_print_ticket(proj_dir, args.print_id)
+
+    # Lazy imports preserve fast CLI startup for project/memory/check-lock
+    from harness.printer.edge_cv import create_edge_defect_detector
+    from harness.printer.mock_adapter import MockP2SAdapter
+    from harness.printer.watchdog import PrintWatchdog
+
+    if args.mock:
+        adapter: Any = MockP2SAdapter()
+    else:
+        from harness.mcp.runtime import build_default_adapter
+
+        adapter = build_default_adapter()
+
+    watchdog = PrintWatchdog(
+        adapter,
+        proj_dir,
+        ticket,
+        detector=create_edge_defect_detector(),
+    )
+    telemetry_log: Any | None = None
+    try:
+        watchdog.start(evaluate_initial=True)
+        if duration_s > 0.0 and watchdog.active:
+            deadline = time.monotonic() + duration_s
+            try:
+                while watchdog.active and time.monotonic() < deadline:
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+            except KeyboardInterrupt:
+                pass
+        telemetry_log = watchdog.stop()
+        status = watchdog.get_status(live_telemetry=adapter.get_telemetry())
+    finally:
+        if telemetry_log is None:
+            with contextlib.suppress(Exception):
+                watchdog.stop()
+        with contextlib.suppress(Exception):
+            adapter.disconnect()
+
+    payload = {
+        "project_id": proj_dir.name,
+        "print_id": ticket.ticket_id,
+        "print_monitor": status.model_dump(mode="json"),
+        "telemetry_log": telemetry_log.model_dump(mode="json"),
+    }
+    text = (
+        f"Watchdog finished [{proj_dir.name}/{ticket.ticket_id}]: "
+        f"health={status.health.value} state={telemetry_log.final_printer_state.value} "
+        f"max_layer={telemetry_log.max_layer_reached} auto_pauses={telemetry_log.auto_pause_count} "
+        f"snapshots={len(telemetry_log.snapshot_rel_paths)}"
+    )
+    _emit(payload, as_json=args.as_json, text=text)
+    return 0
 
 
 if __name__ == "__main__":

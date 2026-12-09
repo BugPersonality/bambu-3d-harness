@@ -12,13 +12,14 @@ Never mutates ``workshop/`` automatically.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from harness.config import (
     IterationFiles,
@@ -34,6 +35,7 @@ from harness.contracts import (
     HarnessModel,
     LedgerEntry,
     MaterialId,
+    PrintTelemetryLog,
     ProjectState,
     VersionTag,
     utc_now,
@@ -48,15 +50,24 @@ _DEFECT_TO_CAL_RULE: Final[dict[str, tuple[str, str]]] = {
     "bed_adhesion": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "warping": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "first_layer_lift": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
+    "spaghetti": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
+    "build_plate_marker": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "overhang_droop": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
     "thin_wall": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
     "stringing": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "wet_filament": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "nozzle_clog": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
+    "nozzle_clumping": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
+    "ams_tangle": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
+    "camera_degraded": ("CAL-09", "Headless Slicing & Phase 0 → Phase 1 Network Rules"),
+    "thermal_anomaly": ("CAL-10", "15 m² Air Quality & Thermal Discipline"),
     "fit_too_tight": ("CAL-04", "Single-Source Clearances (0.4 mm Hardened Nozzle)"),
     "fit_too_loose": ("CAL-04", "Single-Source Clearances (0.4 mm Hardened Nozzle)"),
     "flush_waste": ("CAL-06", "No Monolithic PLA + PETG-CF Mixing & Flush Waste Guard"),
 }
+
+logger = logging.getLogger(__name__)
+_SNAPSHOT_SUFFIXES: Final[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 _CLEARANCE_STEP_MM: Final[float] = 0.03
 _MIN_CLEARANCE_MM: Final[float] = 0.05
@@ -122,6 +133,9 @@ class RetroHarvestPacket(HarnessModel):
     review_verdict_counts: dict[str, int] = Field(default_factory=dict)
     recurring_defects: dict[str, int] = Field(default_factory=dict)
     postmortems_analyzed: int = Field(default=0, ge=0)
+    telemetry_logs_analyzed: int = Field(default=0, ge=0)
+    print_snapshot_paths: list[str] = Field(default_factory=list)
+    watchdog_summary: list[dict[str, Any]] = Field(default_factory=list)
     calibration_proposals: list[CalibrationPatchProposal] = Field(default_factory=list)
     ace_proposals: list[AceBulletProposal] = Field(default_factory=list)
     summary_markdown: str = ""
@@ -160,6 +174,76 @@ def _load_postmortems(project_dir: Path) -> list[tuple[str, PrintPostmortemRecor
             record = PrintPostmortemRecord.model_validate_json(raw)
             records.append((rel, record))
     return records
+
+
+def _load_telemetry_logs(project_dir: Path) -> list[tuple[str, PrintTelemetryLog]]:
+    """Load Phase P5 ``prints/*/telemetry.json`` logs (tolerating legacy/corrupt files)."""
+    logs: list[tuple[str, PrintTelemetryLog]] = []
+    prints_dir = project_dir / ProjectFiles.PRINTS_DIR
+    if not prints_dir.is_dir():
+        return logs
+
+    for pdir in sorted(prints_dir.iterdir()):
+        tel_path = pdir / PrintFiles.TELEMETRY_JSON
+        if not (pdir.is_dir() and tel_path.is_file()):
+            continue
+        try:
+            rec = PrintTelemetryLog.model_validate_json(tel_path.read_text(encoding="utf-8"))
+        except (OSError, ValidationError, ValueError):
+            continue
+        logs.append((str(tel_path.relative_to(project_dir)), rec))
+    return logs
+
+
+def _discover_print_snapshots(
+    project_dir: Path,
+    telemetry_logs: list[tuple[str, PrintTelemetryLog]],
+) -> list[str]:
+    """Collect relative paths of all P5 watchdog snapshots strictly inside ``project_dir``."""
+    found: set[str] = set()
+    root_resolved = project_dir.resolve()
+    prints_dir = root_resolved / ProjectFiles.PRINTS_DIR
+    if prints_dir.is_dir():
+        for pdir in sorted(prints_dir.iterdir()):
+            snap_dir = pdir / PrintFiles.SNAPSHOTS_DIR
+            if not (pdir.is_dir() and snap_dir.is_dir()):
+                continue
+            for item in sorted(snap_dir.iterdir()):
+                try:
+                    item_resolved = item.resolve()
+                except OSError:
+                    continue
+                if (
+                    item_resolved.is_relative_to(root_resolved)
+                    and item_resolved.is_file()
+                    and item_resolved.suffix.lower() in _SNAPSHOT_SUFFIXES
+                ):
+                    found.add(str(item_resolved.relative_to(root_resolved)))
+
+    for _, log in telemetry_logs:
+        for rel in log.snapshot_rel_paths:
+            cleaned = rel.strip()
+            if not cleaned or "\x00" in cleaned:
+                continue
+            cand_rel = Path(cleaned)
+            if cand_rel.is_absolute():
+                logger.warning(
+                    "Ignoring absolute snapshot_rel_path outside project root: %r", cleaned
+                )
+                continue
+            try:
+                resolved = (root_resolved / cand_rel).resolve()
+            except OSError:
+                continue
+            if not resolved.is_relative_to(root_resolved):
+                logger.warning(
+                    "Ignoring path-traversal snapshot_rel_path outside project root: %r",
+                    cleaned,
+                )
+                continue
+            if resolved.is_file() and resolved.suffix.lower() in _SNAPSHOT_SUFFIXES:
+                found.add(str(resolved.relative_to(root_resolved)))
+    return sorted(found)
 
 
 def _load_reviews(project_dir: Path) -> list[tuple[str, CriticReviewRecord]]:
@@ -241,6 +325,7 @@ def _propose_calibration_patches(
 def _propose_ace_deltas(
     postmortems: list[tuple[str, PrintPostmortemRecord]],
     reviews: list[tuple[str, CriticReviewRecord]],
+    telemetry_logs: list[tuple[str, PrintTelemetryLog]],
     existing_rules: dict[str, tuple[str, int, int, str]],
     verified_date: str,
 ) -> list[AceBulletProposal]:
@@ -260,6 +345,12 @@ def _propose_ace_deltas(
 
     for rel_src, review in reviews:
         for defect in review.defect_classes:
+            key = defect.strip().lower()
+            if key:
+                defect_sources.setdefault(key, []).append(rel_src)
+
+    for rel_src, tlog in telemetry_logs:
+        for defect in tlog.inferred_defects:
             key = defect.strip().lower()
             if key:
                 defect_sources.setdefault(key, []).append(rel_src)
@@ -346,6 +437,8 @@ def _render_retro_markdown(
     recurring_defects: dict[str, int],
     cal_proposals: list[CalibrationPatchProposal],
     ace_proposals: list[AceBulletProposal],
+    watchdog_summary: list[dict[str, Any]] | None = None,
+    snapshot_paths: list[str] | None = None,
 ) -> str:
     lines = [
         f"# P6 Physical Retro Harvest — `{project_id}`",
@@ -354,9 +447,18 @@ def _render_retro_markdown(
         f"- Ledger events: `{sum(ledger_counts.values())}` ({ledger_counts})",
         f"- Critic verdicts: `{verdict_counts}`",
         f"- Defects observed: `{recurring_defects}`",
-        "",
-        "## Proposed Calibration Patches (`workshop/printer-calibration.json`)",
     ]
+    if watchdog_summary:
+        lines.append(f"- P5 Watchdog logs analyzed: `{len(watchdog_summary)}`")
+        for item in watchdog_summary:
+            lines.append(
+                f"  - `{item['print_id']}` ({item['iteration']}): health=`{item['final_health']}`, "
+                f"layers=`{item['max_layer_reached']}`, auto_pauses=`{item['auto_pause_count']}`, "
+                f"defects=`{item['inferred_defects']}`"
+            )
+    if snapshot_paths:
+        lines.append(f"- P5 Watchdog snapshots available: `{len(snapshot_paths)}`")
+    lines.extend(["", "## Proposed Calibration Patches (`workshop/printer-calibration.json`)"])
     if not cal_proposals:
         lines.append("- _No numeric tolerance changes proposed._")
     else:
@@ -413,6 +515,25 @@ def harvest_retro(
     verdict_counts = dict(sorted(Counter(r.verdict.value for _, r in reviews).items()))
 
     postmortems = _load_postmortems(resolved_dir)
+    telemetry_logs = _load_telemetry_logs(resolved_dir)
+    snapshot_paths = _discover_print_snapshots(resolved_dir, telemetry_logs)
+    watchdog_summary: list[dict[str, Any]] = [
+        {
+            "print_id": tlog.print_id,
+            "iteration": tlog.iteration,
+            "final_health": tlog.final_health.value,
+            "final_printer_state": tlog.final_printer_state.value,
+            "duration_s": tlog.duration_s,
+            "max_layer_reached": tlog.max_layer_reached,
+            "pause_count": tlog.pause_count,
+            "auto_pause_count": tlog.auto_pause_count,
+            "hms_codes_seen": list(tlog.hms_codes_seen),
+            "print_errors_seen": list(tlog.print_errors_seen),
+            "inferred_defects": list(tlog.inferred_defects),
+            "snapshot_count": len(tlog.snapshot_rel_paths),
+        }
+        for _, tlog in telemetry_logs
+    ]
 
     defect_counter: Counter[str] = Counter()
     for _, review in reviews:
@@ -428,6 +549,10 @@ def harvest_retro(
                 defect_counter["fit_too_tight"] += 1
             elif meas.fit_result == "too_loose":
                 defect_counter["fit_too_loose"] += 1
+    for _, tlog in telemetry_logs:
+        for d in tlog.inferred_defects:
+            if d.strip():
+                defect_counter[d.strip().lower()] += 1
     recurring_defects = dict(sorted(defect_counter.items()))
 
     ws_dir = (workshop_dir or get_workshop_dir(repo_root)).resolve()
@@ -443,7 +568,9 @@ def harvest_retro(
     existing_rules = _parse_existing_cal_rules(ws_dir / "printer-profile.md")
 
     cal_proposals = _propose_calibration_patches(postmortems, calibration)
-    ace_proposals = _propose_ace_deltas(postmortems, reviews, existing_rules, date_tag)
+    ace_proposals = _propose_ace_deltas(
+        postmortems, reviews, telemetry_logs, existing_rules, date_tag
+    )
     summary_md = _render_retro_markdown(
         state.project_id,
         ledger_counts,
@@ -451,6 +578,8 @@ def harvest_retro(
         recurring_defects,
         cal_proposals,
         ace_proposals,
+        watchdog_summary=watchdog_summary,
+        snapshot_paths=snapshot_paths,
     )
 
     return RetroHarvestPacket(
@@ -459,6 +588,9 @@ def harvest_retro(
         review_verdict_counts=verdict_counts,
         recurring_defects=recurring_defects,
         postmortems_analyzed=len(postmortems),
+        telemetry_logs_analyzed=len(telemetry_logs),
+        print_snapshot_paths=snapshot_paths,
+        watchdog_summary=watchdog_summary,
         calibration_proposals=cal_proposals,
         ace_proposals=ace_proposals,
         summary_markdown=summary_md,

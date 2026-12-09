@@ -17,6 +17,7 @@ from harness.mcp.tools_cad_qa import register_cad_qa_tools
 from harness.mcp.tools_printer import register_printer_tools
 from harness.mcp.tools_project import register_project_tools
 from harness.mcp.tools_studio_app import register_studio_app_tools
+from harness.mcp.tools_topopt import register_topopt_tools
 
 __all__ = [
     "APP_ONLY_META",
@@ -31,5 +32,6 @@ __all__ = [
     "register_project_tools",
     "register_studio_app_tools",
     "register_studio_resource",
+    "register_topopt_tools",
     "tool_result",
 ]

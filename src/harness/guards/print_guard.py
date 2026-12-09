@@ -15,8 +15,11 @@ Enforces:
 from __future__ import annotations
 
 import hmac
+import io
 import math
+import os
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -39,9 +42,11 @@ from harness.contracts import (
     CriticReviewRecord,
     LedgerEntry,
     MaterialId,
+    PlateObjectInfo,
     PrintChecklistAck,
     PrinterRunState,
     PrinterTelemetrySnapshot,
+    PrintMonitorStatus,
     ReviewVerdict,
     SafetyGateResult,
     Severity,
@@ -55,6 +60,11 @@ from harness.guards._artifact_proofs import (
     verify_slicer_qa_artifact,
 )
 from harness.io_atomic import atomic_write_text, flock_directory, sha256_bytes, sha256_file
+from harness.printer.telemetry import (
+    CLUMPING_HMS_CODES,
+    FAULT_STAGE_CODES,
+    USER_CANCEL_PRINT_ERROR_CODE,
+)
 from harness.project import (
     append_ledger,
     get_iteration_dir,
@@ -395,6 +405,8 @@ def stage_print_job(
             total_weight_g=slice_report.total_weight_g,
             flush_ratio=slice_report.flush_ratio,
             filament_usage=list(slice_report.filament_usage),
+            label_object_enabled=slice_report.label_object_enabled,
+            plate_objects=list(slice_report.plate_objects),
             tier1_qa_ok=geom_report.ok,
             tier2_slice_ok=slice_report.ok,
             tier3_review_verdict=review_verdict,
@@ -811,11 +823,429 @@ def stage_ams_dry(
     )
 
 
+# ---------------------------------------------------------------------------
+# Phase P5 Fail-Closed Live Print Control Gates (Pause / Resume / Stop / Skip)
+# ---------------------------------------------------------------------------
+_MAX_EVIDENCE_IMAGE_BYTES: Final[int] = 10 * 1024 * 1024
+_MAX_SKIPPABLE_OBJECTS: Final[int] = 64
+_RESUME_BLOCKING_FAULT_STAGES: Final[frozenset[int]] = FAULT_STAGE_CODES - {6}
+_ZERO_MC_ERROR_TOKENS: Final[frozenset[str]] = frozenset(
+    {"", "0", "0x0", "0000", "0000_0000"}
+)
+
+
+def _has_nonzero_mc_error(code: str | None) -> bool:
+    if code is None:
+        return False
+    return code.strip().lower() not in _ZERO_MC_ERROR_TOKENS
+
+
+def _has_live_hms_critical(telemetry: PrinterTelemetrySnapshot) -> bool:
+    if any(
+        a.severity in {Severity.CRITICAL, Severity.FAIL} or a.code in CLUMPING_HMS_CODES
+        for a in telemetry.hms_alerts
+    ):
+        return True
+    if (
+        telemetry.print_error_code is not None
+        and telemetry.print_error_code != USER_CANCEL_PRINT_ERROR_CODE
+    ):
+        return True
+    if _has_nonzero_mc_error(telemetry.mc_print_error_code):
+        return True
+    return telemetry.stage_code in FAULT_STAGE_CODES
+
+
+def _has_live_thermal_anomaly(
+    telemetry: PrinterTelemetrySnapshot,
+    watchdog_status: PrintMonitorStatus | None = None,
+) -> bool:
+    """Verify a live thermal fault strictly fail-closed (no transient heating/AMS-swap deltas).
+
+    Allows thermal pause ONLY on:
+    1. Thermistor sensor-rail fault (``< 5 °C`` or ``> 310 °C`` while targeting ``>= 170 °C``)
+    2. Live firmware thermal HMS fault (``0300_0100_0001_*`` / ``0300_0200_0001_*``)
+    3. Active unacknowledged ``PrintWatchdog`` sustained ``thermal_anomaly`` alert while
+       actively extruding (``stage_code == 0 and layer_num >= 1``)
+    """
+    if telemetry.nozzle_target_c >= 170.0 and (
+        telemetry.nozzle_temp_c < 5.0 or telemetry.nozzle_temp_c > 310.0
+    ):
+        return True
+    if any(
+        a.code.startswith(("0300_0100_0001_", "0300_0200_0001_")) for a in telemetry.hms_alerts
+    ):
+        return True
+    if telemetry.stage_code != 0 or telemetry.layer_num < 1:
+        return False
+    return bool(
+        watchdog_status is not None
+        and any(
+            e.category == "thermal_anomaly" and not e.acknowledged
+            for e in watchdog_status.active_alerts
+        )
+    )
+
+
+def _validate_evidence_image_frame(
+    raw_frame: str | Path,
+    *,
+    allowed_root: Path | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """Verify an evidence frame is contained in ``allowed_root``, readable, and a valid image.
+
+    Returns ``(sha256_digest, error_message, is_path_escape)``.
+    """
+    text = str(raw_frame).strip()
+    if not text:
+        return None, "Evidence frame path is empty", False
+    if "\x00" in text:
+        return None, "Evidence frame path contains NUL byte", True
+    candidate = Path(text)
+    if allowed_root is not None:
+        root_real = Path(os.path.realpath(allowed_root))
+        if not candidate.is_absolute():
+            candidate = root_real / candidate
+        resolved = Path(os.path.realpath(candidate))
+        if not resolved.is_relative_to(root_real):
+            return None, f"Evidence frame escapes allowed project root: {text!r}", True
+    else:
+        resolved = Path(os.path.realpath(candidate))
+
+    if not resolved.exists():
+        return None, f"Evidence frame does not exist on disk: {text!r}", False
+    try:
+        st = resolved.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"Evidence frame is not a regular file: {text!r}", False
+        if st.st_size == 0 or st.st_size > _MAX_EVIDENCE_IMAGE_BYTES:
+            return None, f"Evidence frame size invalid ({st.st_size} bytes): {text!r}", False
+        raw_bytes = resolved.read_bytes()
+    except OSError as exc:
+        return None, f"Evidence frame unreadable ({exc}): {text!r}", False
+
+    # Strictly lazy Pillow import preserves cold-import purity for print_guard / base / mock_adapter
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            if img.format not in {"PNG", "JPEG", "WEBP"}:
+                return None, f"Unsupported evidence image format {img.format!r}: {text!r}", False
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None, f"Evidence image has non-positive dimensions: {text!r}", False
+            img.verify()
+        with Image.open(io.BytesIO(raw_bytes)) as img_load:
+            img_load.load()
+    except (
+        OSError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ):
+        return None, f"Evidence frame is corrupt or not a valid image: {text!r}", False
+
+    return sha256_bytes(raw_bytes), None, False
+
+
+def verify_pause_print(
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    reason: str = "",
+    evidence_frames: Sequence[str | Path] | None = None,
+    evidence_kind: str | None = None,
+    human_requested: bool = False,
+    allowed_root: Path | None = None,
+    watchdog_status: PrintMonitorStatus | None = None,
+) -> tuple[SafetyGateResult, str | None, list[str]]:
+    """Fail-closed gate for ``pause_print`` returning ``(gate, error_code, verified_digests)``.
+
+    Rules:
+    - Printer MUST be ``online`` and ``state == RUNNING``.
+    - ``human_requested=True`` is allowed while ``RUNNING``.
+    - ``evidence_kind="hms_critical"`` / ``"thermal"`` MUST match live telemetry (anti-spoof).
+    - Visual / unspecified autonomous pauses REQUIRE ``>= 2`` distinct readable image files on
+      disk with unique SHA-256 digests (0 or 1 frame rejected with
+      ``error_code="insufficient_visual_evidence"``).
+    """
+    _ = reason
+    if not telemetry.online:
+        return (
+            SafetyGateResult(allowed=False, reasons=["Printer is offline; cannot pause print"]),
+            "printer_offline",
+            [],
+        )
+    if telemetry.state is not PrinterRunState.RUNNING:
+        return (
+            SafetyGateResult(
+                allowed=False,
+                reasons=[
+                    f"Printer state is {telemetry.state.value}; pause_print requires RUNNING"
+                ],
+            ),
+            "printer_not_running",
+            [],
+        )
+
+    if human_requested is True:
+        return SafetyGateResult(allowed=True), None, []
+
+    kind = (evidence_kind or "").strip().lower()
+    if kind in {"hms_critical", "hms"}:
+        if _has_live_hms_critical(telemetry):
+            return SafetyGateResult(allowed=True), None, []
+        return (
+            SafetyGateResult(
+                allowed=False,
+                reasons=[
+                    "FAIL-CLOSED: Claimed hms_critical pause has no matching critical HMS, "
+                    "clumping alert, print_error, or fault stage in live telemetry."
+                ],
+            ),
+            "unverified_hms_claim",
+            [],
+        )
+
+    if kind == "thermal":
+        if _has_live_thermal_anomaly(telemetry, watchdog_status):
+            return SafetyGateResult(allowed=True), None, []
+        return (
+            SafetyGateResult(
+                allowed=False,
+                reasons=[
+                    "FAIL-CLOSED: Claimed thermal pause has no matching sustained thermal "
+                    "anomaly (stage 0, layer >= 1), sensor-rail fault, or thermal HMS alert."
+                ],
+            ),
+            "unverified_thermal_claim",
+            [],
+        )
+
+    if kind == "visual" or evidence_frames is not None:
+        frames = list(evidence_frames) if evidence_frames is not None else []
+        unique_digests: list[str] = []
+        seen_digests: set[str] = set()
+        frame_errors: list[str] = []
+        escape_errors: list[str] = []
+        for frame in frames:
+            digest, err, is_escape = _validate_evidence_image_frame(
+                frame, allowed_root=allowed_root
+            )
+            if is_escape and err is not None:
+                escape_errors.append(err)
+            elif err is not None:
+                frame_errors.append(err)
+            elif digest is not None and digest not in seen_digests:
+                seen_digests.add(digest)
+                unique_digests.append(digest)
+
+        # Fail closed IMMEDIATELY on any path traversal / escape attempt, even if other frames valid
+        if escape_errors:
+            return (
+                SafetyGateResult(
+                    allowed=False,
+                    reasons=[
+                        "FAIL-CLOSED: Path traversal or out-of-root evidence frame rejected.",
+                        *escape_errors,
+                    ],
+                ),
+                "evidence_path_escape",
+                [],
+            )
+
+        if len(unique_digests) >= 2:
+            return SafetyGateResult(allowed=True, warnings=frame_errors), None, unique_digests
+
+        reasons = [
+            f"FAIL-CLOSED: Visual pause requires >= 2 distinct existing readable image frames "
+            f"(unique SHA-256 digests); got {len(unique_digests)}."
+        ]
+        reasons.extend(frame_errors)
+        return (
+            SafetyGateResult(allowed=False, reasons=reasons),
+            "insufficient_visual_evidence",
+            unique_digests,
+        )
+
+    # Unspecified autonomous pause (no frames, no explicit kind, human_requested=False)
+    if _has_live_hms_critical(telemetry) or _has_live_thermal_anomaly(telemetry, watchdog_status):
+        return SafetyGateResult(allowed=True), None, []
+
+    return (
+        SafetyGateResult(
+            allowed=False,
+            reasons=[
+                "FAIL-CLOSED: Autonomous pause_print requires >= 2 distinct visual evidence "
+                "frames, a verified live critical HMS/thermal fault, or human_requested=True."
+            ],
+        ),
+        "insufficient_visual_evidence",
+        [],
+    )
+
+
+def verify_resume_print(
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    human_issue_resolved_confirmed: bool = False,
+) -> SafetyGateResult:
+    """Fail-closed human-only gate for ``app_resume_print``."""
+    reasons: list[str] = []
+    if human_issue_resolved_confirmed is not True:
+        reasons.append(
+            "HARD BLOCK: Resuming print requires explicit human confirmation "
+            "(human_issue_resolved_confirmed=True) that the issue is physically resolved."
+        )
+    if not telemetry.online:
+        reasons.append("Printer is offline; cannot resume print.")
+    if telemetry.state is not PrinterRunState.PAUSE:
+        reasons.append(
+            f"Printer state is {telemetry.state.value}; app_resume_print requires PAUSE."
+        )
+    critical_hms = [
+        a for a in telemetry.hms_alerts if a.severity in {Severity.CRITICAL, Severity.FAIL}
+    ]
+    if critical_hms:
+        reasons.append(
+            "HARD BLOCK: Active critical HMS alert(s) prevent resume: "
+            + ", ".join(a.code for a in critical_hms)
+        )
+    clumping_hms = [a for a in telemetry.hms_alerts if a.code in CLUMPING_HMS_CODES]
+    if clumping_hms:
+        reasons.append(
+            "HARD BLOCK: Active hotend clumping/clog HMS alert(s) prevent resume: "
+            + ", ".join(a.code for a in clumping_hms)
+        )
+    if (
+        telemetry.print_error_code is not None
+        and telemetry.print_error_code != USER_CANCEL_PRINT_ERROR_CODE
+    ):
+        reasons.append(
+            f"HARD BLOCK: Active print error {telemetry.print_error_code} prevents resume."
+        )
+    if _has_nonzero_mc_error(telemetry.mc_print_error_code):
+        reasons.append(
+            f"HARD BLOCK: Active motion-controller error {telemetry.mc_print_error_code} "
+            "prevents resume."
+        )
+    if telemetry.stage_code in _RESUME_BLOCKING_FAULT_STAGES:
+        reasons.append(
+            f"HARD BLOCK: Active hardware fault stage ({telemetry.stage_code}: "
+            f"{telemetry.stage_label or 'fault'}) prevents resume."
+        )
+    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons)
+
+
+def verify_stop_print(
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    confirm_cancel: bool = False,
+) -> SafetyGateResult:
+    """Fail-closed human-only gate for ``app_stop_print`` (destructive print cancellation)."""
+    reasons: list[str] = []
+    if confirm_cancel is not True:
+        reasons.append(
+            "HARD BLOCK: Stopping/cancelling a print requires confirm_cancel=True."
+        )
+    if not telemetry.online:
+        reasons.append("Printer is offline; cannot stop print.")
+    if telemetry.state not in {
+        PrinterRunState.PREPARE,
+        PrinterRunState.RUNNING,
+        PrinterRunState.PAUSE,
+    }:
+        reasons.append(
+            f"Printer state is {telemetry.state.value}; app_stop_print requires "
+            "PREPARE, RUNNING, or PAUSE."
+        )
+    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons)
+
+
+def verify_skip_objects(
+    telemetry: PrinterTelemetrySnapshot,
+    plate_objects: Sequence[PlateObjectInfo],
+    label_object_enabled: bool,
+    object_ids: Sequence[int],
+    *,
+    human_skip_confirmed: bool = False,
+    already_skipped_ids: Sequence[int] = (),
+) -> tuple[SafetyGateResult, list[int]]:
+    """Fail-closed human-only gate for ``app_skip_objects`` returning ``(gate, cumulative_ids)``."""
+    reasons: list[str] = []
+    if human_skip_confirmed is not True:
+        reasons.append(
+            "HARD BLOCK: Skipping plate objects requires explicit human confirmation "
+            "(human_skip_confirmed=True)."
+        )
+    if not telemetry.online:
+        reasons.append("Printer is offline; cannot skip objects.")
+    if telemetry.state not in {PrinterRunState.RUNNING, PrinterRunState.PAUSE}:
+        reasons.append(
+            f"Printer state is {telemetry.state.value}; app_skip_objects requires RUNNING or PAUSE."
+        )
+    if not label_object_enabled:
+        reasons.append(
+            "HARD BLOCK: label_object_enabled is False in slice_info.config; "
+            "firmware skip_objects is unavailable for this plate."
+        )
+    if len(plate_objects) < 2:
+        reasons.append(
+            f"HARD BLOCK: Plate has {len(plate_objects)} sliced object(s); "
+            "skip_objects requires >= 2 objects (use app_stop_print to cancel a single-part job)."
+        )
+    elif len(plate_objects) > _MAX_SKIPPABLE_OBJECTS:
+        reasons.append(
+            f"HARD BLOCK: Plate has {len(plate_objects)} objects (> {_MAX_SKIPPABLE_OBJECTS} "
+            "Bambu firmware skip_objects limit)."
+        )
+
+    valid_catalog_ids = {obj.identify_id for obj in plate_objects}
+    requested: list[int] = []
+    if not object_ids:
+        reasons.append("object_ids must contain at least one identify_id to skip.")
+    else:
+        for raw_id in object_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+                reasons.append(f"Invalid object identify_id {raw_id!r}; expected non-negative int.")
+            elif raw_id not in valid_catalog_ids:
+                reasons.append(
+                    f"Object identify_id {raw_id} not found in slice_info.config plate_objects "
+                    f"(valid IDs: {sorted(valid_catalog_ids)})."
+                )
+            else:
+                requested.append(raw_id)
+
+    pre_skipped = (
+        set(telemetry.skipped_object_ids)
+        | {
+            raw_id
+            for raw_id in already_skipped_ids
+            if not isinstance(raw_id, bool) and isinstance(raw_id, int) and raw_id >= 0
+        }
+        | {obj.identify_id for obj in plate_objects if obj.skipped}
+    )
+    cumulative = sorted(pre_skipped | set(requested))
+    if valid_catalog_ids and requested:
+        remaining = valid_catalog_ids - set(cumulative)
+        if not remaining:
+            reasons.append(
+                "HARD BLOCK: Cannot skip all remaining objects on the plate; "
+                "use app_stop_print(confirm_cancel=True) to cancel the print job instead."
+            )
+
+    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons), cumulative
+
+
 __all__ = [
     "PrintGuardError",
     "build_air_quality_advisory",
     "stage_ams_dry",
     "stage_print_job",
     "validate_ams_drying",
+    "verify_pause_print",
     "verify_print_execution",
+    "verify_resume_print",
+    "verify_skip_objects",
+    "verify_stop_print",
 ]

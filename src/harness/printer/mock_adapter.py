@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -22,6 +23,11 @@ from harness.contracts import (
     utc_now,
 )
 from harness.printer.base import PrinterAdapter
+from harness.printer.telemetry import (
+    USER_CANCEL_PRINT_ERROR_CODE,
+    decode_print_error,
+    get_stage_label,
+)
 
 _MOCK_DEFAULT_REMAIN_PCT: Final[dict[int, int]] = {
     1: 85,
@@ -101,7 +107,9 @@ class MockP2SAdapter(PrinterAdapter):
         self._connected = online
         self._files: dict[str, bytes] = {}
         self._command_log: list[dict[str, Any]] = []
+        self._snapshot_counter = 0
         effective_state = PrinterRunState.OFFLINE if not online else state
+        initial_stage = 0 if effective_state is PrinterRunState.RUNNING else -1
         self._telemetry = PrinterTelemetrySnapshot(
             captured_at=utc_now(),
             mode=PrinterConnectionMode.MOCK,
@@ -124,6 +132,16 @@ class MockP2SAdapter(PrinterAdapter):
             ams_trays=list(ams_trays) if ams_trays is not None else default_p2s_ams_trays(),
             hms_alerts=[],
             has_external_24v_adapter=has_external_24v_adapter,
+            stage_code=initial_stage,
+            stage_label=get_stage_label(initial_stage),
+            speed_level=2,
+            active_ams_tray=0,
+            xcam_enabled=True,
+            xcam_spaghetti_detector=True,
+            xcam_first_layer_inspector=True,
+            xcam_buildplate_marker_detector=True,
+            xcam_print_halt=False,
+            xcam_halt_sensitivity="medium",
         )
 
     def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
@@ -146,6 +164,8 @@ class MockP2SAdapter(PrinterAdapter):
             self._telemetry = self._telemetry.model_copy(
                 update={"online": True, "state": new_state, "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def disconnect(self) -> None:
         with self._lock:
@@ -157,16 +177,112 @@ class MockP2SAdapter(PrinterAdapter):
                     "captured_at": utc_now(),
                 }
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def get_telemetry(self) -> PrinterTelemetrySnapshot:
         with self._lock:
             return self._telemetry.model_copy(update={"captured_at": utc_now()})
 
+    def emit_telemetry(self) -> PrinterTelemetrySnapshot:
+        """Force-dispatch the current telemetry snapshot to all subscribed listeners."""
+        snap = self.get_telemetry()
+        self._notify_telemetry_listeners(snap)
+        return snap
+
     def set_state(self, state: PrinterRunState) -> None:
         with self._lock:
-            self._telemetry = self._telemetry.model_copy(
-                update={"state": state, "captured_at": utc_now()}
+            updates: dict[str, Any] = {"state": state, "captured_at": utc_now()}
+            if state is PrinterRunState.RUNNING and self._telemetry.stage_code in {None, -1, 255}:
+                updates["stage_code"] = 0
+                updates["stage_label"] = get_stage_label(0)
+            elif state is PrinterRunState.IDLE:
+                updates["stage_code"] = -1
+                updates["stage_label"] = get_stage_label(-1)
+            self._telemetry = self._telemetry.model_copy(update=updates)
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+
+    def set_stage(
+        self,
+        stage_code: int | None,
+        stage_label: str | None = None,
+    ) -> PrinterTelemetrySnapshot:
+        """Simulate Bambu MQTT ``stg_cur`` stage transition and notify listeners."""
+        with self._lock:
+            resolved_label = (
+                stage_label if stage_label is not None else get_stage_label(stage_code)
             )
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "stage_code": stage_code,
+                    "stage_label": resolved_label,
+                    "captured_at": utc_now(),
+                }
+            )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
+
+    def set_print_error(
+        self,
+        print_error_code: str | int | None,
+        *,
+        mc_print_error_code: str | None = None,
+    ) -> PrinterTelemetrySnapshot:
+        """Simulate Bambu MQTT ``print_error`` / ``mc_print_error_code`` and notify listeners."""
+        canonical, _ = decode_print_error(print_error_code)
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "print_error_code": canonical,
+                    "mc_print_error_code": mc_print_error_code,
+                    "captured_at": utc_now(),
+                }
+            )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
+
+    def set_speed_level(self, speed_level: int | None) -> PrinterTelemetrySnapshot:
+        """Simulate Bambu MQTT ``spd_lvl`` (1..4) and notify listeners."""
+        with self._lock:
+            self._telemetry = self._telemetry.model_copy(
+                update={"speed_level": speed_level, "captured_at": utc_now()}
+            )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
+
+    def set_xcam(
+        self,
+        *,
+        enabled: bool | None = None,
+        spaghetti_detector: bool | None = None,
+        first_layer_inspector: bool | None = None,
+        buildplate_marker_detector: bool | None = None,
+        print_halt: bool | None = None,
+        halt_sensitivity: str | None = None,
+    ) -> PrinterTelemetrySnapshot:
+        """Simulate P2S onboard NPU ``xcam`` settings and notify listeners."""
+        with self._lock:
+            updates: dict[str, Any] = {"captured_at": utc_now()}
+            if enabled is not None:
+                updates["xcam_enabled"] = enabled
+            if spaghetti_detector is not None:
+                updates["xcam_spaghetti_detector"] = spaghetti_detector
+            if first_layer_inspector is not None:
+                updates["xcam_first_layer_inspector"] = first_layer_inspector
+            if buildplate_marker_detector is not None:
+                updates["xcam_buildplate_marker_detector"] = buildplate_marker_detector
+            if print_halt is not None:
+                updates["xcam_print_halt"] = print_halt
+            if halt_sensitivity is not None:
+                updates["xcam_halt_sensitivity"] = halt_sensitivity
+            self._telemetry = self._telemetry.model_copy(update=updates)
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
 
     def set_temperatures(
         self,
@@ -175,41 +291,54 @@ class MockP2SAdapter(PrinterAdapter):
         bed_temp_c: float,
         nozzle_target_c: float = 0.0,
         bed_target_c: float = 0.0,
-    ) -> None:
+        chamber_temp_c: float | None = None,
+    ) -> PrinterTelemetrySnapshot:
         with self._lock:
-            self._telemetry = self._telemetry.model_copy(
-                update={
-                    "nozzle_temp_c": nozzle_temp_c,
-                    "bed_temp_c": bed_temp_c,
-                    "nozzle_target_c": nozzle_target_c,
-                    "bed_target_c": bed_target_c,
-                    "captured_at": utc_now(),
-                }
-            )
+            updates: dict[str, Any] = {
+                "nozzle_temp_c": nozzle_temp_c,
+                "bed_temp_c": bed_temp_c,
+                "nozzle_target_c": nozzle_target_c,
+                "bed_target_c": bed_target_c,
+                "captured_at": utc_now(),
+            }
+            if chamber_temp_c is not None:
+                updates["chamber_temp_c"] = chamber_temp_c
+            self._telemetry = self._telemetry.model_copy(update=updates)
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
 
     def set_nozzle_diameter(self, diameter_mm: float | None) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"nozzle_diameter_mm": diameter_mm, "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def set_plate_type(self, plate_type: str | None) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"plate_type": plate_type, "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def set_external_24v_adapter(self, installed: bool) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"has_external_24v_adapter": installed, "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def set_ams_trays(self, trays: list[AmsTrayInfo]) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"ams_trays": list(trays), "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def remove_pla_spools(self) -> None:
         """Simulate physically removing all low-temp meltable spools from the AMS 2 Pro."""
@@ -232,6 +361,8 @@ class MockP2SAdapter(PrinterAdapter):
             self._telemetry = self._telemetry.model_copy(
                 update={"ams_trays": updated, "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def add_hms_alert(self, alert: HmsAlert) -> None:
         with self._lock:
@@ -241,25 +372,62 @@ class MockP2SAdapter(PrinterAdapter):
                     "captured_at": utc_now(),
                 }
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def clear_hms_alerts(self) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"hms_alerts": [], "captured_at": utc_now()}
             )
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
 
     def advance_print_progress(self, progress_pct: int, layer_num: int) -> None:
+        self.advance_print(progress_pct=progress_pct, layer_num=layer_num)
+
+    def advance_print(
+        self,
+        *,
+        progress_pct: int | None = None,
+        layer_num: int | None = None,
+        total_layer_num: int | None = None,
+        remaining_time_min: int | None = None,
+        stage_code: int | None = None,
+        state: PrinterRunState | None = None,
+    ) -> PrinterTelemetrySnapshot:
+        """Advance simulated print progress/layers/stage and notify listeners."""
         with self._lock:
-            clamped = min(100, max(0, progress_pct))
-            new_state = PrinterRunState.FINISH if clamped == 100 else self._telemetry.state
-            self._telemetry = self._telemetry.model_copy(
-                update={
-                    "progress_pct": clamped,
-                    "layer_num": max(0, layer_num),
-                    "state": new_state,
-                    "captured_at": utc_now(),
-                }
+            clamped_pct = (
+                min(100, max(0, progress_pct))
+                if progress_pct is not None
+                else self._telemetry.progress_pct
             )
+            new_layer = max(0, layer_num) if layer_num is not None else self._telemetry.layer_num
+            new_state = state
+            if new_state is None:
+                new_state = (
+                    PrinterRunState.FINISH if clamped_pct == 100 else self._telemetry.state
+                )
+            new_stage = stage_code if stage_code is not None else self._telemetry.stage_code
+            if new_state is PrinterRunState.FINISH and stage_code is None:
+                new_stage = -1
+            updates: dict[str, Any] = {
+                "progress_pct": clamped_pct,
+                "layer_num": new_layer,
+                "state": new_state,
+                "stage_code": new_stage,
+                "stage_label": get_stage_label(new_stage),
+                "captured_at": utc_now(),
+            }
+            if total_layer_num is not None:
+                updates["total_layer_num"] = max(0, total_layer_num)
+            if remaining_time_min is not None:
+                updates["remaining_time_min"] = max(0, remaining_time_min)
+            self._telemetry = self._telemetry.model_copy(update=updates)
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return snap
 
     def list_files(self, remote_dir: str | None = None) -> list[str]:
         _ = remote_dir
@@ -322,6 +490,11 @@ class MockP2SAdapter(PrinterAdapter):
                 "layer_num": 1,
                 "total_layer_num": max(1, staged_ticket.estimated_time_s // 20),
                 "remaining_time_min": max(1, staged_ticket.estimated_time_s // 60),
+                "stage_code": 0,
+                "stage_label": get_stage_label(0),
+                "print_error_code": None,
+                "mc_print_error_code": None,
+                "skipped_object_ids": [],
                 "captured_at": utc_now(),
             }
         )
@@ -341,10 +514,82 @@ class MockP2SAdapter(PrinterAdapter):
             if self._telemetry.state not in {PrinterRunState.RUNNING, PrinterRunState.PREPARE}:
                 return False
             self._telemetry = self._telemetry.model_copy(
-                update={"state": PrinterRunState.PAUSE, "captured_at": utc_now()}
+                update={
+                    "state": PrinterRunState.PAUSE,
+                    "stage_code": 16,
+                    "stage_label": get_stage_label(16),
+                    "captured_at": utc_now(),
+                }
             )
             self._command_log.append({"action": "pause_print"})
-            return True
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return True
+
+    def resume_print(self) -> bool:
+        with self._lock:
+            if not self._telemetry.online or self._telemetry.state is not PrinterRunState.PAUSE:
+                return False
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "state": PrinterRunState.RUNNING,
+                    "stage_code": 0,
+                    "stage_label": get_stage_label(0),
+                    "captured_at": utc_now(),
+                }
+            )
+            self._command_log.append({"action": "resume_print"})
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return True
+
+    def stop_print(self) -> bool:
+        with self._lock:
+            if not self._telemetry.online or self._telemetry.state not in {
+                PrinterRunState.PREPARE,
+                PrinterRunState.RUNNING,
+                PrinterRunState.PAUSE,
+            }:
+                return False
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "state": PrinterRunState.FAILED,
+                    "print_error_code": USER_CANCEL_PRINT_ERROR_CODE,
+                    "stage_code": -1,
+                    "stage_label": get_stage_label(-1),
+                    "captured_at": utc_now(),
+                }
+            )
+            self._command_log.append({"action": "stop_print"})
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return True
+
+    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+        clean_ids: list[int] = []
+        for raw_id in obj_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+                raise ValueError(f"Invalid skip_objects identify_id: {raw_id!r}")
+            clean_ids.append(raw_id)
+        if not clean_ids:
+            return False
+        with self._lock:
+            if not self._telemetry.online or self._telemetry.state not in {
+                PrinterRunState.RUNNING,
+                PrinterRunState.PAUSE,
+            }:
+                return False
+            cumulative = sorted(set(self._telemetry.skipped_object_ids) | set(clean_ids))
+            self._telemetry = self._telemetry.model_copy(
+                update={
+                    "skipped_object_ids": cumulative,
+                    "captured_at": utc_now(),
+                }
+            )
+            self._command_log.append({"action": "skip_objects", "obj_list": cumulative})
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return True
 
     def _on_start_ams_drying_blocked(
         self,
@@ -405,7 +650,9 @@ class MockP2SAdapter(PrinterAdapter):
                 update={"chamber_light_on": on, "captured_at": utc_now()}
             )
             self._command_log.append({"action": "set_chamber_light", "on": on})
-            return True
+            snap = self._telemetry
+        self._notify_telemetry_listeners(snap)
+        return True
 
     def capture_bed_snapshot(self, output_path: Path) -> Path:
         # Lazy Pillow import keeps mock_adapter/p2s_adapter free of eager PIL load
@@ -413,6 +660,9 @@ class MockP2SAdapter(PrinterAdapter):
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
         snap = self.get_telemetry()
+        with self._lock:
+            self._snapshot_counter += 1
+            frame_seq = self._snapshot_counter
 
         img = Image.new("RGB", (640, 360), color=(15, 17, 23))
         draw = ImageDraw.Draw(img)
@@ -421,7 +671,8 @@ class MockP2SAdapter(PrinterAdapter):
         draw.rectangle([120, 260, 155, 300], fill=(120, 36, 36), outline=(220, 38, 38), width=2)
         draw.text(
             (20, 16),
-            f"MOCK P2S BED SNAPSHOT | STATE: {snap.state.value}",
+            f"MOCK P2S BED SNAPSHOT | STATE: {snap.state.value} | "
+            f"L{snap.layer_num} ({snap.progress_pct}%) #{frame_seq}",
             fill=(240, 244, 248),
         )
         nozzle_label = (

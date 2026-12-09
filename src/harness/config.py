@@ -218,6 +218,7 @@ class PrintFiles:
     STAGED_JSON: Final[str] = "staged.json"
     STAGED_AMS_DRY: Final[str] = STAGED_AMS_DRY_FILENAME
     TELEMETRY_JSON: Final[str] = "telemetry.json"
+    SNAPSHOTS_DIR: Final[str] = "snapshots"
     POSTMORTEM_DIR: Final[str] = "postmortem"
 
 

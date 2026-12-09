@@ -208,11 +208,43 @@ def _cad_audit_hook(event: str, args: tuple[Any, ...]) -> None:
     _enforce_cad_audit_event(event, args, _ALLOWED_ROOTS)
 
 
+def _is_brep_candidate(val: Any) -> bool:
+    """Return True if ``val`` is a ``build123d.Shape`` or non-empty sequence thereof."""
+    if val is None:
+        return False
+    if hasattr(val, "wrapped"):
+        return True
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        items = list(val)
+        return bool(items) and all(hasattr(item, "wrapped") for item in items)
+    return False
+
+
+def _is_mesh_item(item: Any) -> bool:
+    """Return True if ``item`` is a ``manifold3d.Manifold`` or ``trimesh.Trimesh``."""
+    mod = getattr(type(item), "__module__", "")
+    name = type(item).__name__
+    return (mod.startswith("manifold3d") and name == "Manifold") or (
+        mod.startswith("trimesh") and name == "Trimesh"
+    )
+
+
+def _is_mesh_candidate(val: Any) -> bool:
+    """Return True if ``val`` is a mesh/manifold or non-empty sequence thereof."""
+    if val is None:
+        return False
+    if _is_mesh_item(val):
+        return True
+    if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+        items = list(val)
+        return bool(items) and all(_is_mesh_item(item) for item in items)
+    return False
+
+
 def run_worker() -> int:
-    """Execute ``HARNESS_MODEL_PY`` inside the runtime sandbox and export CAD artifacts."""
+    """Execute ``HARNESS_MODEL_PY`` inside the runtime sandbox and export CAD/mesh artifacts."""
     global _ALLOWED_ROOTS
 
-    from harness.cad_lib.export import export_iteration_artifacts
     from harness.config import IterationFiles
 
     iter_dir = Path(os.environ["HARNESS_ITER_DIR"]).resolve()
@@ -251,8 +283,9 @@ def run_worker() -> int:
     has_3mf = (iter_dir / IterationFiles.MODEL_3MF).is_file()
     has_glb = (iter_dir / IterationFiles.PREVIEW_GLB).is_file()
     has_step = (iter_dir / IterationFiles.MODEL_STEP).is_file()
+    has_stl = (iter_dir / IterationFiles.MODEL_STL).is_file()
 
-    if not (has_3mf and has_glb and has_step):
+    if not (has_3mf and has_glb and (has_step or has_stl)):
         candidate: Any = None
         for fn_name in ("build_part", "build", "create_part"):
             fn = ns.get(fn_name)
@@ -265,30 +298,56 @@ def run_worker() -> int:
         if candidate is None:
             for var_name in ("PART", "RESULT", "MODEL", "part", "result", "model"):
                 val = ns.get(var_name)
-                if val is not None and hasattr(val, "wrapped"):
+                if _is_brep_candidate(val) or _is_mesh_candidate(val):
                     candidate = val
                     break
         if candidate is None:
             raise RuntimeError(
-                "CAD script neither wrote model.step/model.3mf/preview.glb nor defined "
-                "build_part()/build()/part"
+                "CAD script neither wrote model.step/model.stl + model.3mf + preview.glb "
+                "nor defined build_part()/build()/part"
             )
-        res = export_iteration_artifacts(
-            candidate,
-            iter_dir,
-            material=material,
-            part_materials=part_materials,
-            part_slots=part_slots,
-        )
-        summary = {
-            "bbox_mm": list(res.bbox_mm),
-            "solid_count": res.solid_count,
-            "triangle_count": res.triangle_count,
-            "step_sha256": res.step_sha256,
-            "stl_sha256": res.stl_sha256,
-            "threemf_sha256": res.threemf_sha256,
-            "glb_sha256": res.glb_sha256,
-        }
+
+        if _is_mesh_candidate(candidate):
+            from harness.mesh.export import export_mesh_iteration_artifacts
+
+            mesh_res = export_mesh_iteration_artifacts(
+                candidate,
+                iter_dir,
+                material=material,
+                part_materials=part_materials,
+                part_slots=part_slots,
+                source_format="hybrid_mesh",
+            )
+            summary: dict[str, Any] = {
+                "bbox_mm": list(mesh_res.bbox_mm),
+                "solid_count": mesh_res.solid_count,
+                "triangle_count": mesh_res.triangle_count,
+                "step_sha256": None,
+                "stl_sha256": mesh_res.stl_sha256,
+                "threemf_sha256": mesh_res.threemf_sha256,
+                "glb_sha256": mesh_res.glb_sha256,
+                "is_watertight": mesh_res.is_watertight,
+                "is_manifold": mesh_res.is_manifold,
+            }
+        else:
+            from harness.cad_lib.export import export_iteration_artifacts
+
+            brep_res = export_iteration_artifacts(
+                candidate,
+                iter_dir,
+                material=material,
+                part_materials=part_materials,
+                part_slots=part_slots,
+            )
+            summary = {
+                "bbox_mm": list(brep_res.bbox_mm),
+                "solid_count": brep_res.solid_count,
+                "triangle_count": brep_res.triangle_count,
+                "step_sha256": brep_res.step_sha256,
+                "stl_sha256": brep_res.stl_sha256,
+                "threemf_sha256": brep_res.threemf_sha256,
+                "glb_sha256": brep_res.glb_sha256,
+            }
         print(json.dumps(summary))
 
     return 0

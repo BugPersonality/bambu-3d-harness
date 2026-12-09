@@ -266,18 +266,35 @@ def test_update_project_state_enforces_lock_immutability_and_no_unlock_symbol(
 @pytest.mark.parametrize(
     "module_name",
     [
+        "harness.contracts",
         "harness.cad_lib.profiles",
         "harness.validators.instruction_qa",
+        "harness.printer.telemetry",
+        "harness.topopt",
+        "harness.topopt.spec",
         "harness.validators.slicer_qa",
         "harness.guards.print_guard",
         "harness.asset_server",
     ],
 )
 def test_lazy_imports_avoid_occt_build123d_trimesh(module_name: str) -> None:
-    """Lightweight modules must not eagerly pull in OCP, build123d, or trimesh."""
+    """Lightweight modules must not eagerly pull in heavy CAD/TopOpt/CV dependencies."""
+    strict_zero_pil_scipy = module_name in {
+        "harness.contracts",
+        "harness.cad_lib.profiles",
+        "harness.validators.instruction_qa",
+        "harness.printer.telemetry",
+        "harness.topopt",
+        "harness.topopt.spec",
+    }
+    forbidden = (
+        "('OCP', 'build123d', 'trimesh', 'PIL', 'pyamg', 'mcubes', 'scipy', 'onnxruntime')"
+        if strict_zero_pil_scipy
+        else "('OCP', 'build123d', 'trimesh', 'pyamg', 'mcubes', 'onnxruntime')"
+    )
     code = (
         f"import {module_name}, sys; "
-        "heavy = [m for m in ('OCP', 'build123d', 'trimesh') if m in sys.modules]; "
+        f"heavy = [m for m in {forbidden} if m in sys.modules]; "
         "assert not heavy, f'Unexpected eager heavy imports: {heavy}'"
     )
     proc = subprocess.run(

@@ -317,7 +317,9 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
         monkeypatch.setattr(
             srv.adapter, "pause_print", lambda: (_ for _ in ()).throw(RuntimeError("MQTT down"))
         )
-        r_pause_err = tools_printer.handle_pause_print(srv, project_id=pid)
+        r_pause_err = tools_printer.handle_pause_print(
+            srv, project_id=pid, human_requested=True
+        )
         assert r_pause_err.isError and r_pause_err.structuredContent is not None
         assert r_pause_err.structuredContent["error"] == "printer_adapter_error"
 

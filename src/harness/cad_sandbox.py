@@ -63,7 +63,7 @@ ALLOWED_CAD_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
     }
 )
 ALLOWED_HARNESS_CAD_SUBMODULES: Final[frozenset[str]] = frozenset(
-    {"cad_lib", "config", "contracts"}
+    {"cad_lib", "config", "contracts", "mesh"}
 )
 FORBIDDEN_CAD_CALL_NAMES: Final[frozenset[str]] = frozenset(
     {"eval", "exec", "__import__", "compile", "breakpoint"}

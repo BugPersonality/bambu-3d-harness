@@ -9,7 +9,10 @@
 from __future__ import annotations
 
 import contextlib
+import logging
+import threading
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import final
 
@@ -29,9 +32,50 @@ from harness.guards.print_guard import (
     verify_print_execution,
 )
 
+logger = logging.getLogger(__name__)
+TelemetryListener = Callable[[PrinterTelemetrySnapshot], None]
+_LISTENER_INIT_LOCK = threading.Lock()
+
 
 class PrinterAdapter(ABC):
     """Abstract interface for Bambu Lab P2S + AMS 2 Pro telemetry and safety-gated actuation."""
+
+    _telemetry_listeners_lock: threading.Lock
+    _telemetry_listeners: list[TelemetryListener]
+
+    def _ensure_listener_registry(self) -> tuple[threading.Lock, list[TelemetryListener]]:
+        """Lazily init thread-safe telemetry listener registry (safe without super().__init__)."""
+        if not hasattr(self, "_telemetry_listeners_lock"):
+            with _LISTENER_INIT_LOCK:
+                if not hasattr(self, "_telemetry_listeners_lock"):
+                    self._telemetry_listeners_lock = threading.Lock()
+                    self._telemetry_listeners = []
+        return self._telemetry_listeners_lock, self._telemetry_listeners
+
+    def add_telemetry_listener(self, cb: TelemetryListener) -> None:
+        """Subscribe a callback invoked on telemetry updates (zero polling, zero LLM tokens)."""
+        lock, listeners = self._ensure_listener_registry()
+        with lock:
+            if cb not in listeners:
+                listeners.append(cb)
+
+    def remove_telemetry_listener(self, cb: TelemetryListener) -> None:
+        """Unsubscribe a previously registered telemetry callback (safe no-op if absent)."""
+        lock, listeners = self._ensure_listener_registry()
+        with lock:
+            if cb in listeners:
+                listeners.remove(cb)
+
+    def _notify_telemetry_listeners(self, snapshot: PrinterTelemetrySnapshot) -> None:
+        """Dispatch ``snapshot`` to all subscribed listeners outside the registry lock."""
+        lock, listeners = self._ensure_listener_registry()
+        with lock:
+            callbacks = list(listeners)
+        for cb in callbacks:
+            try:
+                cb(snapshot)
+            except Exception:
+                logger.exception("Telemetry listener raised an unhandled exception")
 
     @abstractmethod
     def connect(self) -> None:
@@ -131,6 +175,19 @@ class PrinterAdapter(ABC):
     @abstractmethod
     def pause_print(self) -> bool:
         """Pause the currently running print (safe reversible intervention)."""
+
+    def resume_print(self) -> bool:
+        """Resume a paused print job (human-only actuation gate enforced by MCP app tool)."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement resume_print()")
+
+    def stop_print(self) -> bool:
+        """Cancel/stop an active or paused print job (human-only actuation gate)."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement stop_print()")
+
+    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+        """Skip one or more sliced objects by ``identify_id`` (cumulative union)."""
+        _ = obj_ids
+        raise NotImplementedError(f"{type(self).__name__} does not implement skip_objects()")
 
     def _on_start_ams_drying_blocked(
         self,
@@ -236,4 +293,4 @@ class PrinterAdapter(ABC):
         """Capture a single bed camera frame to ``output_path``."""
 
 
-__all__ = ["PrinterAdapter"]
+__all__ = ["PrinterAdapter", "TelemetryListener"]

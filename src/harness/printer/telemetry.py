@@ -31,16 +31,126 @@ _HMS_MODULE_PREFIXES: Final[dict[str, str]] = {
 }
 
 _HMS_KNOWN_MESSAGES: Final[dict[str, str]] = {
-    "0300_0100_0001_0001": "Heatbed temperature abnormal / sensor fault",
+    # Heatbed fatal thermal (0300_0100_0001_*)
+    "0300_0100_0001_0001": "Heatbed temperature abnormal / heater short circuit",
+    "0300_0100_0001_0002": "Heatbed temperature sensor open circuit",
+    "0300_0100_0001_0003": "Heatbed over-temperature protection triggered",
+    "0300_0100_0001_0006": "Heatbed thermistor short circuit",
+    "0300_0100_0001_0007": "Heatbed thermistor open circuit",
+    "0300_0100_0001_0008": "Heatbed heating abnormality detected",
+    # Hotend/nozzle fatal thermal (0300_0200_0001_*)
     "0300_0200_0001_0001": "Nozzle temperature abnormal / thermal runaway protection",
+    "0300_0200_0001_0002": "Nozzle temperature sensor open circuit",
+    "0300_0200_0001_0003": "Nozzle over-temperature protection triggered",
+    "0300_0200_0001_0006": "Nozzle thermistor short circuit",
+    "0300_0200_0001_0007": "Nozzle thermistor open circuit",
+    "0300_0200_0001_0008": "Nozzle heating abnormality detected",
+    "0300_0200_0001_0009": "Hotend not properly seated or quick-swap latch open",
+    # Legacy onboard AI codes preserved for backward compatibility
     "0300_1200_0002_0001": "Onboard AI detected possible spaghetti or build plate defect",
     "0300_1300_0002_0001": "Onboard AI detected nozzle clumping or foreign object on bed",
+    # AP / Mainboard
     "0500_0300_0001_0002": "Mainboard to toolhead communication timeout",
-    "0700_2000_0002_0001": "AMS filament moisture / drying advised",
-    "0700_2000_0002_0002": "AMS filament runout detected",
+    # AMS 2 Pro slot, buffer, cutter & motor faults (0700_*)
+    "0700_0100_0001_0001": "AMS assist motor hardware fault",
+    "0700_0100_0002_0001": "AMS assist motor fault — inspect spool and PTFE path",
+    "0700_2000_0002_0001": "AMS Slot 1 filament has run out",
+    "0700_2000_0002_0002": "AMS Slot 1 is empty",
+    "0700_2000_0002_0003": "AMS Slot 1 filament broken inside AMS",
+    "0700_2000_0002_0004": "AMS Slot 1 filament broken inside toolhead",
+    "0700_2000_0002_0009": "AMS Slot 1 failed to extrude filament (clog or slip)",
+    "0700_4000_0002_0001": "AMS filament buffer signal lost",
+    "0700_4000_0002_0003": "AMS Hub communication abnormal",
+    "0700_4000_0002_0004": "AMS filament buffer spring or spool tangle abnormal",
+    "0700_4500_0002_0001": "Toolhead filament cutter sensor fault",
+    "0700_4500_0002_0003": "Toolhead filament cutter handle not released",
     "0700_8010_0001_0002": "AMS assist motor overloaded — check spool tangle or PTFE bend",
     "0700_8010_0002_0001": "AMS failed to pull back filament",
+    # XCAM / P2S NPU AI & Live View Camera (0C00_*)
     "0C00_0100_0002_0001": "Chamber camera / AI visibility low (verify chamber LED is ON)",
+    "0C00_0100_0002_0008": (
+        "Failed to get image from Live View Camera (onboard AI temporarily disabled)"
+    ),
+    "0C00_0300_0002_000C": "Build plate localization marker not detected (check plate alignment)",
+    "0C00_0300_0002_000E": "Onboard AI detected nozzle covered with clogged/clumped material",
+    "0C00_0300_0002_001C": "Onboard AI detected potential hotend clumping / blob",
+    "0C00_0300_0003_0008": "Onboard AI detected possible spaghetti defects (verify camera frame)",
+}
+
+PRINT_ERROR_KNOWN_MESSAGES: Final[dict[str, str]] = {
+    "0300_400C": "Printing was cancelled by user",
+    "0300_4015": "Nozzle clumping detection / nozzle offset calibration failed",
+    "0500_4003": "Print file parsing error (corrupt .gcode.3mf or eMMC transfer)",
+}
+
+USER_CANCEL_PRINT_ERROR_CODE: Final[str] = "0300_400C"
+SPAGHETTI_HMS_CODES: Final[frozenset[str]] = frozenset(
+    {"0C00_0300_0003_0008", "0300_1200_0002_0001"}
+)
+CLUMPING_HMS_CODES: Final[frozenset[str]] = frozenset(
+    {"0C00_0300_0002_001C", "0C00_0300_0002_000E", "0300_1300_0002_0001"}
+)
+CAMERA_DEGRADED_HMS_CODES: Final[frozenset[str]] = frozenset(
+    {"0C00_0100_0002_0008", "0C00_0100_0002_0001"}
+)
+PLATE_MARKER_HMS_CODES: Final[frozenset[str]] = frozenset({"0C00_0300_0002_000C"})
+
+CURRENT_STAGE_LABELS: Final[dict[int, str]] = {
+    -1: "Idle",
+    0: "Printing",
+    1: "Auto bed leveling",
+    2: "Preheating heatbed",
+    3: "Vibration compensation",
+    4: "Changing filament",
+    5: "M400 pause",
+    6: "Paused (filament runout)",
+    7: "Heating hotend",
+    8: "Calibrating extrusion",
+    9: "Scanning bed surface",
+    10: "Inspecting first layer",
+    11: "Identifying build plate",
+    12: "Calibrating Micro Lidar",
+    13: "Homing toolhead",
+    14: "Cleaning nozzle tip",
+    15: "Checking extruder temperature",
+    16: "Paused by user",
+    17: "Paused (front cover falling)",
+    18: "Calibrating Micro Lidar",
+    19: "Calibrating extrusion flow",
+    20: "Paused (nozzle temperature malfunction)",
+    21: "Paused (heatbed temperature malfunction)",
+    22: "Filament unloading",
+    23: "Paused (skipped step)",
+    24: "Filament loading",
+    25: "Calibrating motor noise",
+    26: "Paused (AMS lost)",
+    27: "Paused (low fan speed)",
+    28: "Paused (chamber temperature error)",
+    29: "Cooling chamber",
+    30: "Paused by G-code",
+    31: "Motor noise showoff",
+    32: "Paused (nozzle filament covered)",
+    33: "Paused (cutter error)",
+    34: "Paused (first layer error)",
+    35: "Paused (nozzle clog)",
+    49: "Preparing",
+    255: "Idle",
+}
+
+PREP_MASK_STAGE_CODES: Final[frozenset[int]] = frozenset(
+    {1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19, 22, 24, 25, 29, 31, 49}
+)
+USER_PAUSE_STAGE_CODES: Final[frozenset[int]] = frozenset({5, 16, 30})
+FAULT_STAGE_CODES: Final[frozenset[int]] = frozenset(
+    {6, 17, 20, 21, 23, 26, 27, 28, 32, 33, 34, 35}
+)
+
+_AMS_SLOT_FAULT_MESSAGES: Final[dict[str, str]] = {
+    "0001": "filament has run out",
+    "0002": "is empty",
+    "0003": "filament broken inside AMS",
+    "0004": "filament broken inside toolhead",
+    "0009": "failed to extrude filament (clog or slip)",
 }
 
 _URL_CREDS_RE: Final[re.Pattern[str]] = re.compile(
@@ -88,6 +198,65 @@ def redact_secrets(text: str, *, secrets: Sequence[str] = ()) -> str:
     return cleaned
 
 
+def get_stage_label(stage_code: int | None) -> str | None:
+    """Map Bambu MQTT ``stg_cur`` integer stage ID to a plain-language stage label."""
+    if stage_code is None:
+        return None
+    return CURRENT_STAGE_LABELS.get(stage_code, f"Stage {stage_code}")
+
+
+def decode_print_error(raw: Any) -> tuple[str | None, str | None]:
+    """Decode MQTT ``print_error`` (uint32 int or 8-hex string) to ``(XXXX_XXXX, message)``."""
+    if raw is None or isinstance(raw, bool):
+        return None, None
+    hex8: str | None = None
+    if isinstance(raw, int):
+        if raw == 0:
+            return None, None
+        hex8 = f"{raw & 0xFFFFFFFF:08X}"
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned or cleaned == "0":
+            return None, None
+        if cleaned.lower().startswith("0x"):
+            cleaned = cleaned[2:]
+        if cleaned.isdigit() and "_" not in raw and "-" not in raw:
+            val = int(cleaned)
+            if val == 0:
+                return None, None
+            hex8 = f"{val & 0xFFFFFFFF:08X}"
+        else:
+            stripped = re.sub(r"[^0-9a-fA-F]", "", cleaned).upper()
+            if not stripped or set(stripped) == {"0"}:
+                return None, None
+            if len(stripped) <= 8:
+                hex8 = stripped.zfill(8)
+    if hex8 is None:
+        return None, None
+    canonical = f"{hex8[0:4]}_{hex8[4:8]}"
+    msg = PRINT_ERROR_KNOWN_MESSAGES.get(canonical, f"Bambu print error {canonical}")
+    return canonical, msg
+
+
+def _decode_hms_pattern_message(g1: str, g2: str, g3: str, g4: str) -> str | None:
+    """Decode parameterized Bambu HMS code families (AMS slots, fatal thermal, motor)."""
+    if g1 in {"0700", "0701", "0702", "0703"} and g2 in {"2000", "2100", "2200", "2300"}:
+        ams_idx = int(g1[3])
+        slot_num = int(g2[1], 16) + 1
+        prefix = f"AMS Slot {slot_num}" if ams_idx == 0 else f"AMS {ams_idx + 1} Slot {slot_num}"
+        fault = _AMS_SLOT_FAULT_MESSAGES.get(g4)
+        if fault is not None:
+            return f"{prefix} {fault}"
+        return f"{prefix} filament fault ({g1}_{g2}_{g3}_{g4})"
+    if g1 in {"0700", "0701", "0702", "0703"} and g2 == "8010":
+        return "AMS assist motor overloaded — check spool tangle or PTFE bend"
+    if g1 == "0300" and g2 == "0100" and g3 == "0001":
+        return f"Heatbed fatal thermal/sensor fault ({g1}_{g2}_{g3}_{g4})"
+    if g1 == "0300" and g2 == "0200" and g3 == "0001":
+        return f"Nozzle/hotend fatal thermal/sensor fault ({g1}_{g2}_{g3}_{g4})"
+    return None
+
+
 def decode_hms_code(
     *,
     attr: int | None = None,
@@ -127,10 +296,11 @@ def decode_hms_code(
     else:
         severity = Severity.WARN
 
-    message = _HMS_KNOWN_MESSAGES.get(
-        canonical,
-        f"Bambu HMS alert {canonical} (module={module}, level={g3})",
-    )
+    message = _HMS_KNOWN_MESSAGES.get(canonical)
+    if message is None:
+        message = _decode_hms_pattern_message(g1, g2, g3, g4)
+    if message is None:
+        message = f"Bambu HMS alert {canonical} (module={module}, level={g3})"
     return HmsAlert(code=canonical, module=module, severity=severity, message=message)
 
 
@@ -409,9 +579,13 @@ def parse_p2s_telemetry_payload(
     ams_temp_c: float | None = None
     ams_dry_time_min = 0
     ams_trays: list[AmsTrayInfo] = []
+    active_ams_tray: int | None = None
 
     ams_root = data.get("ams")
     if isinstance(ams_root, Mapping):
+        raw_tray_now = _as_opt_int(ams_root.get("tray_now"))
+        if raw_tray_now is not None and 0 <= raw_tray_now <= 255:
+            active_ams_tray = raw_tray_now
         ams_units = ams_root.get("ams")
         if isinstance(ams_units, list) and ams_units:
             parsed_units: list[tuple[int, Mapping[str, Any]]] = []
@@ -438,6 +612,71 @@ def parse_p2s_telemetry_payload(
 
                 for unit_id, unit in sorted(parsed_units, key=lambda pair: pair[0]):
                     ams_trays.extend(_parse_ams_trays(unit, unit_id))
+
+    stage_code = _as_opt_int(data.get("stg_cur"))
+    stage_label = get_stage_label(stage_code)
+
+    print_error_code, _ = decode_print_error(data.get("print_error"))
+
+    raw_mc_err = data.get("mc_print_error_code")
+    mc_print_error_code: str | None = None
+    if raw_mc_err is not None and not isinstance(raw_mc_err, bool):
+        mc_str = str(raw_mc_err).strip()
+        if mc_str and mc_str != "0":
+            mc_print_error_code = mc_str
+
+    raw_spd = _as_opt_int(data.get("spd_lvl"))
+    speed_level: int | None = raw_spd if (raw_spd is not None and 1 <= raw_spd <= 4) else None
+
+    skipped_ids: set[int] = set()
+    raw_s_obj = data.get("s_obj")
+    if isinstance(raw_s_obj, list):
+        for item in raw_s_obj:
+            if isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+                skipped_ids.add(item)
+            elif isinstance(item, Mapping):
+                oid = _as_opt_int(item.get("identify_id", item.get("id")))
+                if oid is not None and oid >= 0:
+                    skipped_ids.add(oid)
+            elif isinstance(item, str):
+                oid = _as_opt_int(item)
+                if oid is not None and oid >= 0:
+                    skipped_ids.add(oid)
+    skipped_object_ids = sorted(skipped_ids)
+
+    xcam_enabled: bool | None = None
+    xcam_spaghetti_detector: bool | None = None
+    xcam_first_layer_inspector: bool | None = None
+    xcam_buildplate_marker_detector: bool | None = None
+    xcam_print_halt: bool | None = None
+    xcam_halt_sensitivity: str | None = None
+    raw_xcam = data.get("xcam")
+    if isinstance(raw_xcam, Mapping):
+        if isinstance(raw_xcam.get("spaghetti_detector"), bool):
+            xcam_spaghetti_detector = raw_xcam["spaghetti_detector"]
+        if isinstance(raw_xcam.get("first_layer_inspector"), bool):
+            xcam_first_layer_inspector = raw_xcam["first_layer_inspector"]
+        if isinstance(raw_xcam.get("buildplate_marker_detector"), bool):
+            xcam_buildplate_marker_detector = raw_xcam["buildplate_marker_detector"]
+        if isinstance(raw_xcam.get("print_halt"), bool):
+            xcam_print_halt = raw_xcam["print_halt"]
+        raw_sens = raw_xcam.get("halt_print_sensitivity")
+        if isinstance(raw_sens, str) and raw_sens.strip():
+            xcam_halt_sensitivity = raw_sens.strip().lower()
+        if isinstance(raw_xcam.get("enabled"), bool):
+            xcam_enabled = raw_xcam["enabled"]
+        else:
+            detector_flags = [
+                flag
+                for flag in (
+                    xcam_spaghetti_detector,
+                    xcam_first_layer_inspector,
+                    xcam_buildplate_marker_detector,
+                )
+                if flag is not None
+            ]
+            if detector_flags:
+                xcam_enabled = any(detector_flags)
 
     plate_raw = data.get("plate_type") or data.get("bed_type")
     plate_type = str(plate_raw).strip() if plate_raw else None
@@ -477,12 +716,37 @@ def parse_p2s_telemetry_payload(
         ams_trays=ams_trays,
         hms_alerts=parse_hms_alerts(data.get("hms")),
         has_external_24v_adapter=has_external_24v_adapter,
+        stage_code=stage_code,
+        stage_label=stage_label,
+        print_error_code=print_error_code,
+        mc_print_error_code=mc_print_error_code,
+        speed_level=speed_level,
+        skipped_object_ids=skipped_object_ids,
+        active_ams_tray=active_ams_tray,
+        xcam_enabled=xcam_enabled,
+        xcam_spaghetti_detector=xcam_spaghetti_detector,
+        xcam_first_layer_inspector=xcam_first_layer_inspector,
+        xcam_buildplate_marker_detector=xcam_buildplate_marker_detector,
+        xcam_print_halt=xcam_print_halt,
+        xcam_halt_sensitivity=xcam_halt_sensitivity,
     )
 
 
 __all__ = [
+    "CAMERA_DEGRADED_HMS_CODES",
+    "CLUMPING_HMS_CODES",
+    "CURRENT_STAGE_LABELS",
+    "FAULT_STAGE_CODES",
+    "PLATE_MARKER_HMS_CODES",
+    "PREP_MASK_STAGE_CODES",
+    "PRINT_ERROR_KNOWN_MESSAGES",
+    "SPAGHETTI_HMS_CODES",
+    "USER_CANCEL_PRINT_ERROR_CODE",
+    "USER_PAUSE_STAGE_CODES",
     "decode_hms_code",
+    "decode_print_error",
     "deep_merge_bambu_state",
+    "get_stage_label",
     "parse_hms_alerts",
     "parse_p2s_telemetry_payload",
     "redact_secrets",

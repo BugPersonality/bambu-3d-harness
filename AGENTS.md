@@ -35,6 +35,7 @@ Load the matching skill `SKILL.md` on demand (never jump directly into nested re
 | P0 Intake, analog search, `Track × Tier` routing, brief grilling | `.agents/skills/intake-and-routing/SKILL.md` |
 | Track A parametric CAD (`build123d 0.14.0`, `cad_lib/`, coupons) | `.agents/skills/parametric-cad-build123d/SKILL.md` |
 | Track B/C organic & hybrid 3D (`FLUX.2` → `fal.ai` / `manifold3d`; EU no Hunyuan3D) | `.agents/skills/organic-and-hybrid-3d/SKILL.md` |
+| Track C structural topology optimization (FP64 SIMP + Langelaar overhang + hybrid) | `.agents/skills/topology-optimization/SKILL.md` |
 | Bambu P2S + AMS 2 Pro DfAM, slicing, drying interlock, Pre-Flight | `.agents/skills/dfam-bambu-p2s/SKILL.md` |
 | Tier 3 clean-context VLM review, `CADCodeVerify` VQA, Circuit Breaker | `.agents/skills/visual-critic-review/SKILL.md` |
 | P6 physical inspection (photos + calipers), `v+1` vs ACE calibration retro | `.agents/skills/print-postmortem-retro/SKILL.md` |
@@ -50,6 +51,6 @@ Load the matching skill `SKILL.md` on demand (never jump directly into nested re
 
 ## 5. MCP & CLI Quick Map
 
-- **Model MCP tools (`harness-mcp`):** `list_projects`, `create_project`, `get_project_state`, `build_cad_iteration`, `run_geometry_qa`, `run_slicer_qa`, `generate_render_pack`, `log_decision`, `log_critic_review`, `stage_print_job`, `stage_ams_dry`, `get_printer_telemetry`, `pause_print`, `open_studio`.
-- **Human-only App tools (invisible to LLM):** `app_start_print`, `app_start_ams_drying`, `app_capture_bed_snapshot`, `app_open_in_bambu_studio`, `app_save_feedback_pin`, `app_select_concept`, `app_get_studio_state`, `app_get_artifact_b64`.
-- **CLI:** `uv run harness project|memory|check-lock ...`; verify repo integrity via `make check`.
+- **Model MCP tools (`harness-mcp`):** `list_projects`, `create_project`, `get_project_state`, `build_cad_iteration`, `run_topology_optimization`, `run_geometry_qa`, `run_slicer_qa`, `generate_render_pack`, `log_decision`, `log_critic_review`, `stage_print_job`, `stage_ams_dry`, `get_printer_telemetry`, `get_print_monitor_status`, `pause_print`, `open_studio`.
+- **Human-only App tools (invisible to LLM):** `app_start_print`, `app_start_ams_drying`, `app_resume_print`, `app_stop_print`, `app_skip_objects`, `app_set_chamber_light`, `app_acknowledge_watchdog_alert`, `app_capture_bed_snapshot`, `app_open_in_bambu_studio`, `app_save_feedback_pin`, `app_select_concept`, `app_get_studio_state`, `app_get_artifact_b64`.
+- **CLI:** `uv run harness project|memory|print|check-lock ...`; verify repo integrity via `make check`.

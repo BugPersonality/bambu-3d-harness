@@ -361,6 +361,7 @@ def test_lan_adapter_reconnect_stale_state_redaction_and_safe_snapshot(
         def publish(self, topic: str, _payload: str) -> Any:
             raise OSError(f"publish failed on {topic} with ACCESS_SECRET_42")
 
+    adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING"}})
     adapter._client = _FailingClient()  # type: ignore[assignment]
     with pytest.raises(RuntimeError) as pub_exc:
         adapter.pause_print()

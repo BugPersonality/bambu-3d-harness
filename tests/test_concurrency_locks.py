@@ -441,6 +441,7 @@ def test_lan_adapter_actuation_lock_serializes_print_and_drying(
 
     # Concurrent disconnect() + _publish() never raises AttributeError on None client
     for _ in range(10):
+        adapter2.ingest_mqtt_message({"print": {"gcode_state": "RUNNING"}})
         adapter2._client = _FakeClient()  # type: ignore[assignment]
         pub_barrier = threading.Barrier(2)
 

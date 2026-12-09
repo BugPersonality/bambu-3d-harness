@@ -34,11 +34,13 @@ from harness.contracts import (
     GeometryQAReport,
     PrinterConnectionMode,
     PrinterTelemetrySnapshot,
+    PrintMonitorStatus,
     SlicerQAReport,
     StagedAmsDryTicket,
     StagedPrintTicket,
     StudioStatePayload,
 )
+from harness.printer.watchdog import load_persisted_print_monitor_status
 from harness.project import (
     list_projects,
     load_project_state,
@@ -223,6 +225,29 @@ def sanitize_bed_snapshot_url(projects_dir: Path, raw_snap: Any) -> str | None:
     return None
 
 
+def sanitize_print_monitor_status(
+    projects_dir: Path,
+    monitor: PrintMonitorStatus | None,
+) -> dict[str, Any] | None:
+    """Serialize ``PrintMonitorStatus`` with every snapshot URL sanitized via containment rules."""
+    if monitor is None:
+        return None
+    data = monitor.model_dump(mode="json")
+    data["latest_snapshot_url"] = sanitize_bed_snapshot_url(
+        projects_dir, data.get("latest_snapshot_url")
+    )
+    for ms in data.get("milestones", []):
+        if isinstance(ms, dict):
+            ms["url"] = sanitize_bed_snapshot_url(projects_dir, ms.get("url"))
+    for list_key in ("events", "active_alerts"):
+        for evt in data.get(list_key, []):
+            if isinstance(evt, dict):
+                evt["snapshot_rel_url"] = sanitize_bed_snapshot_url(
+                    projects_dir, evt.get("snapshot_rel_url")
+                )
+    return data
+
+
 def build_studio_state_payload(
     repo_root: Path,
     asset_base_url: str,
@@ -231,6 +256,7 @@ def build_studio_state_payload(
     iteration: str | None = None,
     telemetry: PrinterTelemetrySnapshot | None = None,
     staged_ams_dry: StagedAmsDryTicket | None = None,
+    print_monitor: PrintMonitorStatus | None = None,
     bambu_studio_available: bool | None = None,
 ) -> dict[str, Any]:
     """Assemble and validate the canonical ``StudioStatePayload`` dict for MCP and HTTP."""
@@ -394,6 +420,18 @@ def build_studio_state_payload(
             telemetry_dict.get("bed_snapshot_path"),
         )
 
+    resolved_monitor: PrintMonitorStatus | None = None
+    if print_monitor is not None and (
+        selected_project_id is None or print_monitor.project_id == selected_project_id
+    ):
+        resolved_monitor = print_monitor
+    elif project_dir is not None:
+        resolved_monitor = load_persisted_print_monitor_status(
+            project_dir,
+            live_telemetry=telemetry,
+        )
+    print_monitor_dict = sanitize_print_monitor_status(projects_dir, resolved_monitor)
+
     bambu_avail = (
         bool(bambu_studio_available)
         if bambu_studio_available is not None
@@ -422,6 +460,7 @@ def build_studio_state_payload(
             "staged_print": staged_print,
             "staged_ams_dry": staged_ams_dict,
             "telemetry": telemetry_dict,
+            "print_monitor": print_monitor_dict,
             "calibration": calibration_dict,
             "bambu_studio_available": bambu_avail,
             "studio_mode": studio_mode,
@@ -440,4 +479,5 @@ __all__ = [
     "resolve_bambu_studio_app_path",
     "resolve_strict_project_dir",
     "sanitize_bed_snapshot_url",
+    "sanitize_print_monitor_status",
 ]

@@ -6,7 +6,7 @@ Enforces:
 - ``AGENTS.md <= 100`` lines (no YAML frontmatter, zero direct ``references/`` links)
 - ``CLAUDE.md`` strictly ``@AGENTS.md`` (1 line)
 - Workshop markdown budgets (``maker.md <= 60L``, ``printer-profile.md <= 120L``)
-- All 6 modular skills (``SKILL.md < 300L``, valid YAML frontmatter, zero orphan ``references/``)
+- All 7 modular skills (``SKILL.md < 300L``, valid YAML frontmatter, zero orphan ``references/``)
 - All 4 canonical roles (``.agents/roles/*.toml``)
 - Valid Antigravity ``plugin/plugin.json`` (strictly 10 allowed top-level keys, zero unknowns),
   ``plugin/hooks.json``, ``plugin/mcp_config.json``, ``.mcp.json``, and ``.codex/config.toml``
@@ -67,6 +67,7 @@ EXPECTED_SKILLS: Final[tuple[str, ...]] = (
     "intake-and-routing",
     "parametric-cad-build123d",
     "organic-and-hybrid-3d",
+    "topology-optimization",
     "dfam-bambu-p2s",
     "visual-critic-review",
     "print-postmortem-retro",

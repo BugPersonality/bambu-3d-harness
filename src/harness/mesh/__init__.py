@@ -12,6 +12,24 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from harness.mesh.export import (
+        NON_DESIGN_STEP_FILENAME,
+        MeshExportResult,
+        export_mesh_iteration_artifacts,
+        manifold_to_trimesh,
+    )
+    from harness.mesh.glb import (
+        CHUNK_TYPE_BIN,
+        CHUNK_TYPE_JSON,
+        GLB_MAGIC,
+        GLB_VERSION,
+        compute_vertex_normals_from_tris,
+        hex_to_rgba_float,
+        normalize_glb,
+        read_glb_extras,
+        read_glb_json,
+        write_glb_from_cad_arrays,
+    )
     from harness.mesh.io import (
         cad_to_gltf_normals,
         cad_to_gltf_points,
@@ -41,6 +59,20 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "NON_DESIGN_STEP_FILENAME": ("harness.mesh.export", "NON_DESIGN_STEP_FILENAME"),
+    "MeshExportResult": ("harness.mesh.export", "MeshExportResult"),
+    "export_mesh_iteration_artifacts": ("harness.mesh.export", "export_mesh_iteration_artifacts"),
+    "manifold_to_trimesh": ("harness.mesh.export", "manifold_to_trimesh"),
+    "CHUNK_TYPE_BIN": ("harness.mesh.glb", "CHUNK_TYPE_BIN"),
+    "CHUNK_TYPE_JSON": ("harness.mesh.glb", "CHUNK_TYPE_JSON"),
+    "GLB_MAGIC": ("harness.mesh.glb", "GLB_MAGIC"),
+    "GLB_VERSION": ("harness.mesh.glb", "GLB_VERSION"),
+    "compute_vertex_normals_from_tris": ("harness.mesh.glb", "compute_vertex_normals_from_tris"),
+    "hex_to_rgba_float": ("harness.mesh.glb", "hex_to_rgba_float"),
+    "normalize_glb": ("harness.mesh.glb", "normalize_glb"),
+    "read_glb_extras": ("harness.mesh.glb", "read_glb_extras"),
+    "read_glb_json": ("harness.mesh.glb", "read_glb_json"),
+    "write_glb_from_cad_arrays": ("harness.mesh.glb", "write_glb_from_cad_arrays"),
     "cad_to_gltf_normals": ("harness.mesh.io", "cad_to_gltf_normals"),
     "cad_to_gltf_points": ("harness.mesh.io", "cad_to_gltf_points"),
     "gltf_to_cad_points": ("harness.mesh.io", "gltf_to_cad_points"),
@@ -65,27 +97,41 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 __all__ = [
+    "CHUNK_TYPE_BIN",
+    "CHUNK_TYPE_JSON",
+    "GLB_MAGIC",
+    "GLB_VERSION",
     "MAX_XML_BYTES",
+    "NON_DESIGN_STEP_FILENAME",
     "THREEMF_CORE_NS",
+    "MeshExportResult",
     "build_manifold_safe",
     "build_manifold_with_repair",
     "build_model_settings_xml",
     "cad_to_gltf_normals",
     "cad_to_gltf_points",
+    "compute_vertex_normals_from_tris",
     "cross_section_to_shapely",
+    "export_mesh_iteration_artifacts",
     "fill_triangular_pinholes",
     "gltf_to_cad_points",
+    "hex_to_rgba_float",
     "inject_bambu_3mf_metadata",
     "inject_model_into_template",
     "is_safe_zip_member",
     "iter_polygons",
     "load_mesh_cad_mm",
     "load_mesh_file",
+    "manifold_to_trimesh",
     "morphological_thin_overlay",
     "morphological_thin_regions",
+    "normalize_glb",
+    "read_glb_extras",
+    "read_glb_json",
     "safe_xml_fromstring",
     "slice_plane_to_shapely",
     "stl_to_3mf_model_xml",
+    "write_glb_from_cad_arrays",
 ]
 
 

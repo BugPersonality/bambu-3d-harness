@@ -4,11 +4,13 @@ Exposes:
 - Single UI resource ``ui://3d-harness/studio.html`` (``text/html;profile=mcp-app``)
   with strict loopback ``_meta.ui.csp`` origins pointing at the companion
   :class:`harness.asset_server.LoopbackAssetServer` and ``prefersBorder: False``.
-- 14 model-visible tools returning ``CallToolResult`` safely under Antigravity's
-  1 MiB cap, including ``open_studio`` with ``aux_pane`` + ``global`` entrypoints.
-- 8 app-only tools declared strictly with ``meta={"ui": {"visibility": ["app"]}}``
+- Model-visible tools returning ``CallToolResult`` safely under Antigravity's
+  1 MiB cap, including ``open_studio`` with ``aux_pane`` + ``global`` entrypoints
+  and read-only ``get_print_monitor_status``.
+- App-only tools declared strictly with ``meta={"ui": {"visibility": ["app"]}}``
   so the LLM can NEVER invoke physical hardware actuation (``app_start_print``,
-  ``app_start_ams_drying``) or UI-only helpers directly.
+  ``app_start_ams_drying``, ``app_resume_print``, ``app_stop_print``,
+  ``app_skip_objects``, ``app_set_chamber_light``) or UI-only helpers directly.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from harness.mcp import (
     register_project_tools,
     register_studio_app_tools,
     register_studio_resource,
+    register_topopt_tools,
 )
 from harness.printer.p2s_adapter import PrinterAdapter
 
@@ -86,6 +89,7 @@ def create_mcp_server(
     register_studio_resource(server, asset_origin)
     register_project_tools(server)
     register_cad_qa_tools(server)
+    register_topopt_tools(server)
     register_printer_tools(server)
     register_studio_app_tools(server)
     return server

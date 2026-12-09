@@ -6,10 +6,13 @@ import contextlib
 import ftplib
 import io
 import json
+import logging
+import queue
 import subprocess
 import threading
+import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -37,7 +40,9 @@ from harness.printer.telemetry import (
     redact_secrets,
 )
 
+logger = logging.getLogger(__name__)
 _MAX_BED_SNAPSHOT_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB hard download/frame cap
+_LISTENER_QUEUE_MAXSIZE: Final[int] = 128
 _DEFAULT_HTTPX_GET: Final[Any] = httpx.get
 
 
@@ -141,6 +146,14 @@ class BambuP2SLanAdapter(PrinterAdapter):
         self._probed_remote_dir: str | None = None
         self._probed_uri_prefix: str | None = None
 
+        self._dispatch_cond = threading.Condition()
+        self._dispatch_queue: queue.Queue[PrinterTelemetrySnapshot | None] = queue.Queue(
+            maxsize=_LISTENER_QUEUE_MAXSIZE
+        )
+        self._dispatch_thread: threading.Thread | None = None
+        self._dispatch_pending: int = 0
+        self._dispatch_closing: bool = False
+
     def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
         return self._actuation_rlock
 
@@ -199,6 +212,29 @@ class BambuP2SLanAdapter(PrinterAdapter):
         """Build MQTT ``pause`` payload."""
         return {"print": {"sequence_id": self._next_seq(), "command": "pause"}}
 
+    def build_resume_command(self) -> dict[str, Any]:
+        """Build MQTT ``resume`` payload."""
+        return {"print": {"sequence_id": self._next_seq(), "command": "resume"}}
+
+    def build_stop_command(self) -> dict[str, Any]:
+        """Build MQTT ``stop`` (cancel) payload."""
+        return {"print": {"sequence_id": self._next_seq(), "command": "stop"}}
+
+    def build_skip_objects_command(self, obj_ids: Sequence[int]) -> dict[str, Any]:
+        """Build MQTT ``skip_objects`` payload with sorted deduplicated integer ``obj_list``."""
+        clean_ids: list[int] = []
+        for raw_id in obj_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+                raise ValueError(f"Invalid skip_objects identify_id: {raw_id!r}")
+            clean_ids.append(raw_id)
+        return {
+            "print": {
+                "sequence_id": self._next_seq(),
+                "command": "skip_objects",
+                "obj_list": sorted(set(clean_ids)),
+            }
+        }
+
     def build_ams_drying_command(
         self,
         *,
@@ -239,7 +275,99 @@ class BambuP2SLanAdapter(PrinterAdapter):
             }
         }
 
-    def ingest_mqtt_message(self, payload: Mapping[str, Any]) -> PrinterTelemetrySnapshot:
+    def _is_mqtt_network_thread(self) -> bool:
+        with self._client_lock:
+            client = self._client
+            if client is None:
+                return False
+            return getattr(client, "_thread", None) is threading.current_thread()
+
+    def _ensure_dispatch_thread_locked(self) -> None:
+        if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
+            return
+        self._dispatch_closing = False
+        worker = threading.Thread(
+            target=self._dispatch_worker_loop,
+            name="bambu-lan-telemetry-dispatch",
+            daemon=True,
+        )
+        self._dispatch_thread = worker
+        worker.start()
+
+    def _dispatch_worker_loop(self) -> None:
+        while True:
+            item = self._dispatch_queue.get()
+            if item is None:
+                return
+            try:
+                self._notify_telemetry_listeners(item)
+            except Exception:
+                logger.exception("BambuP2SLanAdapter telemetry listener dispatch failed")
+            finally:
+                with self._dispatch_cond:
+                    self._dispatch_pending = max(0, self._dispatch_pending - 1)
+                    if self._dispatch_pending == 0:
+                        self._dispatch_cond.notify_all()
+
+    def _dispatch_telemetry_async(self, snapshot: PrinterTelemetrySnapshot) -> None:
+        """Enqueue ``snapshot`` for off-network-thread listener delivery (never blocks MQTT)."""
+        with self._dispatch_cond:
+            self._ensure_dispatch_thread_locked()
+            while True:
+                try:
+                    self._dispatch_queue.put_nowait(snapshot)
+                    self._dispatch_pending += 1
+                    break
+                except queue.Full:
+                    try:
+                        dropped = self._dispatch_queue.get_nowait()
+                        if dropped is not None:
+                            self._dispatch_pending = max(0, self._dispatch_pending - 1)
+                    except queue.Empty:
+                        break
+            self._dispatch_cond.notify_all()
+
+    def _stop_listener_dispatcher(self, *, timeout: float = 5.0) -> None:
+        with self._dispatch_cond:
+            self._dispatch_closing = True
+            worker = self._dispatch_thread
+            if worker is not None and worker.is_alive():
+                while True:
+                    try:
+                        self._dispatch_queue.put_nowait(None)
+                        break
+                    except queue.Full:
+                        try:
+                            dropped = self._dispatch_queue.get_nowait()
+                            if dropped is not None:
+                                self._dispatch_pending = max(0, self._dispatch_pending - 1)
+                        except queue.Empty:
+                            break
+            self._dispatch_cond.notify_all()
+
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=max(0.0, float(timeout)))
+            with self._dispatch_cond:
+                if not worker.is_alive():
+                    self._dispatch_thread = None
+
+    def wait_listeners_idle(self, timeout: float = 5.0) -> bool:
+        """Wait until all asynchronously dispatched telemetry listener notifications complete."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        with self._dispatch_cond:
+            while self._dispatch_pending > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                self._dispatch_cond.wait(timeout=remaining)
+            return True
+
+    def ingest_mqtt_message(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        async_notify: bool = False,
+    ) -> PrinterTelemetrySnapshot:
         """Merge an incoming MQTT JSON report (``pushall`` or delta) into local state cache."""
         with self._state_lock:
             self._merged_state = deep_merge_bambu_state(self._merged_state, payload)
@@ -255,6 +383,10 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 online=self._online,
                 has_external_24v_adapter=self._has_external_24v_adapter,
             )
+        if async_notify or self._is_mqtt_network_thread():
+            self._dispatch_telemetry_async(snapshot)
+        else:
+            self._notify_telemetry_listeners(snapshot)
         return snapshot
 
     def connect(self) -> None:
@@ -304,7 +436,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     return
                 if isinstance(parsed, Mapping):
-                    self.ingest_mqtt_message(parsed)
+                    self.ingest_mqtt_message(parsed, async_notify=True)
 
             client.on_connect = _on_connect
             client.on_disconnect = _on_disconnect
@@ -335,6 +467,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
             self._online = False
             self._merged_state = {}
             self._awaiting_fresh_pushall = True
+        self._stop_listener_dispatcher()
 
     def _publish(self, payload: Mapping[str, Any]) -> None:
         creds = self._require_credentials()
@@ -343,6 +476,10 @@ class BambuP2SLanAdapter(PrinterAdapter):
             client = self._client
             if client is None:
                 raise RuntimeError("MQTT client is not connected; call connect() first")
+            if getattr(client, "_thread", None) is threading.current_thread():
+                raise RuntimeError(
+                    "Cannot call blocking MQTT _publish() from Paho's network callback thread"
+                )
             try:
                 info = client.publish(self.request_topic(creds.serial), json.dumps(payload))
             except Exception as exc:
@@ -489,8 +626,62 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 }
 
     def pause_print(self) -> bool:
-        self._publish(self.build_pause_command())
-        return True
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            if not telemetry.online or telemetry.state not in {
+                PrinterRunState.RUNNING,
+                PrinterRunState.PREPARE,
+            }:
+                return False
+            self._publish(self.build_pause_command())
+            return True
+
+    def resume_print(self) -> bool:
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            if not telemetry.online or telemetry.state is not PrinterRunState.PAUSE:
+                return False
+            self._publish(self.build_resume_command())
+            return True
+
+    def stop_print(self) -> bool:
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            if not telemetry.online or telemetry.state not in {
+                PrinterRunState.PREPARE,
+                PrinterRunState.RUNNING,
+                PrinterRunState.PAUSE,
+            }:
+                return False
+            self._publish(self.build_stop_command())
+            return True
+
+    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+        clean_ids: list[int] = []
+        for raw_id in obj_ids:
+            if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
+                raise ValueError(f"Invalid skip_objects identify_id: {raw_id!r}")
+            clean_ids.append(raw_id)
+        if not clean_ids:
+            return False
+        with self._actuation_lock():
+            telemetry = self.get_telemetry()
+            if not telemetry.online or telemetry.state not in {
+                PrinterRunState.RUNNING,
+                PrinterRunState.PAUSE,
+            }:
+                return False
+            cumulative = sorted(set(telemetry.skipped_object_ids) | set(clean_ids))
+            self._publish(self.build_skip_objects_command(cumulative))
+            with self._state_lock:
+                p_raw = self._merged_state.get("print")
+                if isinstance(p_raw, Mapping):
+                    updated_print = dict(p_raw)
+                    updated_print["s_obj"] = list(cumulative)
+                    self._merged_state = {**self._merged_state, "print": updated_print}
+                else:
+                    self._merged_state = {**self._merged_state, "s_obj": list(cumulative)}
+            return True
 
     def _execute_start_ams_drying(
         self,

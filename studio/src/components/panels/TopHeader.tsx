@@ -1,4 +1,5 @@
 import {
+  Activity,
   Box,
   CheckCircle2,
   Circle,
@@ -9,6 +10,32 @@ import {
   WifiOff,
 } from "lucide-react";
 import { useStudio } from "../../state/StudioContext";
+import { getTopHeaderWatchdogPill, type MonitorDotColor } from "../../lib/printMonitor";
+
+function watchdogPillClasses(color: MonitorDotColor): { pill: string; dot: string } {
+  switch (color) {
+    case "emerald":
+      return {
+        pill: "bg-emerald-500/15 border-emerald-500/50 text-emerald-200 hover:bg-emerald-500/25",
+        dot: "bg-emerald-400",
+      };
+    case "amber":
+      return {
+        pill: "bg-amber-500/15 border-amber-500/60 text-amber-200 hover:bg-amber-500/25",
+        dot: "bg-amber-400",
+      };
+    case "red":
+      return {
+        pill: "bg-red-500/20 border-red-500/70 text-red-200 hover:bg-red-500/30",
+        dot: "bg-red-500",
+      };
+    default:
+      return {
+        pill: "bg-slate-900 border-slate-700/80 text-slate-300 hover:bg-slate-800 hover:text-slate-100",
+        dot: "bg-slate-500",
+      };
+  }
+}
 
 const PIPELINE_STEPS = [
   { id: "explore", label: "Explore", phases: ["intake"] },
@@ -80,6 +107,15 @@ export function TopHeader() {
         ? "P2S Offline"
         : "P2S Phase 0";
 
+  const watchdogPill = getTopHeaderWatchdogPill(payload);
+  const pillStyle = watchdogPillClasses(watchdogPill.dotColor);
+  const activeAmsSlot =
+    telemetry?.active_ams_tray != null &&
+    telemetry.active_ams_tray >= 0 &&
+    telemetry.active_ams_tray < 4
+      ? telemetry.active_ams_tray + 1
+      : null;
+
   return (
     <header className="shrink-0 border-b border-slate-800/90 bg-[#0D1017] px-3 py-2 flex flex-col gap-1.5">
       {/* Row 1: Brand + Project/Iteration Selectors + Hardware Status */}
@@ -135,6 +171,25 @@ export function TopHeader() {
         </div>
 
         <div className="flex items-center gap-2 text-xs">
+          {/* Compact Watchdog Status Pill -> opens Monitor Tab */}
+          {watchdogPill.visible && (
+            <button
+              type="button"
+              data-testid="header-watchdog-pill"
+              onClick={() => dispatch({ type: "OPEN_INSPECTOR_TAB", tab: "monitor" })}
+              title={watchdogPill.title}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-mono cursor-pointer transition ${pillStyle.pill}`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${pillStyle.dot} ${
+                  watchdogPill.pulse ? "animate-pulse" : ""
+                }`}
+              />
+              <Activity className="w-3 h-3 opacity-80" />
+              <span>{watchdogPill.label}</span>
+            </button>
+          )}
+
           {/* P2S Status Pill */}
           <div className="inline-flex items-center gap-1.5 rounded-full bg-slate-900 border border-slate-700/80 px-2.5 py-0.5 text-[11px] font-mono text-slate-200">
             {telemetry?.online ? (
@@ -151,14 +206,21 @@ export function TopHeader() {
             title="AMS 2 Pro Spools"
           >
             <span className="text-[10px] font-mono text-slate-400 mr-0.5">AMS</span>
-            {amsDots.map((dot) => (
-              <span
-                key={`ams-dot-${dot.slot}`}
-                title={dot.name}
-                className="w-2.5 h-2.5 rounded-full border border-slate-500/70 inline-block"
-                style={{ backgroundColor: dot.color }}
-              />
-            ))}
+            {amsDots.map((dot) => {
+              const isActiveTray = activeAmsSlot === dot.slot;
+              return (
+                <span
+                  key={`ams-dot-${dot.slot}`}
+                  title={`${dot.name}${isActiveTray ? " (Active)" : ""}`}
+                  className={`w-2.5 h-2.5 rounded-full inline-block ${
+                    isActiveTray
+                      ? "ring-2 ring-sky-400 ring-offset-1 ring-offset-slate-900 border border-white"
+                      : "border border-slate-500/70"
+                  }`}
+                  style={{ backgroundColor: dot.color }}
+                />
+              );
+            })}
           </div>
 
           {/* Viewport Theme Toggle */}

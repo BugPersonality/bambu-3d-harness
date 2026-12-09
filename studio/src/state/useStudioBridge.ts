@@ -5,6 +5,7 @@ import type {
   StudioStatePayload,
 } from "../types/studio";
 import { StudioMcpBridge, type StandaloneQueryConfig } from "../lib/mcpBridge";
+import { MONITOR_POLL_INTERVAL_MS, shouldAutoPollMonitor } from "../lib/printMonitor";
 
 export interface StatusBannerState {
   kind: "info" | "ok" | "error";
@@ -23,6 +24,7 @@ export interface UseStudioBridgeResult {
   capabilities: HostCapabilitiesSummary;
   payload: StudioStatePayload | null;
   loadingState: boolean;
+  autoPollingActive: boolean;
   statusBanner: StatusBannerState | null;
   localPins: FeedbackPin[];
   showToast: (kind: "info" | "ok" | "error", text: string) => void;
@@ -60,6 +62,9 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
 
   const receivedToolResultRef = useRef(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const pollInFlightRef = useRef(false);
+  const manualRefreshInFlightRef = useRef(false);
 
   const showToast = useCallback((kind: "info" | "ok" | "error", text: string) => {
     setStatusBanner({ kind, text });
@@ -86,9 +91,11 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
 
   const refreshState = useCallback(
     async (projectId?: string | null, iteration?: string | null) => {
+      pollAbortRef.current?.abort();
       refreshAbortRef.current?.abort();
       const controller = new AbortController();
       refreshAbortRef.current = controller;
+      manualRefreshInFlightRef.current = true;
 
       setLoadingState(true);
       try {
@@ -105,12 +112,85 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
         }
       } finally {
         if (refreshAbortRef.current === controller) {
+          manualRefreshInFlightRef.current = false;
           setLoadingState(false);
         }
       }
     },
     [bridge, applyPayload, showToast]
   );
+
+  const pollProjectId = payload?.active_project_id ?? queryConfig.project;
+  const pollIteration = payload?.active_iteration ?? queryConfig.iteration;
+  const autoPollingActive = !renderPackMode && shouldAutoPollMonitor(payload);
+
+  // Visibility-aware 5 s live polling while print or post-print purification is active.
+  // Never reloads the 3D GLB (useModelAssets keys strictly on primitive artifact URLs).
+  useEffect(() => {
+    if (!autoPollingActive) {
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
+      pollInFlightRef.current = false;
+      return;
+    }
+
+    let disposed = false;
+
+    const runSilentPoll = async () => {
+      if (disposed || manualRefreshInFlightRef.current || pollInFlightRef.current) {
+        return;
+      }
+      if (typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      pollAbortRef.current?.abort();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      pollInFlightRef.current = true;
+
+      try {
+        const next = await bridge.fetchStudioState(
+          pollProjectId,
+          pollIteration,
+          controller.signal
+        );
+        if (!disposed && !controller.signal.aborted && next) {
+          applyPayload(next);
+        }
+      } catch {
+        // Silent background poll: avoid spamming toasts on transient hiccups
+      } finally {
+        if (pollAbortRef.current === controller) {
+          pollInFlightRef.current = false;
+        }
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void runSilentPoll();
+    }, MONITOR_POLL_INTERVAL_MS);
+
+    const onVisibilityChange = () => {
+      if (typeof document !== "undefined" && !document.hidden) {
+        void runSilentPoll();
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+
+    return () => {
+      disposed = true;
+      window.clearInterval(intervalId);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      pollAbortRef.current?.abort();
+      pollAbortRef.current = null;
+      pollInFlightRef.current = false;
+    };
+  }, [autoPollingActive, pollProjectId, pollIteration, bridge, applyPayload]);
 
   // StrictMode-safe Antigravity MCP App bridge initialization with full teardown on unmount
   useEffect(() => {
@@ -161,6 +241,7 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
       if (fallbackTimer !== undefined) {
         window.clearTimeout(fallbackTimer);
       }
+      pollAbortRef.current?.abort();
       refreshAbortRef.current?.abort();
       void bridge.dispose();
     };
@@ -179,6 +260,7 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     capabilities,
     payload,
     loadingState,
+    autoPollingActive,
     statusBanner,
     localPins,
     showToast,

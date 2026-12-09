@@ -19,7 +19,7 @@ export type SectionAxis = "none" | "x" | "y" | "z";
 
 export type StudioViewMode = "inspect" | "diff" | "gcode";
 
-export type InspectorTab = "decisions" | "qa" | "pins" | "preflight";
+export type InspectorTab = "decisions" | "qa" | "pins" | "preflight" | "monitor";
 
 export type RenderPackView =
   | "iso"

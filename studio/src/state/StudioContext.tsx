@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   type ReactNode,
@@ -19,6 +20,7 @@ import type {
 import type { StandaloneQueryConfig } from "../lib/mcpBridge";
 import { resolveBuildVolumeMm } from "../lib/coords";
 import { FILAMENT_PRESETS } from "../lib/materials";
+import { computeMonitorSessionKey } from "../lib/printMonitor";
 import { exportModelToUsdz } from "../lib/usdzExporter";
 import {
   useStudioBridge,
@@ -47,6 +49,7 @@ export interface StudioContextValue {
   capabilities: HostCapabilitiesSummary;
   payload: StudioStatePayload | null;
   loadingState: boolean;
+  autoPollingActive: boolean;
   statusBanner: StatusBannerState | null;
   localPins: FeedbackPin[];
   nextPinNumber: number;
@@ -90,6 +93,12 @@ export interface StudioContextValue {
   startPrint: (checklist: PrintChecklistAck) => Promise<void>;
   startAmsDrying: (params: StartAmsDryingInput) => Promise<void>;
   captureBedSnapshot: () => Promise<void>;
+  pausePrint: (reason?: string) => Promise<boolean>;
+  resumePrint: (humanIssueResolvedConfirmed: boolean) => Promise<boolean>;
+  stopPrint: (confirmCancel: boolean, reason?: string) => Promise<boolean>;
+  skipObjects: (objectIds: number[], humanSkipConfirmed: boolean) => Promise<boolean>;
+  setChamberLight: (on: boolean) => Promise<boolean>;
+  acknowledgeWatchdogAlert: (eventId: string, dismiss?: boolean) => Promise<boolean>;
 }
 
 const StudioContext = createContext<StudioContextValue | null>(null);
@@ -112,6 +121,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     capabilities,
     payload,
     loadingState,
+    autoPollingActive,
     statusBanner,
     localPins,
     showToast,
@@ -125,6 +135,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     useViewportState(queryConfig);
   setDarkRef.current = setDarkViewport;
   syncMaterialRef.current = syncMaterialPreset;
+
+  const monitorSessionKey = useMemo(
+    () => (renderPackMode ? null : computeMonitorSessionKey(payload)),
+    [renderPackMode, payload]
+  );
+
+  useEffect(() => {
+    if (renderPackMode) return;
+    dispatch({ type: "SYNC_PRINT_MONITOR_SESSION", sessionKey: monitorSessionKey });
+  }, [renderPackMode, monitorSessionKey, dispatch]);
 
   const handleModelSourceChange = useCallback(() => {
     dispatch({ type: "CLEAR_FACE_SELECTION" });
@@ -362,9 +382,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const captureBedSnapshot = useCallback(async () => {
+    const activePrintId =
+      payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id ?? null;
     const res = await bridge.captureBedSnapshot(
       payload?.active_project_id,
-      payload?.staged_print?.ticket_id
+      activePrintId
     );
     showToast(res.ok ? "ok" : "error", res.message);
     if (res.ok && payload?.active_project_id) {
@@ -374,10 +396,139 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     bridge,
     payload?.active_project_id,
     payload?.active_iteration,
+    payload?.print_monitor?.print_id,
     payload?.staged_print?.ticket_id,
     showToast,
     refreshState,
   ]);
+
+  const pausePrint = useCallback(
+    async (reason = "Paused by user in 3D Studio"): Promise<boolean> => {
+      const res = await bridge.pausePrint(payload?.active_project_id, reason);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok && payload?.active_project_id) {
+        await refreshState(payload.active_project_id, payload.active_iteration);
+      }
+      return res.ok;
+    },
+    [bridge, payload?.active_project_id, payload?.active_iteration, showToast, refreshState]
+  );
+
+  const resumePrint = useCallback(
+    async (humanIssueResolvedConfirmed: boolean): Promise<boolean> => {
+      const projectId = payload?.active_project_id;
+      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      if (!projectId || !printId) {
+        showToast("error", "No active print job available to resume.");
+        return false;
+      }
+      const res = await bridge.resumePrint(projectId, printId, humanIssueResolvedConfirmed);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok) {
+        await refreshState(projectId, payload?.active_iteration);
+      }
+      return res.ok;
+    },
+    [
+      bridge,
+      payload?.active_project_id,
+      payload?.active_iteration,
+      payload?.print_monitor?.print_id,
+      payload?.staged_print?.ticket_id,
+      showToast,
+      refreshState,
+    ]
+  );
+
+  const stopPrint = useCallback(
+    async (confirmCancel: boolean, reason = "Cancelled by user in 3D Studio"): Promise<boolean> => {
+      const projectId = payload?.active_project_id;
+      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      if (!projectId || !printId) {
+        showToast("error", "No active print job available to stop.");
+        return false;
+      }
+      const res = await bridge.stopPrint(projectId, printId, confirmCancel, reason);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok) {
+        await refreshState(projectId, payload?.active_iteration);
+      }
+      return res.ok;
+    },
+    [
+      bridge,
+      payload?.active_project_id,
+      payload?.active_iteration,
+      payload?.print_monitor?.print_id,
+      payload?.staged_print?.ticket_id,
+      showToast,
+      refreshState,
+    ]
+  );
+
+  const skipObjects = useCallback(
+    async (objectIds: number[], humanSkipConfirmed: boolean): Promise<boolean> => {
+      const projectId = payload?.active_project_id;
+      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      if (!projectId || !printId) {
+        showToast("error", "No active print job available for Skip Objects.");
+        return false;
+      }
+      const res = await bridge.skipObjects(projectId, printId, objectIds, humanSkipConfirmed);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok) {
+        await refreshState(projectId, payload?.active_iteration);
+      }
+      return res.ok;
+    },
+    [
+      bridge,
+      payload?.active_project_id,
+      payload?.active_iteration,
+      payload?.print_monitor?.print_id,
+      payload?.staged_print?.ticket_id,
+      showToast,
+      refreshState,
+    ]
+  );
+
+  const setChamberLight = useCallback(
+    async (on: boolean): Promise<boolean> => {
+      const res = await bridge.setChamberLight(on, payload?.active_project_id);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok && payload?.active_project_id) {
+        await refreshState(payload.active_project_id, payload.active_iteration);
+      }
+      return res.ok;
+    },
+    [bridge, payload?.active_project_id, payload?.active_iteration, showToast, refreshState]
+  );
+
+  const acknowledgeWatchdogAlert = useCallback(
+    async (eventId: string, dismiss = true): Promise<boolean> => {
+      const projectId = payload?.active_project_id;
+      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      if (!projectId || !printId) {
+        showToast("error", "No active print monitor available to dismiss alerts.");
+        return false;
+      }
+      const res = await bridge.acknowledgeWatchdogAlert(projectId, printId, eventId, dismiss);
+      showToast(res.ok ? "ok" : "error", res.message);
+      if (res.ok) {
+        await refreshState(projectId, payload?.active_iteration);
+      }
+      return res.ok;
+    },
+    [
+      bridge,
+      payload?.active_project_id,
+      payload?.active_iteration,
+      payload?.print_monitor?.print_id,
+      payload?.staged_print?.ticket_id,
+      showToast,
+      refreshState,
+    ]
+  );
 
   const value = useMemo<StudioContextValue>(
     () => ({
@@ -386,6 +537,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       capabilities,
       payload,
       loadingState,
+      autoPollingActive,
       statusBanner,
       localPins,
       nextPinNumber,
@@ -410,6 +562,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       startPrint,
       startAmsDrying,
       captureBedSnapshot,
+      pausePrint,
+      resumePrint,
+      stopPrint,
+      skipObjects,
+      setChamberLight,
+      acknowledgeWatchdogAlert,
     }),
     [
       queryConfig,
@@ -417,6 +575,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       capabilities,
       payload,
       loadingState,
+      autoPollingActive,
       statusBanner,
       localPins,
       nextPinNumber,
@@ -440,6 +599,12 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       startPrint,
       startAmsDrying,
       captureBedSnapshot,
+      pausePrint,
+      resumePrint,
+      stopPrint,
+      skipObjects,
+      setChamberLight,
+      acknowledgeWatchdogAlert,
     ]
   );
 

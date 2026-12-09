@@ -129,6 +129,23 @@ export interface StudioBridgeCallbacks {
   onStatusMessage?: (msg: string) => void;
 }
 
+export interface StudioServerToolCaller {
+  (req: {
+    name: string;
+    arguments?: Record<string, unknown>;
+  }): Promise<{
+    isError?: boolean;
+    content?: Array<{ type: string; text?: string }>;
+    structuredContent?: Record<string, unknown>;
+  }>;
+}
+
+export interface StudioMcpBridgeOptions {
+  querySearch?: string;
+  locationOrigin?: string;
+  serverToolCaller?: StudioServerToolCaller;
+}
+
 interface RawAppToolCallResult {
   called: boolean;
   isError: boolean;
@@ -143,10 +160,12 @@ export class StudioMcpBridge {
   private queryConfig: StandaloneQueryConfig;
   private lastAssetBase = "";
   private capabilities: HostCapabilitiesSummary = { ...DISCONNECTED_CAPABILITIES };
+  private customToolCaller: StudioServerToolCaller | null = null;
 
-  constructor() {
-    this.queryConfig = parseQueryConfig();
+  constructor(options?: StudioMcpBridgeOptions) {
+    this.queryConfig = parseQueryConfig(options?.querySearch, options?.locationOrigin);
     this.lastAssetBase = this.queryConfig.assetBase;
+    this.customToolCaller = options?.serverToolCaller ?? null;
   }
 
   getQueryConfig(): StandaloneQueryConfig {
@@ -302,6 +321,15 @@ export class StudioMcpBridge {
     name: string,
     args: Record<string, unknown>
   ): Promise<RawAppToolCallResult> {
+    if (this.customToolCaller) {
+      const res = await this.customToolCaller({ name, arguments: args });
+      return {
+        called: true,
+        isError: Boolean(res.isError),
+        text: extractTextFromToolResult(res),
+        structuredContent: res.structuredContent as Record<string, unknown> | undefined,
+      };
+    }
     if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
       return { called: false, isError: true, text: "" };
     }
@@ -549,6 +577,193 @@ export class StudioMcpBridge {
       ok,
       message: call.text || (ok ? "Bed snapshot updated" : "Failed to capture bed snapshot"),
       snapshotUrl: sc?.rel_url ?? sc?.snapshot_url ?? sc?.url,
+    };
+  }
+
+  async pausePrint(
+    projectId?: string | null,
+    reason = "Paused by user in 3D Studio"
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    const args: Record<string, unknown> = {
+      reason,
+      human_requested: true,
+    };
+    if (projectId) args.project_id = projectId;
+
+    const call = await this.callAppTool("pause_print", args);
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Pausing an active print requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.paused !== false;
+    return {
+      ok,
+      message: call.text || (ok ? "Print paused" : "Failed to pause print"),
+      structuredContent: sc,
+    };
+  }
+
+  async resumePrint(
+    projectId: string,
+    printId: string,
+    humanIssueResolvedConfirmed: boolean
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    if (humanIssueResolvedConfirmed !== true) {
+      return {
+        ok: false,
+        message: "Human confirmation that the issue is resolved is required before resuming.",
+      };
+    }
+    const call = await this.callAppTool("app_resume_print", {
+      project_id: projectId,
+      print_id: printId,
+      human_issue_resolved_confirmed: true,
+    });
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Resuming a physical print requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.resumed !== false;
+    return {
+      ok,
+      message: call.text || (ok ? "Print resumed" : "Print resume blocked"),
+      structuredContent: sc,
+    };
+  }
+
+  async stopPrint(
+    projectId: string,
+    printId: string,
+    confirmCancel: boolean,
+    reason = "Cancelled by user in 3D Studio"
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    if (confirmCancel !== true) {
+      return {
+        ok: false,
+        message: "Explicit cancel confirmation (confirm_cancel=true) is required to stop a print.",
+      };
+    }
+    const call = await this.callAppTool("app_stop_print", {
+      project_id: projectId,
+      print_id: printId,
+      confirm_cancel: true,
+      reason,
+    });
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Stopping a physical print requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.stopped !== false;
+    return {
+      ok,
+      message: call.text || (ok ? "Print stopped" : "Print stop blocked"),
+      structuredContent: sc,
+    };
+  }
+
+  async skipObjects(
+    projectId: string,
+    printId: string,
+    objectIds: number[],
+    humanSkipConfirmed: boolean
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    if (humanSkipConfirmed !== true) {
+      return {
+        ok: false,
+        message: "Human confirmation is required before skipping plate objects.",
+      };
+    }
+    const cleanIds = Array.from(
+      new Set(objectIds.filter((id) => Number.isInteger(id) && id >= 0))
+    ).sort((a, b) => a - b);
+    if (cleanIds.length === 0) {
+      return {
+        ok: false,
+        message: "Select at least one valid plate object identify_id to skip.",
+      };
+    }
+    const call = await this.callAppTool("app_skip_objects", {
+      project_id: projectId,
+      print_id: printId,
+      object_ids: cleanIds,
+      human_skip_confirmed: true,
+    });
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Skipping plate objects requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.skipped !== false;
+    return {
+      ok,
+      message: call.text || (ok ? "Selected objects skipped" : "Skip objects blocked"),
+      structuredContent: sc,
+    };
+  }
+
+  async setChamberLight(
+    on: boolean,
+    projectId?: string | null
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    const args: Record<string, unknown> = { on: Boolean(on) };
+    if (projectId) args.project_id = projectId;
+
+    const call = await this.callAppTool("app_set_chamber_light", args);
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Chamber LED control requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false;
+    return {
+      ok,
+      message:
+        call.text || (ok ? `Chamber LED turned ${on ? "ON" : "OFF"}` : "Chamber LED toggle failed"),
+      structuredContent: sc,
+    };
+  }
+
+  async acknowledgeWatchdogAlert(
+    projectId: string,
+    printId: string,
+    eventId: string,
+    dismiss = true
+  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
+    const cleanEventId = eventId.trim();
+    if (!cleanEventId) {
+      return { ok: false, message: "Missing alert event_id to acknowledge." };
+    }
+    const call = await this.callAppTool("app_acknowledge_watchdog_alert", {
+      project_id: projectId,
+      print_id: printId,
+      event_id: cleanEventId,
+      dismiss: Boolean(dismiss),
+    });
+    if (!call.called) {
+      return {
+        ok: false,
+        message: "Dismissing watchdog alerts requires Antigravity MCP host connection.",
+      };
+    }
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.ok !== false && sc?.acknowledged !== false;
+    return {
+      ok,
+      message: call.text || (ok ? "Watchdog alert dismissed" : "Failed to dismiss alert"),
+      structuredContent: sc,
     };
   }
 

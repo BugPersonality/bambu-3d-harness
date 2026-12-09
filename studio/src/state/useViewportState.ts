@@ -38,6 +38,7 @@ export interface ViewportState {
   camSeq: number;
   inspectorTab: InspectorTab;
   inspectorOpen: boolean;
+  lastAutoMonitorSessionKey: string | null;
   exportingUsdz: boolean;
 }
 
@@ -62,6 +63,8 @@ export type ViewportAction =
   | { type: "SET_SELECTED_FACE"; face: BRepFaceMeta | null }
   | { type: "CLEAR_FACE_SELECTION" }
   | { type: "SET_INSPECTOR_TAB"; tab: InspectorTab }
+  | { type: "OPEN_INSPECTOR_TAB"; tab: InspectorTab }
+  | { type: "SYNC_PRINT_MONITOR_SESSION"; sessionKey: string | null }
   | { type: "TOGGLE_INSPECTOR_OPEN" }
   | { type: "SET_EXPORTING_USDZ"; exporting: boolean }
   | { type: "SEND_CAMERA_COMMAND"; positionThree: Vec3; targetThree: Vec3; instant?: boolean }
@@ -101,6 +104,7 @@ export function createInitialViewportState(queryConfig: StandaloneQueryConfig): 
     camSeq: 0,
     inspectorTab: "decisions",
     inspectorOpen: true,
+    lastAutoMonitorSessionKey: null,
     exportingUsdz: false,
   };
 }
@@ -175,6 +179,21 @@ export function viewportReducer(state: ViewportState, action: ViewportAction): V
       return { ...state, hoveredFace: null, selectedFace: null };
     case "SET_INSPECTOR_TAB":
       return { ...state, inspectorTab: action.tab };
+    case "OPEN_INSPECTOR_TAB":
+      return { ...state, inspectorOpen: true, inspectorTab: action.tab };
+    case "SYNC_PRINT_MONITOR_SESSION":
+      if (action.sessionKey === null) {
+        if (state.lastAutoMonitorSessionKey === null) return state;
+        return { ...state, lastAutoMonitorSessionKey: null };
+      }
+      if (action.sessionKey === state.lastAutoMonitorSessionKey) {
+        return state;
+      }
+      return {
+        ...state,
+        inspectorTab: "monitor",
+        lastAutoMonitorSessionKey: action.sessionKey,
+      };
     case "TOGGLE_INSPECTOR_OPEN":
       return { ...state, inspectorOpen: !state.inspectorOpen };
     case "SET_EXPORTING_USDZ":

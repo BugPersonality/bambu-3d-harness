@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --studio-bg: var(--color-background-primary, #0b0d12);
+  --studio-surface: var(--color-background-secondary, #121620);
+  --studio-surface-2: var(--color-background-tertiary, #1a202e);
+  --studio-text: var(--color-text-primary, #e6eaf2);
+  --studio-text-muted: var(--color-text-secondary, #94a3b8);
+  --studio-border: var(--color-border-primary, #263043);
+  --studio-accent: #38bdf8;
+  --studio-viewport-dark: #0f1117;
+  --studio-viewport-light: #f4f5f7;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--studio-bg);
+  color: var(--studio-text);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Compact subtle scrollbars for inspector panes */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}

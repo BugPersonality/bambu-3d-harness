@@ -1,0 +1,378 @@
+import {
+  Box,
+  Columns2,
+  Download,
+  Flame,
+  Grid3X3,
+  Layers,
+  MapPin,
+  RotateCcw,
+  Ruler,
+  Scissors,
+  SlidersHorizontal,
+} from "lucide-react";
+import type {
+  CaliperState,
+  FilamentPresetId,
+  LoadedModelData,
+  ScalePropId,
+  SectionAxis,
+  SectionState,
+  StudioViewMode,
+} from "../../types/studio";
+import { FILAMENT_PRESET_LIST } from "../../lib/materials";
+
+interface ViewportToolbarProps {
+  viewMode: StudioViewMode;
+  showPlate: boolean;
+  scaleProp: ScalePropId;
+  showOverhang: boolean;
+  showEdges: boolean;
+  filamentPreset: FilamentPresetId;
+  section: SectionState;
+  caliper: CaliperState;
+  pinMode: boolean;
+  hasPrevIteration: boolean;
+  hasGcode: boolean;
+  model: LoadedModelData | null;
+  exportingUsdz: boolean;
+  onSetViewMode: (mode: StudioViewMode) => void;
+  onTogglePlate: () => void;
+  onSetScaleProp: (prop: ScalePropId) => void;
+  onToggleOverhang: () => void;
+  onToggleEdges: () => void;
+  onSetFilamentPreset: (preset: FilamentPresetId) => void;
+  onSetSection: (section: SectionState) => void;
+  onToggleCaliper: () => void;
+  onClearCaliper: () => void;
+  onTogglePinMode: () => void;
+  onExportUsdz: () => void;
+  onResetCamera: () => void;
+}
+
+export function ViewportToolbar({
+  viewMode,
+  showPlate,
+  scaleProp,
+  showOverhang,
+  showEdges,
+  filamentPreset,
+  section,
+  caliper,
+  pinMode,
+  hasPrevIteration,
+  hasGcode,
+  model,
+  exportingUsdz,
+  onSetViewMode,
+  onTogglePlate,
+  onSetScaleProp,
+  onToggleOverhang,
+  onToggleEdges,
+  onSetFilamentPreset,
+  onSetSection,
+  onToggleCaliper,
+  onClearCaliper,
+  onTogglePinMode,
+  onExportUsdz,
+  onResetCamera,
+}: ViewportToolbarProps) {
+  const sectionRange = (() => {
+    if (!model) return { min: -60, max: 60 };
+    if (section.axis === "x") {
+      return {
+        min: Math.floor(model.bboxMinCadMm[0]) - 1,
+        max: Math.ceil(model.bboxMaxCadMm[0]) + 1,
+      };
+    }
+    if (section.axis === "y") {
+      return {
+        min: Math.floor(model.bboxMinCadMm[1]) - 1,
+        max: Math.ceil(model.bboxMaxCadMm[1]) + 1,
+      };
+    }
+    return {
+      min: Math.floor(model.bboxMinCadMm[2]) - 1,
+      max: Math.ceil(model.bboxMaxCadMm[2]) + 1,
+    };
+  })();
+
+  const handleAxisChange = (axis: SectionAxis) => {
+    if (axis === "none") {
+      onSetSection({ axis: "none", offsetMm: 0, invert: false });
+      return;
+    }
+    const centerVal =
+      axis === "x"
+        ? (model?.centerCadMm[0] ?? 0)
+        : axis === "y"
+          ? (model?.centerCadMm[1] ?? 0)
+          : (model?.centerCadMm[2] ?? 10);
+    onSetSection({ axis, offsetMm: Number(centerVal.toFixed(1)), invert: section.invert });
+  };
+
+  return (
+    <div className="pointer-events-none absolute bottom-3 left-3 right-3 z-20 flex flex-col items-center gap-2">
+      {/* Contextual Solid Section Plane Slider */}
+      {viewMode === "inspect" && section.axis !== "none" && (
+        <div className="pointer-events-auto flex items-center gap-3 rounded-xl bg-slate-950/92 border border-sky-500/50 px-3.5 py-2 text-xs text-slate-200 backdrop-blur shadow-xl">
+          <span className="font-mono uppercase text-sky-300 font-semibold">
+            Section {section.axis.toUpperCase()}
+          </span>
+          <input
+            aria-label="Section plane offset mm"
+            type="range"
+            min={sectionRange.min}
+            max={sectionRange.max}
+            step={0.5}
+            value={section.offsetMm}
+            onChange={(e) =>
+              onSetSection({ ...section, offsetMm: Number(e.target.value) })
+            }
+            className="w-40 accent-sky-400"
+          />
+          <span className="font-mono text-slate-300 w-16 text-right">
+            {section.offsetMm.toFixed(1)} mm
+          </span>
+          <button
+            type="button"
+            onClick={() => onSetSection({ ...section, invert: !section.invert })}
+            className={`rounded px-2 py-0.5 text-[11px] border cursor-pointer ${
+              section.invert
+                ? "bg-sky-500/20 border-sky-400 text-sky-200"
+                : "bg-slate-900 border-slate-700 text-slate-300"
+            }`}
+          >
+            Invert
+          </button>
+          <button
+            type="button"
+            onClick={() => handleAxisChange("none")}
+            className="text-slate-400 hover:text-white text-[11px] cursor-pointer"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
+      {/* Main Floating Inspection Dock */}
+      <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-xl bg-slate-950/90 border border-slate-700/80 px-2 py-1.5 backdrop-blur shadow-2xl text-xs">
+        {/* View Mode Switcher */}
+        <div className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1">
+          <button
+            type="button"
+            onClick={() => onSetViewMode("inspect")}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
+              viewMode === "inspect"
+                ? "bg-sky-500/25 text-sky-200"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Box className="w-3.5 h-3.5" />
+            3D
+          </button>
+          <button
+            type="button"
+            onClick={() => onSetViewMode("diff")}
+            title={hasPrevIteration ? "Side-by-side synchronized iteration diff" : "Diff view"}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
+              viewMode === "diff"
+                ? "bg-sky-500/25 text-sky-200"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Columns2 className="w-3.5 h-3.5" />
+            Diff
+          </button>
+          <button
+            type="button"
+            onClick={() => onSetViewMode("gcode")}
+            title={hasGcode ? "Inspect sliced plate.gcode.3mf layers" : "G-code Layer Scrubber"}
+            className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
+              viewMode === "gcode"
+                ? "bg-sky-500/25 text-sky-200"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            G-code
+          </button>
+        </div>
+
+        {/* Plate Toggle */}
+        <button
+          type="button"
+          onClick={onTogglePlate}
+          title="Toggle virtual 256³ mm Bambu Lab P2S PEI build plate"
+          className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
+            showPlate
+              ? "bg-slate-800 border-slate-600 text-slate-100"
+              : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Grid3X3 className="w-3.5 h-3.5" />
+          <span className="hidden md:inline">Plate</span>
+        </button>
+
+        {/* Scale Reference Props Selector */}
+        {viewMode === "inspect" && (
+          <select
+            aria-label="Scale reference prop"
+            value={scaleProp}
+            onChange={(e) => onSetScaleProp(e.target.value as ScalePropId)}
+            className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
+          >
+            <option value="none">Scale: Off</option>
+            <option value="coin_eur1">€1 Coin (23.25mm)</option>
+            <option value="credit_card">Credit Card (85.6mm)</option>
+            <option value="aa_battery">AA Battery (50.5mm)</option>
+          </select>
+        )}
+
+        {/* Filament Material Preset */}
+        {viewMode !== "gcode" && (
+          <select
+            aria-label="Filament spool preview"
+            value={filamentPreset}
+            onChange={(e) => onSetFilamentPreset(e.target.value as FilamentPresetId)}
+            className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
+          >
+            {FILAMENT_PRESET_LIST.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.shortLabel}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {/* Bed-Aware Overhang Heatmap */}
+        {viewMode !== "gcode" && (
+          <button
+            type="button"
+            data-testid="toggle-overhang"
+            onClick={onToggleOverhang}
+            title="Bed-Aware Overhang Heatmap (Emerald bed <=0.15mm; PLA 45°/55°, PETG-CF 40°/50°)"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
+              showOverhang
+                ? "bg-amber-500/20 border-amber-400/80 text-amber-200"
+                : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Flame className="w-3.5 h-3.5" />
+            <span>Overhang</span>
+          </button>
+        )}
+
+        {/* CAD Silhouette Edges */}
+        {viewMode === "inspect" && (
+          <button
+            type="button"
+            onClick={onToggleEdges}
+            title="Toggle CAD crease edges"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
+              showEdges
+                ? "bg-slate-800 border-slate-600 text-slate-100"
+                : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">Edges</span>
+          </button>
+        )}
+
+        {/* Solid Section Plane Selector */}
+        {viewMode === "inspect" && (
+          <div className="inline-flex items-center gap-0.5 rounded-lg bg-slate-900 border border-slate-800 px-1 py-0.5">
+            <Scissors className="w-3 h-3 text-slate-400 mx-1" />
+            {(["none", "x", "y", "z"] as SectionAxis[]).map((axis) => (
+              <button
+                key={axis}
+                type="button"
+                onClick={() => handleAxisChange(axis)}
+                className={`rounded px-1.5 py-0.5 text-[10px] font-mono uppercase cursor-pointer ${
+                  section.axis === axis
+                    ? "bg-sky-500/25 text-sky-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {axis === "none" ? "Off" : axis}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* 3D Caliper */}
+        {viewMode === "inspect" && (
+          <div className="inline-flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={onToggleCaliper}
+              title="3D Caliper (M): click A -> B to measure CAD mm"
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
+                caliper.active
+                  ? "bg-cyan-500/20 border-cyan-400 text-cyan-200"
+                  : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Ruler className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Caliper</span>
+            </button>
+            {caliper.pointACad && (
+              <button
+                type="button"
+                onClick={onClearCaliper}
+                title="Clear caliper measurement"
+                className="text-[10px] text-cyan-300 hover:text-white px-1 cursor-pointer"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Spatial Pin Comment Mode */}
+        {viewMode === "inspect" && (
+          <button
+            type="button"
+            onClick={onTogglePinMode}
+            title="Spatial Pin Mode (or Shift+Click mesh)"
+            className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 border cursor-pointer transition ${
+              pinMode
+                ? "bg-pink-500/20 border-pink-400 text-pink-200"
+                : "bg-transparent border-transparent text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <MapPin className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Pin</span>
+          </button>
+        )}
+
+        {/* AR Quick Look USDZ Export */}
+        {model && (
+          <button
+            type="button"
+            disabled={exportingUsdz}
+            onClick={onExportUsdz}
+            title="Export Apple AR Quick Look .usdz (true-to-scale meters)"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-slate-300 hover:text-white hover:bg-slate-800 border border-transparent cursor-pointer transition disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden lg:inline">{exportingUsdz ? "USDZ…" : "AR .usdz"}</span>
+          </button>
+        )}
+
+        {/* Reset Camera */}
+        {viewMode === "inspect" && (
+          <button
+            type="button"
+            onClick={onResetCamera}
+            title="Reset isometric framing"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer transition"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

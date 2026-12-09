@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "3d-harness": {
+      "command": "/Users/danildubov/.local/bin/uv",
+      "args": [
+        "--directory",
+        "/Users/danildubov/Code/3d-harness",
+        "run",
+        "harness-mcp"
+      ],
+      "env": {
+        "HARNESS_REPO_ROOT": "/Users/danildubov/Code/3d-harness"
+      }
+    }
+  }
+}

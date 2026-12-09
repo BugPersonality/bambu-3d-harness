@@ -1,0 +1,30 @@
+# Generated deterministically by scripts/sync_adapters.py — do not hand-edit.
+# Synchronized with .mcp.json, .agents/roles/*.toml, and plugin/mcp_config.json.
+features.multi_agent_v2 = true
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 8
+
+[agents.roles."cad-worker"]
+description = "Mutable 3D CAD and mesh worker building parametric build123d or hybrid manifold3d iterations inside an unlocked vNNN folder and running Tier 1/2 QA plus 4-sheet Render Pack."
+config_file = ".agents/roles/cad-worker.toml"
+
+[agents.roles."critic-reviewer"]
+description = "Clean-context read-only visual and DfAM critic running CADCodeVerify falsification VQA, Blind Functional Read, and fail-closed log_critic_review with zero builder bias."
+config_file = ".agents/roles/critic-reviewer.toml"
+
+[agents.roles."design-architect"]
+description = "Read-only 3D design architect owning jargon-free intake grilling, Track x Tier routing, visual concept selection, DfAM strategy, and Mini-ADR decision cards."
+config_file = ".agents/roles/design-architect.toml"
+
+[agents.roles."research-scout"]
+description = "Read-only scout for 3D model analogs, component dimensions/datasheets, workshop memory search, and read-only Bambu P2S telemetry."
+config_file = ".agents/roles/research-scout.toml"
+
+[mcp_servers."3d-harness"]
+command = "/Users/danildubov/.local/bin/uv"
+args = ["--directory", "/Users/danildubov/Code/3d-harness", "run", "harness-mcp"]
+
+[mcp_servers."3d-harness".env]
+HARNESS_REPO_ROOT = "/Users/danildubov/Code/3d-harness"

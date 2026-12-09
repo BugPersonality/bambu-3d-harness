@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="3D Harness">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141926"/>
+      <stop offset="100%" stop-color="#0B0F1A"/>
+    </linearGradient>
+    <linearGradient id="cubeTop" x1="64" y1="26" x2="64" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="cubeRight" x1="64" y1="54" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
+  <polygon points="64,28 96,46 64,64 32,46" fill="url(#cubeTop)"/>
+  <polygon points="32,46 64,64 64,98 32,80" fill="#1E293B" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round"/>
+  <polygon points="96,46 64,64 64,98 96,80" fill="url(#cubeRight)"/>
+  <polyline points="32,46 64,64 96,46" fill="none" stroke="#E0F2FE" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="64" y1="64" x2="64" y2="98" stroke="#E0F2FE" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="40" y1="70" x2="56" y2="79" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round"/>
+  <line x1="40" y1="60" x2="56" y2="69" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round" opacity="0.7"/>
+  <circle cx="64" cy="46" r="4.5" fill="#F8FAFC"/>
+</svg>

@@ -1,10 +1,12 @@
-.PHONY: sync lint typecheck test check-instructions studio-build check
+.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions studio-build check
+
+PLUGIN_INSTALL_DIR ?= $(HOME)/.gemini/config/plugins/3d-harness
 
 sync:
 	uv sync --python 3.12
 
 lint:
-	uv run ruff check src tests $(wildcard scripts)
+	uv run ruff check src tests $(wildcard scripts) $(wildcard plugin/hooks)
 
 typecheck:
 	uv run mypy src tests
@@ -12,12 +14,16 @@ typecheck:
 test:
 	uv run pytest
 
+sync-adapters:
+	uv run python scripts/sync_adapters.py
+
+install-plugin: sync-adapters
+	mkdir -p "$(PLUGIN_INSTALL_DIR)"
+	rsync -a --delete --exclude '.DS_Store' --exclude '__pycache__' plugin/ "$(PLUGIN_INSTALL_DIR)/"
+	@echo "Installed Antigravity plugin to $(PLUGIN_INSTALL_DIR)"
+
 check-instructions:
-	@if [ -f src/harness/validators/instruction_qa.py ]; then \
-		uv run python -m harness.validators.instruction_qa; \
-	else \
-		echo "[skip] instruction_qa not present yet (Stage M4)"; \
-	fi
+	uv run python -m harness.validators.instruction_qa
 
 studio-build:
 	@if [ -f studio/package.json ]; then \

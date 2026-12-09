@@ -18,7 +18,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from harness.validators.instruction_qa import sync_adapters
+from harness.adapter_sync import sync_adapters
 
 
 def main(argv: Sequence[str] | None = None) -> int:

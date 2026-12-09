@@ -1,0 +1,1008 @@
+"""Pure in-memory FDM geometry analysis checks for Tier 1 Geometry QA.
+
+All mesh, envelope, overhang, Z-slice, bridge/cantilever, and stability analyzers
+operate purely on in-memory ``trimesh.Trimesh`` / ``manifold3d.Manifold`` geometry
+and a :class:`harness.contracts.CalibrationProfile` — with zero Pillow rendering
+and zero disk output side effects.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import manifold3d
+import numpy as np
+import trimesh
+from shapely.geometry import Point, Polygon, box
+from shapely.geometry.base import BaseGeometry
+
+from harness.cad_lib.profiles import (
+    get_bridge_limit_mm,
+    get_min_wall_mm,
+    get_overhang_thresholds,
+    normalize_material_id,
+)
+from harness.config import (
+    AUTO_BRIM_MAX_ASPECT_RATIO,
+    AUTO_BRIM_MIN_FOOTPRINT_MM2,
+    BED_FOOTPRINT_Z_MAX_MM,
+    CANTILEVER_MAX_MM,
+    NOZZLE_DIAMETER_MM,
+    WALL_HARD_FAIL_MM,
+    WALL_WARN_MM,
+)
+from harness.contracts import (
+    CalibrationProfile,
+    FloatingIsland,
+    OverhangSummary,
+    QAFinding,
+    Severity,
+    StabilitySummary,
+    Vec3,
+    WallThicknessSummary,
+)
+from harness.io_atomic import sha256_file
+from harness.mesh.slicing import (
+    MIN_STANDALONE_THIN_AREA_MM2,
+    cross_section_to_shapely,
+    iter_polygons,
+    morphological_thin_regions,
+)
+
+
+@dataclass(frozen=True)
+class BRepStepCheckResult:
+    """Outcome of optional OCCT STEP B-Rep validation."""
+
+    brep_valid: bool | None
+    step_sha256: str | None
+    solid_count: int
+    findings: list[QAFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class EnvelopeCheckResult:
+    """Bounding box, build-volume, safe AMS envelope, and cutter keep-out checks."""
+
+    bbox_mm: Vec3
+    bbox_min_mm: Vec3
+    bbox_max_mm: Vec3
+    z_min_mm: float
+    exceeds_build_volume: bool
+    exceeds_safe_ams_envelope: bool
+    intersects_cutter_zone: bool
+    findings: list[QAFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class OverhangCheckResult:
+    """Bed-aware overhang classification summary and findings."""
+
+    summary: OverhangSummary
+    findings: list[QAFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ZSliceCheckResult:
+    """Layered 2D Z-slice analysis: walls, floating islands, bridges, and cantilevers."""
+
+    slices: list[tuple[float, BaseGeometry]]
+    walls: WallThicknessSummary
+    floating_islands: list[FloatingIsland]
+    max_bridge_span_mm: float
+    max_cantilever_mm: float
+    findings: list[QAFinding] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class StabilityCheckResult:
+    """Bed contact footprint, convex support hull, CoM projection, and brim findings."""
+
+    footprint_geom: BaseGeometry
+    hull_geom: BaseGeometry
+    summary: StabilitySummary
+    findings: list[QAFinding] = field(default_factory=list)
+
+
+def resolve_wall_thresholds_mm(profile: CalibrationProfile) -> tuple[float, float]:
+    """Return ``(hard_fail_mm, warn_mm)`` wall thresholds derived from nozzle diameter."""
+    if abs(profile.nozzle_diameter_mm - NOZZLE_DIAMETER_MM) < 1e-6:
+        return (WALL_HARD_FAIL_MM, WALL_WARN_MM)
+    scale = profile.nozzle_diameter_mm / NOZZLE_DIAMETER_MM
+    return (round(WALL_HARD_FAIL_MM * scale, 3), round(WALL_WARN_MM * scale, 3))
+
+
+def estimate_min_wall_mm(
+    slices: list[tuple[float, BaseGeometry]],
+    *,
+    fail_geoms: list[BaseGeometry] | None = None,
+    warn_geoms: list[BaseGeometry] | None = None,
+    target_geoms: list[BaseGeometry] | None = None,
+    target_mm: float = 1.2,
+    hard_fail_mm: float = WALL_HARD_FAIL_MM,
+    warn_mm: float = WALL_WARN_MM,
+) -> float | None:
+    """Estimate minimum feature wall thickness (mm) across Z-slices via binary search."""
+    non_empty = [g for _, g in slices if not g.is_empty and g.area >= MIN_STANDALONE_THIN_AREA_MM2]
+    if not non_empty:
+        return None
+
+    upper_w: float | None = None
+    lower_w = 0.05
+    candidate_geoms: list[BaseGeometry] = []
+
+    if fail_geoms:
+        upper_w = hard_fail_mm
+        candidate_geoms = fail_geoms[:4]
+    elif warn_geoms:
+        lower_w = hard_fail_mm
+        upper_w = warn_mm
+        candidate_geoms = warn_geoms[:4]
+    elif target_geoms:
+        lower_w = warn_mm
+        upper_w = target_mm
+        candidate_geoms = target_geoms[:4]
+    else:
+        step = max(1, len(non_empty) // 10)
+        sampled = non_empty[::step][:10]
+        lower_w = target_mm
+        for w in (2.5, 4.0, 8.0, 16.0, 32.0):
+            if w <= target_mm:
+                continue
+            hits = [g for g in sampled if morphological_thin_regions(g, w)]
+            if hits:
+                upper_w = w
+                candidate_geoms = hits[:4]
+                break
+            lower_w = w
+
+    if upper_w is None:
+        min_dim = min(
+            min(g.bounds[2] - g.bounds[0], g.bounds[3] - g.bounds[1]) for g in non_empty
+        )
+        return round(float(min_dim), 3)
+
+    lo = lower_w
+    hi = upper_w
+    for _ in range(10):
+        mid = 0.5 * (lo + hi)
+        if any(morphological_thin_regions(g, mid) for g in candidate_geoms):
+            hi = mid
+        else:
+            lo = mid
+    return round(hi, 3)
+
+
+def build_slice_heights(
+    mesh: trimesh.Trimesh,
+    z_min: float,
+    z_max: float,
+    slice_step_mm: float = 0.4,
+    max_slices: int = 120,
+) -> list[float]:
+    """Generate deterministic Z-slice elevations including critical horizontal-face transitions."""
+    height = z_max - z_min
+    if height <= 1e-4:
+        return []
+
+    first_z = z_min + min(0.10, height * 0.25)
+    top_z = z_max - min(0.08, height * 0.25)
+    if top_z <= first_z:
+        return [0.5 * (z_min + z_max)]
+
+    effective_step = max(slice_step_mm, height / max(1, max_slices - 20))
+    n_reg = max(2, math.ceil((top_z - first_z) / effective_step) + 1)
+    z_set: list[float] = [float(z) for z in np.linspace(first_z, top_z, n_reg)]
+
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    tris = np.asarray(mesh.triangles, dtype=np.float64)
+    horiz_mask = np.abs(normals[:, 2]) > 0.98
+    if np.any(horiz_mask):
+        horiz_z = np.mean(tris[horiz_mask, :, 2], axis=1)
+        unique_z = np.unique(np.round(horiz_z, 2))
+        if len(unique_z) > 40:
+            idx = np.linspace(0, len(unique_z) - 1, 40, dtype=int)
+            unique_z = unique_z[idx]
+        for hz in unique_z:
+            for offset in (-0.08, 0.08):
+                cand = float(hz) + offset
+                if z_min + 0.04 < cand < z_max - 0.04:
+                    z_set.append(cand)
+
+    z_set.sort()
+    deduped: list[float] = []
+    for z in z_set:
+        if not deduped or (z - deduped[-1]) >= 0.04:
+            deduped.append(z)
+    return deduped
+
+
+def check_brep_step(step_path: Path | None) -> BRepStepCheckResult:
+    """Validate optional ``.step`` file via OCCT ``BRepCheck_Analyzer`` (lazy OCCT import)."""
+    if step_path is None or not step_path.is_file():
+        return BRepStepCheckResult(brep_valid=None, step_sha256=None, solid_count=0)
+
+    step_sha256 = sha256_file(step_path)
+    findings: list[QAFinding] = []
+    try:
+        import build123d as bd
+        from OCP.BRepCheck import BRepCheck_Analyzer
+
+        step_shape = bd.import_step(str(step_path))
+        brep_valid = bool(BRepCheck_Analyzer(step_shape.wrapped).IsValid())
+        solid_count = len(list(step_shape.solids()))
+        if not brep_valid:
+            findings.append(
+                QAFinding(
+                    code="BREP_INVALID",
+                    severity=Severity.FAIL,
+                    message="OCCT BRepCheck_Analyzer reported invalid B-Rep topology in STEP file.",
+                    suggestion=(
+                        "Inspect fillets/chamfers and overlapping boolean faces in model.py."
+                    ),
+                )
+            )
+        if solid_count == 0:
+            findings.append(
+                QAFinding(
+                    code="NO_SOLIDS",
+                    severity=Severity.FAIL,
+                    message="STEP file contains zero closed B-Rep solids.",
+                    suggestion="Ensure sketch extrusions/booleans produce a closed solid body.",
+                )
+            )
+        return BRepStepCheckResult(
+            brep_valid=brep_valid,
+            step_sha256=step_sha256,
+            solid_count=solid_count,
+            findings=findings,
+        )
+    except Exception as exc:
+        findings.append(
+            QAFinding(
+                code="STEP_LOAD_ERROR",
+                severity=Severity.FAIL,
+                message=f"Failed to import STEP file via OCCT: {exc}",
+            )
+        )
+        return BRepStepCheckResult(
+            brep_valid=False,
+            step_sha256=step_sha256,
+            solid_count=0,
+            findings=findings,
+        )
+
+
+def count_mesh_solids(mesh: trimesh.Trimesh, manifold: manifold3d.Manifold | None) -> int:
+    """Count disconnected solid bodies in ``manifold`` (or via scipy face-adjacency graph)."""
+    if manifold is not None:
+        try:
+            return max(1, len(manifold.decompose()))
+        except Exception:
+            pass
+    try:
+        comps = trimesh.graph.connected_components(
+            mesh.face_adjacency,
+            nodes=np.arange(len(mesh.faces)),
+            engine="scipy",
+        )
+        return max(1, len(comps))
+    except Exception:
+        return 1
+
+
+def check_cutter_zone_intersection(
+    mesh: trimesh.Trimesh,
+    bbox_min: np.ndarray,
+    bbox_max: np.ndarray,
+    *,
+    plate_coordinates: bool = False,
+    build_volume_xy: tuple[float, float],
+    cutter_zone_xy: tuple[float, float],
+) -> bool:
+    """Check whether XY projection encroaches on the front-left filament cutter keep-out zone.
+
+    By default (``plate_coordinates=False``), CAD parts are centered on the build plate
+    at ``(build_x / 2, build_y / 2)`` matching Bambu Studio auto-placement.
+    Pass ``plate_coordinates=True`` to evaluate explicit plate coordinates.
+    """
+    build_x, build_y = build_volume_xy
+    cut_x, cut_y = cutter_zone_xy
+    if cut_x <= 0.0 or cut_y <= 0.0:
+        return False
+
+    verts_xy = np.asarray(mesh.vertices[:, :2], dtype=np.float64)
+    xmin, ymin = float(bbox_min[0]), float(bbox_min[1])
+    xmax, ymax = float(bbox_max[0]), float(bbox_max[1])
+
+    if plate_coordinates is True:
+        px = verts_xy[:, 0]
+        py = verts_xy[:, 1]
+    else:
+        cx = 0.5 * (xmin + xmax)
+        cy = 0.5 * (ymin + ymax)
+        px = verts_xy[:, 0] - cx + (build_x / 2.0)
+        py = verts_xy[:, 1] - cy + (build_y / 2.0)
+
+    if np.any((px > -1e-4) & (px < cut_x - 1e-4) & (py > -1e-4) & (py < cut_y - 1e-4)):
+        return True
+
+    cutter_rect = box(0.0, 0.0, cut_x, cut_y)
+    if float(px.max()) > 0.0 and float(px.min()) < cut_x and float(py.max()) > 0.0 and float(
+        py.min()
+    ) < cut_y:
+        tris_2d = np.stack([px, py], axis=1)[np.asarray(mesh.faces, dtype=np.int64)]
+        tri_xmin = tris_2d[:, :, 0].min(axis=1)
+        tri_xmax = tris_2d[:, :, 0].max(axis=1)
+        tri_ymin = tris_2d[:, :, 1].min(axis=1)
+        tri_ymax = tris_2d[:, :, 1].max(axis=1)
+        candidates = np.where(
+            (tri_xmax > 0.0) & (tri_xmin < cut_x) & (tri_ymax > 0.0) & (tri_ymin < cut_y)
+        )[0]
+        for idx in candidates:
+            poly = Polygon(tris_2d[idx])
+            if (
+                poly.is_valid
+                and poly.intersects(cutter_rect)
+                and poly.intersection(cutter_rect).area > 1e-4
+            ):
+                return True
+    return False
+
+
+def analyze_envelope_and_cutter(
+    mesh: trimesh.Trimesh,
+    *,
+    profile: CalibrationProfile,
+    ams_mode: bool = True,
+    plate_coordinates: bool = False,
+) -> EnvelopeCheckResult:
+    """Validate part bounding box against ``profile`` build volume, AMS envelope, and cutter."""
+    bx, by, bz = profile.build_volume_mm
+    sx, sy, sz = profile.safe_ams_envelope_mm
+    cx, cy = profile.cutter_exclusion_zone_mm
+
+    bounds = np.asarray(mesh.bounds, dtype=np.float64)
+    bmin = bounds[0]
+    bmax = bounds[1]
+    bext = bmax - bmin
+
+    bbox_mm: Vec3 = (
+        round(float(bext[0]), 4),
+        round(float(bext[1]), 4),
+        round(float(bext[2]), 4),
+    )
+    bbox_min_mm: Vec3 = (
+        round(float(bmin[0]), 4),
+        round(float(bmin[1]), 4),
+        round(float(bmin[2]), 4),
+    )
+    bbox_max_mm: Vec3 = (
+        round(float(bmax[0]), 4),
+        round(float(bmax[1]), 4),
+        round(float(bmax[2]), 4),
+    )
+    z_min_mm = float(bmin[2])
+
+    findings: list[QAFinding] = []
+    exceeds_build_volume = bool(
+        bext[0] > bx + 1e-4 or bext[1] > by + 1e-4 or bext[2] > bz + 1e-4
+    )
+    if exceeds_build_volume:
+        findings.append(
+            QAFinding(
+                code="EXCEEDS_BUILD_VOLUME",
+                severity=Severity.FAIL,
+                message=(
+                    f"Part dimensions {bbox_mm[0]:.1f} x {bbox_mm[1]:.1f} x {bbox_mm[2]:.1f} mm "
+                    f"exceed {profile.printer_model} build volume "
+                    f"({bx:.0f} x {by:.0f} x {bz:.0f} mm)."
+                ),
+                metric_value=max(bbox_mm),
+                threshold_value=max(bx, by, bz),
+                suggestion="Scale down or split the part with alignment pins/dovetails.",
+            )
+        )
+
+    exceeds_safe_ams_envelope = bool(
+        bext[0] > sx + 1e-4 or bext[1] > sy + 1e-4 or bext[2] > sz + 1e-4
+    )
+    if exceeds_safe_ams_envelope and not exceeds_build_volume:
+        findings.append(
+            QAFinding(
+                code="EXCEEDS_SAFE_AMS_ENVELOPE",
+                severity=Severity.WARN,
+                message=(
+                    f"Part dimensions {bbox_mm[0]:.1f} x {bbox_mm[1]:.1f} x {bbox_mm[2]:.1f} mm "
+                    f"exceed safe AMS envelope ({sx:.0f} x {sy:.0f} x {sz:.0f} mm)."
+                ),
+                metric_value=max(bbox_mm),
+                threshold_value=min(sx, sy, sz),
+                suggestion="Verify brim/prime-tower clearance and front-left cutter zone on plate.",
+            )
+        )
+
+    intersects_cutter_zone = bool(
+        ams_mode
+        and check_cutter_zone_intersection(
+            mesh,
+            bmin,
+            bmax,
+            plate_coordinates=plate_coordinates,
+            build_volume_xy=(bx, by),
+            cutter_zone_xy=(cx, cy),
+        )
+    )
+    if intersects_cutter_zone:
+        findings.append(
+            QAFinding(
+                code="CUTTER_EXCLUSION_ZONE",
+                severity=Severity.FAIL,
+                message=(
+                    f"Part XY footprint encroaches on the {profile.printer_model} front-left "
+                    f"filament-cutter exclusion zone (x <= {cx:.0f} mm, y <= {cy:.0f} mm)."
+                ),
+                location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
+                suggestion=(
+                    "Shift placement away from the front-left corner or reduce XY footprint."
+                ),
+            )
+        )
+
+    return EnvelopeCheckResult(
+        bbox_mm=bbox_mm,
+        bbox_min_mm=bbox_min_mm,
+        bbox_max_mm=bbox_max_mm,
+        z_min_mm=z_min_mm,
+        exceeds_build_volume=exceeds_build_volume,
+        exceeds_safe_ams_envelope=exceeds_safe_ams_envelope,
+        intersects_cutter_zone=intersects_cutter_zone,
+        findings=findings,
+    )
+
+
+def analyze_overhangs(
+    mesh: trimesh.Trimesh,
+    z_min: float,
+    *,
+    material: str,
+    profile: CalibrationProfile,
+    bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
+) -> OverhangCheckResult:
+    """Compute bed-aware overhang angles for downward triangles above ``min(z_min, 0) + bed_band``.
+
+    Outward triangle normal ``n_z < 0`` has overhang angle from vertical
+    ``theta = arcsin(clamp(-n_z, 0, 1))`` (verified empirically: 60-deg flare -> ``n_z = -0.866``).
+    """
+    mat_id = normalize_material_id(material)
+    safe_angle_deg, warn_max_angle_deg = get_overhang_thresholds(mat_id, profile=profile)
+
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    centroids_z = np.asarray(mesh.triangles_center[:, 2], dtype=np.float64)
+    total_tris = max(1, len(normals))
+
+    bed_cutoff = min(z_min, 0.0) + bed_band_z_mm
+    above_bed = centroids_z > bed_cutoff
+    downward = above_bed & (normals[:, 2] < -1e-6) & (areas > 1e-6)
+
+    if not np.any(downward):
+        summary = OverhangSummary(
+            material=mat_id,
+            safe_angle_deg=safe_angle_deg,
+            warn_max_angle_deg=warn_max_angle_deg,
+            bed_band_z_mm=bed_band_z_mm,
+            max_overhang_angle_deg=0.0,
+            warn_area_mm2=0.0,
+            high_risk_area_mm2=0.0,
+            warn_triangle_ratio=0.0,
+            high_risk_triangle_ratio=0.0,
+        )
+        return OverhangCheckResult(summary=summary, findings=[])
+
+    neg_nz = np.clip(-normals[downward, 2], 0.0, 1.0)
+    angles_deg = np.degrees(np.arcsin(neg_nz))
+    down_areas = areas[downward]
+
+    # Small tolerance 0.25 deg avoids floating-point jitter right on 45.0 deg chamfers
+    high_mask = angles_deg > (warn_max_angle_deg + 0.25)
+    warn_mask = (angles_deg > (safe_angle_deg + 0.25)) & (~high_mask)
+
+    summary = OverhangSummary(
+        material=mat_id,
+        safe_angle_deg=safe_angle_deg,
+        warn_max_angle_deg=warn_max_angle_deg,
+        bed_band_z_mm=bed_band_z_mm,
+        max_overhang_angle_deg=round(float(np.max(angles_deg)), 2),
+        warn_area_mm2=round(float(np.sum(down_areas[warn_mask])), 3),
+        high_risk_area_mm2=round(float(np.sum(down_areas[high_mask])), 3),
+        warn_triangle_ratio=round(float(np.sum(warn_mask)) / total_tris, 6),
+        high_risk_triangle_ratio=round(float(np.sum(high_mask)) / total_tris, 6),
+    )
+
+    findings: list[QAFinding] = []
+    if summary.high_risk_area_mm2 > 5.0:
+        findings.append(
+            QAFinding(
+                code="OVERHANG_HIGH_RISK",
+                severity=Severity.WARN,
+                message=(
+                    f"High-risk overhang area {summary.high_risk_area_mm2:.1f} mm^2 exceeds "
+                    f"{warn_max_angle_deg:.0f} deg (max {summary.max_overhang_angle_deg:.1f} deg) "
+                    f"for {mat_id}."
+                ),
+                metric_value=summary.max_overhang_angle_deg,
+                threshold_value=warn_max_angle_deg,
+                suggestion=(
+                    "Add 45-deg chamfers/ribs, reorient part, or enable Tree (Auto) supports."
+                ),
+            )
+        )
+    elif summary.warn_area_mm2 > 25.0:
+        findings.append(
+            QAFinding(
+                code="OVERHANG_WARN",
+                severity=Severity.WARN,
+                message=(
+                    f"Moderate overhang area {summary.warn_area_mm2:.1f} mm^2 in "
+                    f"{safe_angle_deg:.0f}-{warn_max_angle_deg:.0f} deg range for {mat_id}."
+                ),
+                metric_value=summary.max_overhang_angle_deg,
+                threshold_value=safe_angle_deg,
+                suggestion="Verify cooling or soften overhang angle to <= safe threshold.",
+            )
+        )
+
+    return OverhangCheckResult(summary=summary, findings=findings)
+
+
+def measure_bridges_and_cantilevers(
+    prev_geom: BaseGeometry,
+    curr_geom: BaseGeometry,
+    dz_mm: float,
+    safe_angle_deg: float,
+) -> tuple[float, float]:
+    """Return ``(max_bridge_span_mm, max_cantilever_mm)`` between consecutive Z-slices."""
+    if prev_geom.is_empty or curr_geom.is_empty or dz_mm <= 0.0:
+        return (0.0, 0.0)
+
+    reach = dz_mm * math.tan(math.radians(safe_angle_deg))
+    supported = prev_geom.buffer(max(0.05, reach))
+    unsupported = curr_geom.difference(supported)
+    if unsupported.is_empty:
+        return (0.0, 0.0)
+
+    max_bridge = 0.0
+    max_cantilever = 0.0
+    support_band = supported.buffer(0.15)
+
+    for comp in iter_polygons(unsupported):
+        if comp.area < 0.5:
+            continue
+        if comp.buffer(-0.15).is_empty:
+            continue
+        touch = comp.boundary.intersection(support_band)
+        if touch.is_empty:
+            continue
+
+        clusters = iter_polygons(touch.buffer(0.75))
+        if len(clusters) >= 2:
+            pair_max = 0.0
+            for i in range(len(clusters)):
+                for j in range(i + 1, len(clusters)):
+                    d = float(clusters[i].distance(clusters[j]))
+                    span = d + 1.5
+                    if span > pair_max:
+                        pair_max = span
+            mrr = comp.minimum_rotated_rectangle
+            if isinstance(mrr, Polygon) and len(mrr.exterior.coords) >= 4:
+                coords = list(mrr.exterior.coords)
+                edge1 = Point(coords[0]).distance(Point(coords[1]))
+                edge2 = Point(coords[1]).distance(Point(coords[2]))
+                max_span_bound = max(edge1, edge2)
+                pair_max = min(pair_max, max_span_bound)
+            if pair_max > max_bridge:
+                max_bridge = pair_max
+        else:
+            if comp.boundary.length > 1e-6 and touch.length >= 0.75 * comp.boundary.length:
+                mrr = comp.minimum_rotated_rectangle
+                if isinstance(mrr, Polygon) and len(mrr.exterior.coords) >= 4:
+                    coords = list(mrr.exterior.coords)
+                    edge1 = float(Point(coords[0]).distance(Point(coords[1])))
+                    edge2 = float(Point(coords[1]).distance(Point(coords[2])))
+                    enclosed_span = min(edge1, edge2) + 2.0 * max(0.05, reach)
+                    if enclosed_span > max_bridge:
+                        max_bridge = enclosed_span
+            else:
+                ext_coords = list(comp.exterior.coords)
+                if ext_coords:
+                    cant_reach = max(float(Point(pt).distance(touch)) for pt in ext_coords)
+                    if cant_reach > max_cantilever:
+                        max_cantilever = cant_reach
+
+    return (max_bridge, max_cantilever)
+
+
+def compute_com(mesh: trimesh.Trimesh) -> tuple[float, float, float]:
+    """Return 3D center of mass in CAD mm (watertight tetrahedral integral with safe fallback)."""
+    try:
+        com = np.asarray(mesh.center_mass, dtype=np.float64)
+        if com.shape == (3,) and np.all(np.isfinite(com)):
+            return (float(com[0]), float(com[1]), float(com[2]))
+    except Exception:
+        pass
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    mean = verts.mean(axis=0)
+    return (float(mean[0]), float(mean[1]), float(mean[2]))
+
+
+def dedupe_points_3d(points: list[Vec3], tol_mm: float = 2.0, limit: int = 32) -> list[Vec3]:
+    """Spatially deduplicate 3D diagnostic coordinates to keep JSON reports compact."""
+    kept: list[Vec3] = []
+    tol_sq = tol_mm * tol_mm
+    for pt in points:
+        if len(kept) >= limit:
+            break
+        if all(
+            (pt[0] - k[0]) ** 2 + (pt[1] - k[1]) ** 2 + (pt[2] - k[2]) ** 2 > tol_sq
+            for k in kept
+        ):
+            kept.append((round(pt[0], 2), round(pt[1], 2), round(pt[2], 2)))
+    return kept
+
+
+def analyze_z_slices(
+    mesh: trimesh.Trimesh,
+    manifold: manifold3d.Manifold | None,
+    *,
+    z_min_mm: float,
+    z_max_mm: float,
+    material: str,
+    profile: CalibrationProfile,
+    slice_step_mm: float = 0.4,
+    bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
+) -> ZSliceCheckResult:
+    """Slice ``manifold`` along Z and analyze wall thickness, islands, bridges, and cantilevers."""
+    mat_id = normalize_material_id(material)
+    safe_angle_deg, _ = get_overhang_thresholds(mat_id, profile=profile)
+    wall_target_mm = get_min_wall_mm(mat_id, profile=profile)
+    bridge_limit_mm = get_bridge_limit_mm(mat_id, profile=profile)
+    wall_hard_fail_mm, wall_warn_mm = resolve_wall_thresholds_mm(profile)
+
+    slices: list[tuple[float, BaseGeometry]] = []
+    if manifold is not None:
+        z_levels = build_slice_heights(mesh, z_min_mm, z_max_mm, slice_step_mm=slice_step_mm)
+        for z in z_levels:
+            cs = manifold.slice(z)
+            geom = cross_section_to_shapely(cs)
+            slices.append((z, geom))
+
+    hard_fail_count = 0
+    warn_count = 0
+    below_target_count = 0
+    fail_geoms: list[BaseGeometry] = []
+    warn_geoms: list[BaseGeometry] = []
+    target_geoms: list[BaseGeometry] = []
+    raw_thin_pts: list[Vec3] = []
+    floating_islands: list[FloatingIsland] = []
+    max_bridge_span_mm = 0.0
+    max_cantilever_mm = 0.0
+
+    # Whole part starting above bed band
+    if z_min_mm > bed_band_z_mm and slices:
+        first_z, first_geom = slices[0]
+        for comp in iter_polygons(first_geom):
+            c = comp.centroid
+            floating_islands.append(
+                FloatingIsland(
+                    layer_z_mm=round(z_min_mm, 3),
+                    centroid_cad_mm=(round(float(c.x), 3), round(float(c.y), 3), round(first_z, 3)),
+                    area_mm2=round(float(comp.area), 3),
+                )
+            )
+
+    prev_z: float | None = None
+    prev_geom: BaseGeometry | None = None
+    for z, geom in slices:
+        if not geom.is_empty:
+            fail_polys = morphological_thin_regions(geom, wall_hard_fail_mm)
+            if fail_polys:
+                hard_fail_count += len(fail_polys)
+                fail_geoms.append(geom)
+                for p in fail_polys:
+                    pt = p.representative_point()
+                    raw_thin_pts.append((float(pt.x), float(pt.y), float(z)))
+
+            warn_polys = morphological_thin_regions(geom, wall_warn_mm)
+            if warn_polys:
+                warn_count += len(warn_polys)
+                warn_geoms.append(geom)
+                for p in warn_polys:
+                    pt = p.representative_point()
+                    raw_thin_pts.append((float(pt.x), float(pt.y), float(z)))
+
+            target_polys = morphological_thin_regions(geom, wall_target_mm)
+            if target_polys:
+                below_target_count += len(target_polys)
+                target_geoms.append(geom)
+
+        if prev_geom is not None and prev_z is not None and not geom.is_empty:
+            if z > z_min_mm + bed_band_z_mm:
+                prev_tol = prev_geom.buffer(0.05) if not prev_geom.is_empty else Polygon()
+                for comp in iter_polygons(geom):
+                    if comp.area < 0.05:
+                        continue
+                    if prev_tol.is_empty or not comp.intersects(prev_tol):
+                        c = comp.centroid
+                        pt_3d = (round(float(c.x), 3), round(float(c.y), 3), round(float(z), 3))
+                        already_logged = any(
+                            abs(fi.centroid_cad_mm[0] - pt_3d[0]) < 1.0
+                            and abs(fi.centroid_cad_mm[1] - pt_3d[1]) < 1.0
+                            and abs(fi.layer_z_mm - z) < 0.6
+                            for fi in floating_islands
+                        )
+                        if not already_logged:
+                            floating_islands.append(
+                                FloatingIsland(
+                                    layer_z_mm=round(float(z), 3),
+                                    centroid_cad_mm=pt_3d,
+                                    area_mm2=round(float(comp.area), 3),
+                                )
+                            )
+
+            dz = z - prev_z
+            if 0.0 < dz <= 2.0 and not prev_geom.is_empty:
+                b_span, cant = measure_bridges_and_cantilevers(prev_geom, geom, dz, safe_angle_deg)
+                if b_span > max_bridge_span_mm:
+                    max_bridge_span_mm = b_span
+                if cant > max_cantilever_mm:
+                    max_cantilever_mm = cant
+
+        prev_z = z
+        prev_geom = geom
+
+    min_detected_mm = estimate_min_wall_mm(
+        slices,
+        fail_geoms=fail_geoms,
+        warn_geoms=warn_geoms,
+        target_geoms=target_geoms,
+        target_mm=wall_target_mm,
+        hard_fail_mm=wall_hard_fail_mm,
+        warn_mm=wall_warn_mm,
+    )
+    thin_pts_dedup = dedupe_points_3d(raw_thin_pts, tol_mm=2.0, limit=32)
+
+    walls = WallThicknessSummary(
+        min_detected_mm=min_detected_mm,
+        hard_fail_count=hard_fail_count,
+        warn_count=warn_count,
+        below_target_count=below_target_count,
+        target_mm=wall_target_mm,
+        sample_layers_checked=len(slices),
+        thin_regions_cad_mm=thin_pts_dedup,
+    )
+
+    findings: list[QAFinding] = []
+    if hard_fail_count > 0:
+        findings.append(
+            QAFinding(
+                code="THIN_WALL_HARD_FAIL",
+                severity=Severity.FAIL,
+                message=(
+                    f"Detected {hard_fail_count} slice regions thinner than "
+                    f"{wall_hard_fail_mm:.2f} mm (min detected {min_detected_mm or 0.0:.2f} mm); "
+                    f"unprintable on {profile.nozzle_diameter_mm:g} mm nozzle."
+                ),
+                location_cad_mm=thin_pts_dedup[0] if thin_pts_dedup else None,
+                metric_value=min_detected_mm,
+                threshold_value=wall_hard_fail_mm,
+                suggestion=f"Thicken wall features to >= {wall_target_mm:.1f} mm.",
+            )
+        )
+    elif warn_count > 0:
+        findings.append(
+            QAFinding(
+                code="THIN_WALL_WARN",
+                severity=Severity.WARN,
+                message=(
+                    f"Detected {warn_count} slice regions thinner than {wall_warn_mm:.2f} mm "
+                    f"(2-perimeter floor; min detected {min_detected_mm or 0.0:.2f} mm)."
+                ),
+                location_cad_mm=thin_pts_dedup[0] if thin_pts_dedup else None,
+                metric_value=min_detected_mm,
+                threshold_value=wall_warn_mm,
+                suggestion=f"Increase structural walls to >= {wall_target_mm:.1f} mm for {mat_id}.",
+            )
+        )
+    elif below_target_count > 0:
+        findings.append(
+            QAFinding(
+                code="THIN_WALL_BELOW_TARGET",
+                severity=Severity.INFO,
+                message=(
+                    f"Detected {below_target_count} slice regions below structural target "
+                    f"{wall_target_mm:.1f} mm for {mat_id} "
+                    f"(min detected {min_detected_mm or 0.0:.2f} mm)."
+                ),
+                location_cad_mm=thin_pts_dedup[0] if thin_pts_dedup else None,
+                metric_value=min_detected_mm,
+                threshold_value=wall_target_mm,
+                suggestion=(
+                    f"Consider thickening structural features to >= {wall_target_mm:.1f} mm "
+                    f"for {mat_id}."
+                ),
+            )
+        )
+
+    for island in floating_islands:
+        findings.append(
+            QAFinding(
+                code="FLOATING_ISLAND",
+                severity=Severity.FAIL,
+                message=(
+                    f"Unsupported floating island ({island.area_mm2:.2f} mm^2) starts in mid-air "
+                    f"at ({island.centroid_cad_mm[0]:.1f}, {island.centroid_cad_mm[1]:.1f}, "
+                    f"{island.layer_z_mm:.2f}) mm."
+                ),
+                location_cad_mm=island.centroid_cad_mm,
+                metric_value=island.area_mm2,
+                suggestion=(
+                    "Connect feature to build plate/main body, reorient, or add explicit supports."
+                ),
+            )
+        )
+
+    if max_bridge_span_mm > bridge_limit_mm:
+        findings.append(
+            QAFinding(
+                code="BRIDGE_SPAN_WARN",
+                severity=Severity.WARN,
+                message=(
+                    f"Unsupported bridge span {max_bridge_span_mm:.1f} mm exceeds "
+                    f"{bridge_limit_mm:.1f} mm recommended limit for {mat_id}."
+                ),
+                metric_value=round(max_bridge_span_mm, 2),
+                threshold_value=bridge_limit_mm,
+                suggestion="Add intermediate ribs, 45-deg chamfers, or tree supports.",
+            )
+        )
+
+    if max_cantilever_mm > CANTILEVER_MAX_MM:
+        findings.append(
+            QAFinding(
+                code="CANTILEVER_WARN",
+                severity=Severity.WARN,
+                message=(
+                    f"Unsupported cantilever {max_cantilever_mm:.1f} mm exceeds "
+                    f"{CANTILEVER_MAX_MM:.1f} mm threshold."
+                ),
+                metric_value=round(max_cantilever_mm, 2),
+                threshold_value=CANTILEVER_MAX_MM,
+                suggestion="Add a 45-deg gusset/chamfer underneath or reorient the part.",
+            )
+        )
+
+    return ZSliceCheckResult(
+        slices=slices,
+        walls=walls,
+        floating_islands=floating_islands,
+        max_bridge_span_mm=max_bridge_span_mm,
+        max_cantilever_mm=max_cantilever_mm,
+        findings=findings,
+    )
+
+
+def analyze_stability(
+    mesh: trimesh.Trimesh,
+    manifold: manifold3d.Manifold | None,
+    *,
+    z_min_mm: float,
+    height_mm: float,
+    bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
+) -> StabilityCheckResult:
+    """Compute bed contact footprint, convex support hull, CoM stability, and brim advisory."""
+    if manifold is not None and z_min_mm <= bed_band_z_mm:
+        foot_z = z_min_mm + min(0.10, max(0.02, height_mm * 0.2))
+        footprint_geom: BaseGeometry = cross_section_to_shapely(manifold.slice(foot_z))
+    else:
+        footprint_geom = Polygon()
+
+    bed_area = float(footprint_geom.area) if not footprint_geom.is_empty else 0.0
+    hull_geom: BaseGeometry = footprint_geom.convex_hull if bed_area > 1e-6 else Polygon()
+
+    com_cad = compute_com(mesh)
+    com_2d = Point(com_cad[0], com_cad[1])
+    com_inside = bool(
+        not hull_geom.is_empty and hull_geom.area > 1e-6 and hull_geom.covers(com_2d)
+    )
+
+    min_hull_radius_mm = 0.0
+    height_to_radius_ratio: float | None = None
+    if com_inside:
+        min_hull_radius_mm = max(0.0, float(com_2d.distance(hull_geom.boundary)))
+        if min_hull_radius_mm > 1e-6:
+            ratio = height_mm / min_hull_radius_mm
+            if math.isfinite(ratio):
+                height_to_radius_ratio = round(ratio, 3)
+
+    auto_brim_recommended = bool(
+        (not com_inside)
+        or (bed_area < AUTO_BRIM_MIN_FOOTPRINT_MM2)
+        or (
+            height_to_radius_ratio is not None
+            and height_to_radius_ratio > AUTO_BRIM_MAX_ASPECT_RATIO
+        )
+    )
+
+    summary = StabilitySummary(
+        bed_contact_area_mm2=round(bed_area, 3),
+        com_cad_mm=(round(com_cad[0], 3), round(com_cad[1], 3), round(com_cad[2], 3)),
+        com_inside_support_hull=com_inside,
+        min_hull_radius_mm=round(min_hull_radius_mm, 3),
+        height_to_radius_ratio=height_to_radius_ratio,
+        auto_brim_recommended=auto_brim_recommended,
+    )
+
+    findings: list[QAFinding] = []
+    if not com_inside:
+        findings.append(
+            QAFinding(
+                code="COM_OUTSIDE_SUPPORT_HULL",
+                severity=Severity.FAIL,
+                message=(
+                    f"Projected 3D Center of Mass ({com_cad[0]:.1f}, {com_cad[1]:.1f}) mm lies "
+                    f"outside bed support convex hull (contact area {bed_area:.1f} mm^2); "
+                    "part will tip over."
+                ),
+                location_cad_mm=summary.com_cad_mm,
+                metric_value=bed_area,
+                suggestion=(
+                    "Reorient part onto a wider flat face, add a base flange, or split geometry."
+                ),
+            )
+        )
+    elif auto_brim_recommended:
+        findings.append(
+            QAFinding(
+                code="AUTO_BRIM_RECOMMENDED",
+                severity=Severity.WARN,
+                message=(
+                    f"Auto-brim recommended (bed contact area {bed_area:.1f} mm^2, "
+                    f"H/r_min={height_to_radius_ratio})."
+                ),
+                metric_value=bed_area,
+                threshold_value=AUTO_BRIM_MIN_FOOTPRINT_MM2,
+                suggestion="Enable 5 mm outer brim (0.1 mm gap) in Bambu Studio.",
+            )
+        )
+
+    return StabilityCheckResult(
+        footprint_geom=footprint_geom,
+        hull_geom=hull_geom,
+        summary=summary,
+        findings=findings,
+    )
+
+
+__all__ = [
+    "BRepStepCheckResult",
+    "EnvelopeCheckResult",
+    "OverhangCheckResult",
+    "StabilityCheckResult",
+    "ZSliceCheckResult",
+    "analyze_envelope_and_cutter",
+    "analyze_overhangs",
+    "analyze_stability",
+    "analyze_z_slices",
+    "build_slice_heights",
+    "check_brep_step",
+    "check_cutter_zone_intersection",
+    "compute_com",
+    "count_mesh_solids",
+    "dedupe_points_3d",
+    "estimate_min_wall_mm",
+    "measure_bridges_and_cantilevers",
+    "resolve_wall_thresholds_mm",
+]

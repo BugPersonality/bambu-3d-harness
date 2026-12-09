@@ -213,6 +213,7 @@ def create_project(
     tier: CeremonyTier | str = CeremonyTier.T1_EXPRESS,
     *,
     title: str | None = None,
+    original_request: str | None = None,
     projects_dir: Path | None = None,
     repo_root: Path | None = None,
     date_str: str | None = None,
@@ -239,6 +240,11 @@ def create_project(
         raise FileExistsError(f"Project directory already exists: {project_dir}")
 
     project_title = (title or clean_slug.replace("-", " ").title()).strip()
+    clean_original_request = (
+        original_request.strip()
+        if original_request is not None and original_request.strip()
+        else clean_goal
+    )
 
     project_dir.mkdir(parents=True, exist_ok=False)
     for subdir in (
@@ -255,9 +261,14 @@ def create_project(
         f"- **Track:** `{track_enum.value}`\n"
         f"- **Ceremony Tier:** `{tier_enum.value}`\n"
         f"- **Default Material:** `pla_basic` (15 m² home office low-emission default)\n\n"
+        f"## Original User Request\n\n"
+        f"> Immutable reference preserved verbatim for Tier 3 critic completeness checks.\n\n"
+        f"{clean_original_request}\n\n"
         f"## Goal\n\n"
         f"{clean_goal}\n\n"
         f"## Key Dimensions & Fit Requirements\n\n"
+        f"- Tag every requirement with its provenance: `[user-stated]`, `[measured]`, "
+        f"or `[assumed]`.\n"
         f"- _Record physical measurements, mating objects, and clearance classes here._\n\n"
         f"## Constraints & Notes\n\n"
         f"- Bambu Lab P2S Combo (0.4 mm hardened steel nozzle, Textured PEI, AMS 2 Pro).\n"

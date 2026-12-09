@@ -237,72 +237,109 @@ export function formatDuration(seconds: number): string {
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
+export interface CameraFramingOptions {
+  fovDeg?: number;
+  aspect?: number;
+  fillRatio?: number;
+}
+
+const DEFAULT_CAMERA_FOV_DEG = 38;
+// Matches the 1600x1000 2x2 Render Pack panel aspect (~772x406) and wide Studio viewports
+const DEFAULT_CAMERA_ASPECT = 772 / 406;
+// Target nearest-corner NDC fraction (~65-70% total visible frame span matching software rasterizer)
+const DEFAULT_CAMERA_FILL_RATIO = 0.84;
+
+function presetViewDirectionThree(view: RenderPackView): THREE.Vector3 {
+  switch (view) {
+    case "front":
+      return new THREE.Vector3(0, 0, 1);
+    case "top":
+      return new THREE.Vector3(0, 1, 0.0005).normalize();
+    case "right":
+      return new THREE.Vector3(1, 0, 0);
+    case "section_x":
+      return new THREE.Vector3(0.92, 0.48, 0.45).normalize();
+    case "section_y":
+      return new THREE.Vector3(0.45, 0.48, 0.92).normalize();
+    case "overhang":
+      return new THREE.Vector3(0.78, 0.35, 0.78).normalize();
+    case "iso":
+    default:
+      return new THREE.Vector3(0.72, 0.62, 0.72).normalize();
+  }
+}
+
 /**
  * Compute deterministic Three.js Y-up camera position & target for standard CAD views
- * (shared by isometric Reset Camera and Render Pack views).
+ * (shared by isometric Reset Camera and Render Pack views), fitting the 8 bounding-box
+ * corners tightly into the perspective frustum from `fovDeg` and viewport `aspect`.
  */
 export function computePresetCameraPose(
   view: RenderPackView,
-  model: Pick<LoadedModelData, "centerCadMm" | "bboxSizeCadMm"> | null
+  model: Pick<LoadedModelData, "centerCadMm" | "bboxSizeCadMm"> | null,
+  options?: CameraFramingOptions
 ): { position: Vec3; target: Vec3 } {
   const centerThree = model ? cadToThreeMm(model.centerCadMm) : ([0, 10, 0] as Vec3);
-  const maxDim = model ? Math.max(25, ...model.bboxSizeCadMm) : 70;
-  const dist = maxDim * 1.9;
+  const bboxCad = model?.bboxSizeCadMm ?? ([50, 50, 30] as Vec3);
 
-  switch (view) {
-    case "front":
-      return {
-        position: [centerThree[0], centerThree[1], centerThree[2] + dist],
-        target: centerThree,
-      };
-    case "top":
-      return {
-        position: [centerThree[0], centerThree[1] + dist, centerThree[2] + 0.05],
-        target: centerThree,
-      };
-    case "right":
-      return {
-        position: [centerThree[0] + dist, centerThree[1], centerThree[2]],
-        target: centerThree,
-      };
-    case "section_x":
-      return {
-        position: [
-          centerThree[0] + dist * 0.92,
-          centerThree[1] + dist * 0.48,
-          centerThree[2] + dist * 0.45,
-        ],
-        target: centerThree,
-      };
-    case "section_y":
-      return {
-        position: [
-          centerThree[0] + dist * 0.45,
-          centerThree[1] + dist * 0.48,
-          centerThree[2] + dist * 0.92,
-        ],
-        target: centerThree,
-      };
-    case "overhang":
-      return {
-        position: [
-          centerThree[0] + dist * 0.78,
-          centerThree[1] + dist * 0.35,
-          centerThree[2] + dist * 0.78,
-        ],
-        target: centerThree,
-      };
-    case "iso":
-    default:
-      return {
-        position: [
-          centerThree[0] + dist * 0.72,
-          centerThree[1] + dist * 0.62,
-          centerThree[2] + dist * 0.72,
-        ],
-        target: centerThree,
-      };
+  const fovDeg =
+    typeof options?.fovDeg === "number" &&
+    Number.isFinite(options.fovDeg) &&
+    options.fovDeg > 5 &&
+    options.fovDeg < 150
+      ? options.fovDeg
+      : DEFAULT_CAMERA_FOV_DEG;
+  const aspect =
+    typeof options?.aspect === "number" && Number.isFinite(options.aspect) && options.aspect > 0.1
+      ? options.aspect
+      : DEFAULT_CAMERA_ASPECT;
+  const fillRatio =
+    typeof options?.fillRatio === "number" &&
+    Number.isFinite(options.fillRatio) &&
+    options.fillRatio > 0.15 &&
+    options.fillRatio < 0.98
+      ? options.fillRatio
+      : DEFAULT_CAMERA_FILL_RATIO;
+
+  const dir = presetViewDirectionThree(view);
+  const worldUp =
+    Math.abs(dir.y) > 0.995 ? new THREE.Vector3(0, 0, -1) : new THREE.Vector3(0, 1, 0);
+  const camRight = new THREE.Vector3().crossVectors(worldUp, dir).normalize();
+  const camUp = new THREE.Vector3().crossVectors(dir, camRight).normalize();
+
+  // CAD Z-up bbox [dx, dy, dz] -> Three.js Y-up half-extents [dx/2, dz/2, dy/2]
+  const hx = Math.max(0.5, Math.abs(bboxCad[0]) * 0.5);
+  const hy = Math.max(0.5, Math.abs(bboxCad[2]) * 0.5);
+  const hz = Math.max(0.5, Math.abs(bboxCad[1]) * 0.5);
+
+  const tanHalfV = Math.tan((fovDeg * Math.PI) / 360);
+  const tanHalfH = tanHalfV * aspect;
+
+  let fitDist = 12;
+  const corner = new THREE.Vector3();
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        corner.set(sx * hx, sy * hy, sz * hz);
+        const u = Math.abs(corner.dot(camRight));
+        const v = Math.abs(corner.dot(camUp));
+        const d = corner.dot(dir);
+        const reqH = d + u / (fillRatio * tanHalfH);
+        const reqV = d + v / (fillRatio * tanHalfV);
+        if (reqH > fitDist) fitDist = reqH;
+        if (reqV > fitDist) fitDist = reqV;
+      }
+    }
   }
+
+  return {
+    position: [
+      normalizeZero(centerThree[0] + dir.x * fitDist),
+      normalizeZero(centerThree[1] + dir.y * fitDist),
+      normalizeZero(centerThree[2] + dir.z * fitDist),
+    ],
+    target: centerThree,
+  };
 }
 
 /**

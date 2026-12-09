@@ -28,12 +28,14 @@ from harness.contracts import CalibrationProfile, Vec3
 from harness.io_atomic import atomic_write_bytes
 from harness.topopt.spec import (
     CylinderRegion,
+    MeshRegion,
     RegionSpec,
     TopOptSpec,
     VoxelGrid,
     estimate_solve_time_s,
     expand_load_cases_with_perturbations,
     get_material_elasticity,
+    symmetry_voxel_divisor,
 )
 
 # Dark studio engineering palette
@@ -209,6 +211,193 @@ def _draw_ortho_region(
     return (0.5 * (x_min + x_max), 0.5 * (y_min + y_max))
 
 
+_PILL_BG: Final[tuple[int, int, int, int]] = (13, 16, 24, 236)
+_LEADER_ALPHA: Final[int] = 175
+_MESH_BADGE_SUFFIX: Final[str] = " [mesh]"
+
+
+def _text_size(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> tuple[float, float]:
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return (float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]))
+
+
+def _fit_text_word_boundary(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    max_width_px: float,
+) -> str:
+    """Fit ``text`` strictly within ``max_width_px``, breaking at word/underscore boundaries."""
+    if _text_size(draw, text, font)[0] <= max_width_px:
+        return text
+    if max_width_px <= 12.0:
+        return "…"
+    # Try splitting on spaces, underscores, or hyphens so words are never chopped mid-word
+    tokens: list[str] = []
+    cur = ""
+    for ch in text:
+        if ch in {" ", "_", "-"}:
+            if cur:
+                tokens.append(cur)
+                cur = ""
+            tokens.append(ch)
+        else:
+            cur += ch
+    if cur:
+        tokens.append(cur)
+
+    # Greedily keep whole tokens while adding ellipsis stays within max_width_px
+    best = ""
+    acc = ""
+    for tok in tokens:
+        cand = acc + tok
+        trimmed = cand.rstrip(" _-")
+        if trimmed and _text_size(draw, trimmed + "…", font)[0] <= max_width_px:
+            best = trimmed + "…"
+            acc = cand
+        elif tok not in {" ", "_", "-"}:
+            break
+    if best:
+        return best
+
+    # Single very long unbreakable token: trim cleanly with ellipsis
+    lo, hi = 1, len(text)
+    ans = "…"
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = text[:mid].rstrip(" _-") + "…"
+        if _text_size(draw, cand, font)[0] <= max_width_px:
+            ans = cand
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return ans
+
+
+def _boxes_overlap(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    *,
+    pad: float = 3.0,
+) -> bool:
+    return not (
+        a[2] + pad <= b[0]
+        or b[2] + pad <= a[0]
+        or a[3] + pad <= b[1]
+        or b[3] + pad <= a[1]
+    )
+
+
+def _place_callout_pill(
+    draw: ImageDraw.ImageDraw,
+    anchor: tuple[float, float],
+    text: str,
+    color: tuple[int, int, int, int],
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    bounds: tuple[float, float, float, float],
+    domain_px_box: tuple[float, float, float, float],
+    placed_boxes: list[tuple[float, float, float, float]],
+    *,
+    default_top: bool = True,
+) -> None:
+    """Draw a high-contrast pill callout with collision-free staggering and leader line."""
+    bx0, by0, bx1, by1 = bounds
+    max_pill_w = max(40.0, (bx1 - bx0) - 12.0)
+    fitted = _fit_text_word_boundary(draw, text, font, max_pill_w - 12.0)
+    tw, th = _text_size(draw, fitted, font)
+    pad_x, pad_y = 6.0, 3.0
+    pw = tw + 2.0 * pad_x
+    ph = th + 2.0 * pad_y
+
+    ax, ay = anchor
+    dx0, dy0, dx1, dy1 = domain_px_box
+    dom_mid_y = 0.5 * (dy0 + dy1)
+    dom_h = max(dy1 - dy0, 1.0)
+    prefer_top = default_top if abs(ay - dom_mid_y) < 0.15 * dom_h else ay < dom_mid_y
+
+    # Keep callout bands clear of both the domain box and any external load arrow tips
+    top_base = min(dy0, ay) - ph - 12.0
+    bot_base = max(dy1, ay) + 12.0
+    row_step = ph + 7.0
+    top_band_ys = [top_base - row * row_step for row in range(4)]
+    bot_band_ys = [bot_base + row * row_step for row in range(4)]
+    band_ys = (top_band_ys + bot_band_ys) if prefer_top else (bot_band_ys + top_band_ys)
+
+    candidates: list[tuple[float, float]] = []
+    # When anchor extends past domain (e.g. external load arrow tip), prefer flanking it cleanly
+    if ay > dy1 + 4.0 or ay < dy0 - 4.0:
+        candidates.append((ax + 10.0, ay - 0.5 * ph))
+        candidates.append((ax - pw - 10.0, ay - 0.5 * ph))
+    for cy_top in band_ys:
+        if by0 <= cy_top and cy_top + ph <= by1:
+            for dx_shift in (0.0, -pw * 0.6, pw * 0.6, -pw * 1.2, pw * 1.2, -pw * 1.8, pw * 1.8):
+                candidates.append((ax - 0.5 * pw + dx_shift, cy_top))
+
+    # Side margin slots (left & right of domain)
+    for dy_shift in (0.0, -row_step, row_step, -2.0 * row_step, 2.0 * row_step):
+        candidates.append((dx1 + 12.0, ay - 0.5 * ph + dy_shift))
+        candidates.append((dx0 - pw - 12.0, ay - 0.5 * ph + dy_shift))
+
+    # Local fallback slots near anchor
+    for dy_shift in (-ph - 8.0, 8.0, -2.0 * row_step, 2.0 * row_step):
+        for dx_shift in (8.0, -pw - 8.0, -0.5 * pw):
+            candidates.append((ax + dx_shift, ay + dy_shift))
+
+    chosen: tuple[float, float, float, float] | None = None
+    best_overlap_score = math.inf
+    best_fallback: tuple[float, float, float, float] = (
+        min(max(ax - 0.5 * pw, bx0), bx1 - pw),
+        min(max(ay - 0.5 * ph, by0), by1 - ph),
+        min(max(ax - 0.5 * pw, bx0), bx1 - pw) + pw,
+        min(max(ay - 0.5 * ph, by0), by1 - ph) + ph,
+    )
+
+    for cx, cy in candidates:
+        lx0 = min(max(cx, bx0), bx1 - pw)
+        ly0 = min(max(cy, by0), by1 - ph)
+        cand_box = (lx0, ly0, lx0 + pw, ly0 + ph)
+        if not any(_boxes_overlap(cand_box, prev) for prev in placed_boxes):
+            chosen = cand_box
+            break
+        # Track lowest-overlap fallback just in case panel has extreme density
+        ov_area = 0.0
+        for prev in placed_boxes:
+            ox = max(0.0, min(cand_box[2], prev[2]) - max(cand_box[0], prev[0]))
+            oy = max(0.0, min(cand_box[3], prev[3]) - max(cand_box[1], prev[1]))
+            ov_area += ox * oy
+        dist = math.hypot(
+            0.5 * (cand_box[0] + cand_box[2]) - ax,
+            0.5 * (cand_box[1] + cand_box[3]) - ay,
+        )
+        score = ov_area * 100.0 + dist
+        if score < best_overlap_score:
+            best_overlap_score = score
+            best_fallback = cand_box
+
+    box_rect = chosen if chosen is not None else best_fallback
+    placed_boxes.append(box_rect)
+
+    # Leader line from anchor to nearest point on pill box when displaced
+    near_x = min(max(ax, box_rect[0]), box_rect[2])
+    near_y = min(max(ay, box_rect[1]), box_rect[3])
+    if math.hypot(near_x - ax, near_y - ay) > 4.0:
+        leader_col = (color[0], color[1], color[2], _LEADER_ALPHA)
+        draw.line([(ax, ay), (near_x, near_y)], fill=leader_col, width=1)
+        draw.ellipse((ax - 2.5, ay - 2.5, ax + 2.5, ay + 2.5), fill=color)
+
+    draw.rounded_rectangle(box_rect, radius=4, fill=_PILL_BG, outline=color, width=1)
+    draw.text(
+        (box_rect[0] + pad_x, box_rect[1] + pad_y - 1.0),
+        fitted,
+        fill=color,
+        font=font,
+    )
+
+
 def _draw_ortho_panel(
     draw: ImageDraw.ImageDraw,
     panel_box: tuple[int, int, int, int],
@@ -235,15 +424,15 @@ def _draw_ortho_panel(
     u_span = max(u_max - u_min, 1.0)
     v_span = max(v_max - v_min, 1.0)
 
-    # Extra margin so external force arrows fit comfortably inside panel
-    margin_frac = 0.24
+    # Extra margin so external force arrows and staggered callout pills fit cleanly
+    margin_frac = 0.28
     pad_u = u_span * margin_frac
     pad_v = v_span * margin_frac
     view_u0, view_u1 = u_min - pad_u, u_max + pad_u
     view_v0, view_v1 = v_min - pad_v, v_max + pad_v
 
-    plot_x0, plot_y0 = x0 + 28, y0 + 40
-    plot_x1, plot_y1 = x1 - 22, y1 - 30
+    plot_x0, plot_y0 = x0 + 20, y0 + 44
+    plot_x1, plot_y1 = x1 - 20, y1 - 32
     scale = min(
         (plot_x1 - plot_x0) / (view_u1 - view_u0),
         (plot_y1 - plot_y0) / (view_v1 - view_v0),
@@ -274,36 +463,46 @@ def _draw_ortho_panel(
     # Translucent design domain
     d0 = to_px(u_min, v_max)
     d1 = to_px(u_max, v_min)
-    draw.rectangle((d0[0], d0[1], d1[0], d1[1]), fill=_DOMAIN_FILL, outline=_DOMAIN_LINE, width=2)
+    dom_px_box = (min(d0[0], d1[0]), min(d0[1], d1[1]), max(d0[0], d1[0]), max(d0[1], d1[1]))
+    draw.rectangle(dom_px_box, fill=_DOMAIN_FILL, outline=_DOMAIN_LINE, width=2)
 
-    # Passive void (magenta) & passive solid (cyan)
-    for pv in spec.passive_void:
+    # Pass 1: Draw ALL geometry shapes & arrows FIRST so fills never cover text callouts
+    total_regions = (
+        len(spec.fixed_regions)
+        + len(spec.load_cases)
+        + len(spec.passive_solid)
+        + len(spec.passive_void)
+    )
+    compact_tags = total_regions > 4
+
+    void_anchors: list[tuple[tuple[float, float], str]] = []
+    for idx, pv in enumerate(spec.passive_void, start=1):
         c = _draw_ortho_region(draw, pv.region, ax_u, ax_v, to_px, _VOID_FILL, _VOID_LINE)
-        draw.text((c[0] + 4, c[1] - 6), pv.name[:12], fill=_VOID_LINE, font=font_small)
-    for ps in spec.passive_solid:
-        c = _draw_ortho_region(draw, ps.region, ax_u, ax_v, to_px, _SOLID_FILL, _SOLID_LINE)
-        draw.text((c[0] + 4, c[1] - 6), ps.name[:12], fill=_SOLID_LINE, font=font_small)
+        lbl = f"V{idx}" if compact_tags else f"V{idx} {pv.name}"
+        void_anchors.append((c, lbl))
 
-    # Fixed supports (green)
-    for fr in spec.fixed_regions:
+    solid_anchors: list[tuple[tuple[float, float], str]] = []
+    for idx, ps in enumerate(spec.passive_solid, start=1):
+        c = _draw_ortho_region(draw, ps.region, ax_u, ax_v, to_px, _SOLID_FILL, _SOLID_LINE)
+        lbl = f"K{idx}" if compact_tags else f"K{idx} {ps.name}"
+        solid_anchors.append((c, lbl))
+
+    support_anchors: list[tuple[tuple[float, float], str]] = []
+    for idx, fr in enumerate(spec.fixed_regions, start=1):
         c = _draw_ortho_region(
             draw, fr.region, ax_u, ax_v, to_px, _SUPPORT_FILL, _SUPPORT_LINE, width=3
         )
         axes_tag = "".join(a for a, on in zip(("X", "Y", "Z"), fr.axes, strict=True) if on)
-        draw.text(
-            (c[0] + 5, c[1] - 12),
-            f"{fr.name[:10]} [{axes_tag}]",
-            fill=_SUPPORT_LINE,
-            font=font_small,
-        )
+        lbl = f"S{idx} [{axes_tag}]" if compact_tags else f"S{idx} {fr.name} [{axes_tag}]"
+        support_anchors.append((c, lbl))
 
-    # Load vectors (red)
+    load_anchors: list[tuple[tuple[float, float], str]] = []
     max_f = max(
         math.sqrt(lc.force_n[0] ** 2 + lc.force_n[1] ** 2 + lc.force_n[2] ** 2)
         for lc in spec.load_cases
     )
-    arrow_px_max = 0.19 * min(plot_x1 - plot_x0, plot_y1 - plot_y0)
-    for lc in spec.load_cases:
+    arrow_px_max = 0.18 * min(plot_x1 - plot_x0, plot_y1 - plot_y0)
+    for idx, lc in enumerate(spec.load_cases, start=1):
         _draw_ortho_region(draw, lc.region, ax_u, ax_v, to_px, _LOAD_FILL, _LOAD_COLOR, width=2)
         center = _region_center(lc.region)
         p_start = to_px(center[ax_u], center[ax_v])
@@ -314,9 +513,8 @@ def _draw_ortho_panel(
             length = max(22.0, arrow_px_max * (proj_mag / max(max_f, 1e-9)))
             p_end = (p_start[0] + (fu / proj_mag) * length, p_start[1] - (fv / proj_mag) * length)
             _draw_arrow(draw, p_start, p_end, _LOAD_COLOR, width=3, head_len=11.0)
-            label_pos = (p_end[0] + 5, p_end[1] - 12)
+            anchor_pt = p_end
         else:
-            # Force normal to this projection plane -> draw target circle
             draw.ellipse(
                 (p_start[0] - 7, p_start[1] - 7, p_start[0] + 7, p_start[1] + 7),
                 outline=_LOAD_COLOR,
@@ -326,17 +524,72 @@ def _draw_ortho_panel(
                 (p_start[0] - 2, p_start[1] - 2, p_start[0] + 2, p_start[1] + 2),
                 fill=_LOAD_COLOR,
             )
-            label_pos = (p_start[0] + 10, p_start[1] - 10)
-        draw.text(label_pos, f"{lc.name[:10]} {f_mag:.0f}N", fill=_LOAD_COLOR, font=font_small)
+            anchor_pt = p_start
+        lbl = f"L{idx} {f_mag:.0f}N" if compact_tags else f"L{idx} {lc.name} {f_mag:.0f}N"
+        load_anchors.append((anchor_pt, lbl))
 
-    # Axis triad & dimensions footer
-    draw.text(
-        (x0 + 14, y1 - 24),
+    # Pass 2: Place high-contrast collision-free pill labels
+    # Loads & Supports default above flat views; Passive Void & Solid default below -> zero crossing
+    label_bounds = (float(x0 + 8), float(y0 + 36), float(x1 - 8), float(y1 - 28))
+    placed: list[tuple[float, float, float, float]] = []
+    for anchor_pt, lbl in load_anchors:
+        _place_callout_pill(
+            draw,
+            anchor_pt,
+            lbl,
+            _LOAD_COLOR,
+            font_small,
+            label_bounds,
+            dom_px_box,
+            placed,
+            default_top=True,
+        )
+    for anchor_pt, lbl in support_anchors:
+        _place_callout_pill(
+            draw,
+            anchor_pt,
+            lbl,
+            _SUPPORT_LINE,
+            font_small,
+            label_bounds,
+            dom_px_box,
+            placed,
+            default_top=True,
+        )
+    for anchor_pt, lbl in void_anchors:
+        _place_callout_pill(
+            draw,
+            anchor_pt,
+            lbl,
+            _VOID_LINE,
+            font_small,
+            label_bounds,
+            dom_px_box,
+            placed,
+            default_top=False,
+        )
+    for anchor_pt, lbl in solid_anchors:
+        _place_callout_pill(
+            draw,
+            anchor_pt,
+            lbl,
+            _SOLID_LINE,
+            font_small,
+            label_bounds,
+            dom_px_box,
+            placed,
+            default_top=False,
+        )
+
+    # Axis triad & dimensions footer (strictly fitted within panel width)
+    footer = _fit_text_word_boundary(
+        draw,
         f"{axis_labels[0]}: {u_span:.1f} mm   {axis_labels[1]}: {v_span:.1f} mm   "
         f"(pitch {grid.dx_mm:.2f}x{grid.dy_mm:.2f}x{grid.dz_mm:.2f} mm)",
-        fill=_TEXT_MUTED,
-        font=font_small,
+        font_small,
+        float(x1 - x0 - 28),
     )
+    draw.text((x0 + 14, y1 - 24), footer, fill=_TEXT_MUTED, font=font_small)
 
 
 def _draw_iso_and_legend_panel(
@@ -358,10 +611,10 @@ def _draw_iso_and_legend_panel(
         font=font_title,
     )
 
-    # Split panel: left 62% isometric wireframe, right 38% legend + specs
-    iso_x0, iso_y0 = x0 + 18, y0 + 42
-    iso_x1 = x0 + int((x1 - x0) * 0.62)
-    iso_y1 = y1 - 18
+    # Split panel: left 50% isometric wireframe, right 50% legend + specs (zero right-edge clipping)
+    iso_x0, iso_y0 = x0 + 16, y0 + 42
+    iso_x1 = x0 + int((x1 - x0) * 0.50)
+    iso_y1 = y1 - 16
 
     ox, oy, oz = spec.origin_mm
     lx, ly, lz = spec.domain_mm
@@ -380,8 +633,8 @@ def _draw_iso_and_legend_panel(
     rel_dom = dom_corners - center
     proj_u = rel_dom @ right_vec
     proj_v = rel_dom @ up_vec
-    span_u = max(float(proj_u.max() - proj_u.min()), 1.0) * 1.45
-    span_v = max(float(proj_v.max() - proj_v.min()), 1.0) * 1.45
+    span_u = max(float(proj_u.max() - proj_u.min()), 1.0) * 1.48
+    span_v = max(float(proj_v.max() - proj_v.min()), 1.0) * 1.48
     scale = min((iso_x1 - iso_x0) / span_u, (iso_y1 - iso_y0) / span_v)
     icx = 0.5 * (iso_x0 + iso_x1)
     icy = 0.5 * (iso_y0 + iso_y1)
@@ -422,7 +675,15 @@ def _draw_iso_and_legend_panel(
         for lc in spec.load_cases
     )
     char_l = max(lx, ly, lz, 1.0)
-    for lc in spec.load_cases:
+    iso_placed: list[tuple[float, float, float, float]] = []
+    iso_bounds = (float(iso_x0), float(iso_y0), float(iso_x1 - 4), float(iso_y1 - 42))
+    iso_dom_box = (
+        float(icx - 0.3 * (iso_x1 - iso_x0)),
+        float(icy - 0.3 * (iso_y1 - iso_y0)),
+        float(icx + 0.3 * (iso_x1 - iso_x0)),
+        float(icy + 0.3 * (iso_y1 - iso_y0)),
+    )
+    for idx, lc in enumerate(spec.load_cases, start=1):
         lo, hi = lc.region.bounds_mm()
         draw_wire_box(lo, hi, _LOAD_COLOR, width=2)
         c3 = _region_center(lc.region)
@@ -435,10 +696,19 @@ def _draw_iso_and_legend_panel(
         )
         p0, p1 = proj(c3), proj(tip3)
         _draw_arrow(draw, p0, p1, _LOAD_COLOR, width=3, head_len=11.0)
-        draw.text((p1[0] + 4, p1[1] - 10), f"{f_mag:.0f}N", fill=_LOAD_COLOR, font=font_small)
+        _place_callout_pill(
+            draw,
+            p1,
+            f"L{idx} {f_mag:.0f}N",
+            _LOAD_COLOR,
+            font_small,
+            iso_bounds,
+            iso_dom_box,
+            iso_placed,
+        )
 
     # Build direction arrow in bottom-left of iso subpanel
-    b_origin = (iso_x0 + 34.0, iso_y1 - 28.0)
+    b_origin = (iso_x0 + 28.0, iso_y1 - 24.0)
     b_sign = 1.0 if spec.build_direction.startswith("+") else -1.0
     b_axis = spec.build_direction[1]
     b_vec = (
@@ -449,7 +719,7 @@ def _draw_iso_and_legend_panel(
     bu = float(np.array(b_vec) @ right_vec)
     bv = float(np.array(b_vec) @ up_vec)
     bn = max(math.hypot(bu, bv), 1e-6)
-    b_tip = (b_origin[0] + (bu / bn) * 34.0, b_origin[1] - (bv / bn) * 34.0)
+    b_tip = (b_origin[0] + (bu / bn) * 32.0, b_origin[1] - (bv / bn) * 32.0)
     _draw_arrow(draw, b_origin, b_tip, _BUILD_BADGE, width=3, head_len=10.0)
     draw.text(
         (b_tip[0] + 6, b_tip[1] - 8),
@@ -458,50 +728,87 @@ def _draw_iso_and_legend_panel(
         font=font_small,
     )
 
-    # Right column: legend & numerical specs
+    # Right column: solver specs + complete non-truncated Region Index legend
+    font_spec = _load_font(12)
+    font_leg = _load_font(11)
     rx = iso_x1 + 14
-    ry = y0 + 46
-    draw.line([(iso_x1 + 4, y0 + 42), (iso_x1 + 4, y1 - 14)], fill=_BORDER, width=1)
-    legend_items = [
-        (_SUPPORT_LINE, f"Fixed Supports ({len(spec.fixed_regions)})"),
-        (_LOAD_COLOR, f"Primary Loads ({len(spec.load_cases)})"),
-        (_SOLID_LINE, f"Passive Solid / Keep-In ({len(spec.passive_solid)})"),
-        (_VOID_LINE, f"Passive Void / Keep-Out ({len(spec.passive_void)})"),
-        (_DOMAIN_LINE, "Design Domain Envelope"),
-    ]
-    for color, label in legend_items:
-        draw.rectangle((rx, ry + 2, rx + 14, ry + 14), fill=color)
-        draw.text((rx + 22, ry), label, fill=_TEXT_PRIMARY, font=font_small)
-        ry += 24
-
-    ry += 10
-    draw.line([(rx, ry), (x1 - 16, ry)], fill=_BORDER, width=1)
-    ry += 12
+    ry = y0 + 42
+    col_w = float(x1 - 14 - rx)
+    draw.line([(iso_x1 + 4, y0 + 40), (iso_x1 + 4, y1 - 14)], fill=_BORDER, width=1)
 
     mat_el = get_material_elasticity(spec.material_id, profile=profile)
     eff_loads = expand_load_cases_with_perturbations(spec)
     est_s = estimate_solve_time_s(spec, grid)
+    sym_div = symmetry_voxel_divisor(spec, grid.nx, grid.ny)
     oh_text = f"Langelaar <= {grid.overhang_safe_deg:.0f} deg" if spec.overhang_filter else "OFF"
     pert_text = (
         f"+/-{spec.perturbation_ratio * 100:.0f}% ({len(eff_loads)} total)"
         if spec.inject_secondary_perturbations and spec.perturbation_ratio > 0
         else f"OFF ({len(eff_loads)} total)"
     )
+    sym_axes = "".join(
+        ax for ax, on in (("X", spec.symmetry_x), ("Y", spec.symmetry_y)) if on
+    )
+    sym_text = f"{sym_axes} ({sym_div}x FEM)" if sym_axes else "OFF"
 
     spec_lines = [
-        f"Material:   {spec.material_id.value} (Ez/Exy={mat_el.ez_over_exy:.2f})",
-        f"Domain:     {lx:.1f} x {ly:.1f} x {lz:.1f} mm",
-        f"Grid:       {grid.nx}x{grid.ny}x{grid.nz} ({grid.active_voxels:,} vox)",
-        f"Aspect:     build/trans = {grid.aspect_ratio_build_over_trans:.4f}",
-        f"Vol Frac:   {spec.volume_fraction * 100:.0f}% (rib >= {spec.min_member_size_mm:.1f} mm)",
-        f"Overhang:   {oh_text}",
-        f"Perturb:    {pert_text}",
-        "RBM Check:  6/6 DOF constrained (OK)",
-        f"Solver:     FP64 SA-AMG PCG, ~{est_s:.1f} s",
+        f"Material: {spec.material_id.value} (Ez/Exy={mat_el.ez_over_exy:.2f})",
+        f"Domain:   {lx:.1f} x {ly:.1f} x {lz:.1f} mm",
+        f"Grid:     {grid.nx}x{grid.ny}x{grid.nz} ({grid.active_voxels:,} vox)",
+        f"Aspect:   build/trans = {grid.aspect_ratio_build_over_trans:.4f}",
+        f"Vol Frac: {spec.volume_fraction * 100:.0f}% (rib >= {spec.min_member_size_mm:.1f} mm)",
+        f"Overhang: {oh_text}",
+        f"Perturb:  {pert_text}  | Sym: {sym_text}",
+        "RBM:      6/6 DOF constrained (OK)",
+        f"Solver:   FP64 SA-AMG PCG (~{est_s:.1f} s)",
     ]
     for line in spec_lines:
-        draw.text((rx, ry), line, fill=_TEXT_MUTED, font=font_small)
-        ry += 22
+        fitted = _fit_text_word_boundary(draw, line, font_spec, col_w)
+        draw.text((rx, ry), fitted, fill=_TEXT_MUTED, font=font_spec)
+        ry += 18
+
+    ry += 5
+    draw.line([(rx, ry), (x1 - 14, ry)], fill=_BORDER, width=1)
+    ry += 8
+
+    # Complete Region Index legend mapping S#/L#/K#/V# tags -> full readable names
+    legend_rows: list[tuple[tuple[int, int, int, int], str]] = []
+    for idx, fr in enumerate(spec.fixed_regions, start=1):
+        axes_tag = "".join(a for a, on in zip(("X", "Y", "Z"), fr.axes, strict=True) if on)
+        mesh_tag = _MESH_BADGE_SUFFIX if isinstance(fr.region, MeshRegion) else ""
+        legend_rows.append((_SUPPORT_LINE, f"S{idx}: {fr.name} [{axes_tag}]{mesh_tag}"))
+    for idx, lc in enumerate(spec.load_cases, start=1):
+        f_mag = math.sqrt(lc.force_n[0] ** 2 + lc.force_n[1] ** 2 + lc.force_n[2] ** 2)
+        mesh_tag = _MESH_BADGE_SUFFIX if isinstance(lc.region, MeshRegion) else ""
+        legend_rows.append((_LOAD_COLOR, f"L{idx}: {lc.name} ({f_mag:.0f}N){mesh_tag}"))
+    for idx, ps in enumerate(spec.passive_solid, start=1):
+        mesh_tag = _MESH_BADGE_SUFFIX if isinstance(ps.region, MeshRegion) else ""
+        legend_rows.append((_SOLID_LINE, f"K{idx}: {ps.name}{mesh_tag}"))
+    for idx, pv in enumerate(spec.passive_void, start=1):
+        mesh_tag = _MESH_BADGE_SUFFIX if isinstance(pv.region, MeshRegion) else ""
+        legend_rows.append((_VOID_LINE, f"V{idx}: {pv.name}{mesh_tag}"))
+
+    avail_h = max(20, (y1 - 12) - ry)
+    row_h = 17
+    max_single_col = avail_h // row_h
+    if len(legend_rows) <= max_single_col:
+        for color, text in legend_rows:
+            draw.rectangle((rx, ry + 2, rx + 10, ry + 12), fill=color)
+            fitted = _fit_text_word_boundary(draw, text, font_leg, col_w - 16.0)
+            draw.text((rx + 16, ry), fitted, fill=_TEXT_PRIMARY, font=font_leg)
+            ry += row_h
+    else:
+        # Clean 2-column legend layout when spec defines many regions (e.g. 10+ regions)
+        half_w = (col_w - 8.0) * 0.5
+        n_rows_col = max(1, min(max_single_col, math.ceil(len(legend_rows) / 2.0)))
+        for idx, (color, text) in enumerate(legend_rows[: n_rows_col * 2]):
+            col_i = idx // n_rows_col
+            row_i = idx % n_rows_col
+            cx = rx + col_i * (half_w + 8.0)
+            cy = ry + row_i * row_h
+            draw.rectangle((cx, cy + 2, cx + 9, cy + 11), fill=color)
+            fitted = _fit_text_word_boundary(draw, text, font_leg, half_w - 14.0)
+            draw.text((cx + 14, cy), fitted, fill=_TEXT_PRIMARY, font=font_leg)
 
 
 def render_bc_preview(
@@ -520,9 +827,9 @@ def render_bc_preview(
     font_h1 = _load_font(22)
     font_title = _load_font(16)
     font_badge = _load_font(13)
-    font_small = _load_font(13)
+    font_small = _load_font(12)
 
-    # Header bar
+    # Header bar with right-aligned badges so nothing ever clips past right margin
     header_h = 68
     draw.rectangle((0, 0, width, header_h), fill=_BG_HEADER)
     draw.line([(0, header_h), (width, header_h)], fill=_BORDER, width=1)
@@ -533,27 +840,22 @@ def render_bc_preview(
         font=font_h1,
     )
 
-    bx = 930
-    bx = _draw_badge(
-        draw, bx, 20, f"MAT: {spec.material_id.value.upper()}", (71, 85, 105, 255), font_badge
-    )
-    bx = _draw_badge(draw, bx, 20, f"BUILD {spec.build_direction}", _BUILD_BADGE, font_badge)
     oh_badge = (
         f"OVERHANG <= {grid.overhang_safe_deg:.0f} deg"
         if spec.overhang_filter
         else "OVERHANG: OFF"
     )
-    bx = _draw_badge(
-        draw,
-        bx,
-        20,
-        oh_badge,
-        _OVERHANG_BADGE if spec.overhang_filter else _PERTURB_COLOR,
-        font_badge,
-    )
-    _draw_badge(
-        draw, bx, 20, f"VF {spec.volume_fraction * 100:.0f}%", (99, 102, 241, 255), font_badge
-    )
+    badges: list[tuple[str, tuple[int, int, int, int]]] = [
+        (f"MAT: {spec.material_id.value.upper()}", (71, 85, 105, 255)),
+        (f"BUILD {spec.build_direction}", _BUILD_BADGE),
+        (oh_badge, _OVERHANG_BADGE if spec.overhang_filter else _PERTURB_COLOR),
+        (f"VF {spec.volume_fraction * 100:.0f}%", (99, 102, 241, 255)),
+    ]
+    badge_widths = [round(_text_size(draw, b_text, font_badge)[0]) + 20 for b_text, _ in badges]
+    total_badges_w = sum(badge_widths) + 10 * (len(badges) - 1)
+    bx = width - 20 - total_badges_w
+    for b_text, b_color in badges:
+        bx = _draw_badge(draw, bx, 20, b_text, b_color, font_badge)
 
     # 2x2 panel grid
     gap = 16

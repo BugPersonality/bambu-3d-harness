@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp import types
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from harness.asset_server import AssetSecurityError
 from harness.cad_lib.profiles import load_calibration_profile
@@ -56,6 +56,8 @@ from harness.studio_state import (
     sanitize_print_monitor_status,
 )
 from harness.validators.slicer_qa import extract_plate_objects_from_3mf
+
+PauseEvidenceKind = Literal["visual", "hms_critical", "thermal"]
 
 
 def _fmt_num(val: Any) -> str:
@@ -1554,11 +1556,31 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         ),
     )
     def tool_pause_print(
-        project_id: str | None = None,
-        reason: str = "",
-        evidence_frames: list[str] | None = None,
-        evidence_kind: str | None = None,
-        human_requested: bool = False,
+        project_id: Annotated[
+            str | None,
+            Field(description="Optional project ID scoping evidence paths and ledger logging."),
+        ] = None,
+        reason: Annotated[str, Field(description="Plain-language reason for pausing.")] = "",
+        evidence_frames: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Project-relative paths to >= 2 distinct snapshot images (required for visual)."
+                )
+            ),
+        ] = None,
+        evidence_kind: Annotated[
+            PauseEvidenceKind | None,
+            Field(
+                description=(
+                    "Fail-closed evidence type: 'visual' (>= 2 frames), 'hms_critical', "
+                    "or 'thermal'."
+                )
+            ),
+        ] = None,
+        human_requested: Annotated[
+            bool, Field(description="True only when the human explicitly requested a pause.")
+        ] = False,
     ) -> types.CallToolResult:
         return handle_pause_print(
             server,
@@ -1740,6 +1762,7 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
 
 
 __all__ = [
+    "PauseEvidenceKind",
     "handle_app_acknowledge_watchdog_alert",
     "handle_app_capture_bed_snapshot",
     "handle_app_resume_print",

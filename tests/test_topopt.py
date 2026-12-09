@@ -743,12 +743,26 @@ class TestMcpTopologyOptimizationTool:
             assert (v1_dir / "renders" / "bc_preview.png").is_file()
             assert (v1_dir / "topopt_report.json").is_file()
 
-            # 3. mode="solve" in unlocked v001 with export_iteration_artifacts=True
+            # 2b. mode="solve" without preview_approved=True fails closed mechanically
+            unapproved_res = tool_run_topology_optimization(
+                server,
+                project_id=proj_dir.name,
+                spec=good_spec,
+                mode="solve",
+                iteration="v001",
+            )
+            assert unapproved_res.isError is True
+            assert unapproved_res.structuredContent is not None
+            assert unapproved_res.structuredContent["error"] == "preview_approval_required"
+            assert not (v1_dir / "density_field.npz").exists()
+
+            # 3. mode="solve" in unlocked v001 with preview_approved=True & full artifacts
             solve_res = tool_run_topology_optimization(
                 server,
                 project_id=proj_dir.name,
                 spec=good_spec,
                 mode="solve",
+                preview_approved=True,
                 iteration="v001",
                 export_iteration_artifacts=True,
                 timeout_s=120,
@@ -818,6 +832,7 @@ class TestMcpTopologyOptimizationTool:
                     project_id=proj_dir.name,
                     spec=good_spec,
                     mode="solve",
+                    preview_approved=True,
                 )
             finally:
                 mp.undo()
@@ -912,7 +927,8 @@ class TestColdImportsAndSkillContract:
         assert "name: topology-optimization" in text
         assert not (skill_dir / "references").exists()
         assert "When TopOpt Fits" in text
-        assert "Four Plain-Language" in text
+        assert "preview_approved" in text
+        assert "Done when" in text
 
 
 # ---------------------------------------------------------------------------

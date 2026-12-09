@@ -489,6 +489,19 @@ class OverhangSummary(HarnessModel):
     high_risk_area_mm2: float = Field(default=0.0, ge=0.0)
     warn_triangle_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     high_risk_triangle_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
+    high_risk_regions_cad_mm: list[Vec3] = Field(default_factory=list)
+
+
+class SolidStabilitySummary(HarnessModel):
+    """Per-solid bed contact footprint, support radius, aspect ratio, and brim advisory."""
+
+    solid_index: int = Field(ge=0)
+    bed_contact_area_mm2: float = Field(ge=0.0)
+    height_mm: float = Field(ge=0.0)
+    support_radius_mm: float = Field(ge=0.0)
+    aspect_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    com_inside_support_hull: bool
+    auto_brim_recommended: bool = False
 
 
 class StabilitySummary(HarnessModel):
@@ -500,6 +513,7 @@ class StabilitySummary(HarnessModel):
     min_hull_radius_mm: float = Field(ge=0.0)
     height_to_radius_ratio: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     auto_brim_recommended: bool = False
+    per_solid: list[SolidStabilitySummary] = Field(default_factory=list)
 
 
 class GeometryQAReport(HarnessModel):
@@ -1270,6 +1284,17 @@ class StudioRenderLink(HarnessModel):
     url: str = Field(min_length=1)
 
 
+class StudioViewAsset(HarnessModel):
+    """Single selectable 3D model view (default, assembly, or plate) inside 3D Studio."""
+
+    id: str = Field(min_length=1)
+    label: str = Field(min_length=1)
+    kind: Literal["default", "assembly", "plate"] = "plate"
+    glb_url: str | None = None
+    stl_url: str | None = None
+    model_3mf_url: str | None = None
+
+
 class StudioArtifacts(HarnessModel):
     """Loopback URLs for the active iteration's renderable and printable artifacts."""
 
@@ -1279,6 +1304,7 @@ class StudioArtifacts(HarnessModel):
     model_3mf_url: str | None = None
     plate_gcode_3mf_url: str | None = None
     renders: list[StudioRenderLink] = Field(default_factory=list)
+    view_assets: list[StudioViewAsset] = Field(default_factory=list)
 
 
 class StudioStatePayload(HarnessModel):
@@ -1358,6 +1384,7 @@ __all__ = [
     "Sha256Hex",
     "SlicerQAReport",
     "SlicerWarning",
+    "SolidStabilitySummary",
     "StabilitySummary",
     "StagedAmsDryTicket",
     "StagedPrintTicket",
@@ -1365,6 +1392,7 @@ __all__ = [
     "StudioProjectSummary",
     "StudioRenderLink",
     "StudioStatePayload",
+    "StudioViewAsset",
     "TrackType",
     "Vec3",
     "VersionTag",

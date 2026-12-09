@@ -2,17 +2,75 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   LoadedModelData,
   StudioStatePayload,
+  StudioViewAsset,
   StudioViewMode,
 } from "../types/studio";
 import type { StandaloneQueryConfig, StudioMcpBridge } from "../lib/mcpBridge";
 import { verifyBboxAgainstQa } from "../lib/coords";
 import { disposeLoadedModel, loadModelFromBuffer } from "../lib/modelLoader";
 
+export interface PrimaryModelSource {
+  url: string;
+  format: "glb" | "stl" | "3mf";
+}
+
+export function resolveActiveViewAsset(
+  viewAssets: StudioViewAsset[] | null | undefined,
+  activeViewAssetId: string | null | undefined
+): StudioViewAsset | null {
+  if (!Array.isArray(viewAssets) || viewAssets.length === 0) return null;
+  if (activeViewAssetId) {
+    const matched = viewAssets.find((v) => v.id === activeViewAssetId);
+    if (matched) return matched;
+  }
+  return viewAssets[0] ?? null;
+}
+
+export function resolveModelSourceFromAsset(
+  asset: Pick<StudioViewAsset, "glb_url" | "stl_url" | "model_3mf_url"> | null | undefined
+): PrimaryModelSource | null {
+  if (!asset) return null;
+  if (asset.glb_url) return { url: asset.glb_url, format: "glb" };
+  if (asset.stl_url) return { url: asset.stl_url, format: "stl" };
+  if (asset.model_3mf_url) return { url: asset.model_3mf_url, format: "3mf" };
+  return null;
+}
+
+export function resolvePrimaryModelSource(params: {
+  queryGlbUrl: string | null | undefined;
+  renderPackMode: boolean;
+  previewGlbUrl: string | null | undefined;
+  modelStlUrl: string | null | undefined;
+  model3mfUrl: string | null | undefined;
+  selectedViewAsset?: StudioViewAsset | null;
+  fallbackViewAsset?: StudioViewAsset | null;
+}): PrimaryModelSource | null {
+  if (params.queryGlbUrl) {
+    const lower = params.queryGlbUrl.toLowerCase();
+    const format = lower.endsWith(".stl")
+      ? "stl"
+      : lower.endsWith(".3mf")
+        ? "3mf"
+        : "glb";
+    return { url: params.queryGlbUrl, format };
+  }
+  if (!params.renderPackMode && params.selectedViewAsset) {
+    const fromSelected = resolveModelSourceFromAsset(params.selectedViewAsset);
+    if (fromSelected) return fromSelected;
+  }
+  if (params.previewGlbUrl) return { url: params.previewGlbUrl, format: "glb" };
+  if (params.modelStlUrl) return { url: params.modelStlUrl, format: "stl" };
+  if (params.model3mfUrl) return { url: params.model3mfUrl, format: "3mf" };
+  return resolveModelSourceFromAsset(params.fallbackViewAsset);
+}
+
 export interface UseModelAssetsOptions {
   bridge: StudioMcpBridge;
   queryConfig: StandaloneQueryConfig;
   payload: StudioStatePayload | null;
   viewMode: StudioViewMode;
+  renderPackMode?: boolean;
+  selectedViewAsset?: StudioViewAsset | null;
   onModelSourceChange?: () => void;
   onPrimaryModelLoaded?: (loaded: LoadedModelData) => void;
 }
@@ -39,6 +97,8 @@ export function useModelAssets({
   queryConfig,
   payload,
   viewMode,
+  renderPackMode = false,
+  selectedViewAsset = null,
   onModelSourceChange,
   onPrimaryModelLoaded,
 }: UseModelAssetsOptions): UseModelAssetsResult {
@@ -84,24 +144,65 @@ export function useModelAssets({
   const activeProjectId = payload?.active_project_id ?? queryConfig.project;
   const assetBaseUrl = payload?.asset_base_url;
 
-  const primaryModelSource = useMemo<{
-    url: string;
-    format: "glb" | "stl" | "3mf";
-  } | null>(() => {
-    if (queryConfig.glbUrl) {
-      const lower = queryConfig.glbUrl.toLowerCase();
-      const format = lower.endsWith(".stl")
-        ? "stl"
-        : lower.endsWith(".3mf")
-          ? "3mf"
-          : "glb";
-      return { url: queryConfig.glbUrl, format };
-    }
-    if (previewGlbUrl) return { url: previewGlbUrl, format: "glb" };
-    if (modelStlUrl) return { url: modelStlUrl, format: "stl" };
-    if (model3mfUrl) return { url: model3mfUrl, format: "3mf" };
-    return null;
-  }, [queryConfig.glbUrl, previewGlbUrl, modelStlUrl, model3mfUrl]);
+  const selectedAssetGlb = selectedViewAsset?.glb_url ?? null;
+  const selectedAssetStl = selectedViewAsset?.stl_url ?? null;
+  const selectedAsset3mf = selectedViewAsset?.model_3mf_url ?? null;
+  const firstViewAsset = payload?.artifacts?.view_assets?.[0] ?? null;
+  const firstAssetGlb = firstViewAsset?.glb_url ?? null;
+  const firstAssetStl = firstViewAsset?.stl_url ?? null;
+  const firstAsset3mf = firstViewAsset?.model_3mf_url ?? null;
+
+  const primaryModelSource = useMemo<PrimaryModelSource | null>(
+    () =>
+      resolvePrimaryModelSource({
+        queryGlbUrl: queryConfig.glbUrl,
+        renderPackMode,
+        previewGlbUrl,
+        modelStlUrl,
+        model3mfUrl,
+        selectedViewAsset:
+          selectedAssetGlb || selectedAssetStl || selectedAsset3mf
+            ? {
+                id: selectedViewAsset?.id ?? "selected",
+                label: selectedViewAsset?.label ?? "Selected",
+                kind: selectedViewAsset?.kind ?? "plate",
+                glb_url: selectedAssetGlb,
+                stl_url: selectedAssetStl,
+                model_3mf_url: selectedAsset3mf,
+              }
+            : null,
+        fallbackViewAsset:
+          firstAssetGlb || firstAssetStl || firstAsset3mf
+            ? {
+                id: firstViewAsset?.id ?? "default",
+                label: firstViewAsset?.label ?? "Default",
+                kind: firstViewAsset?.kind ?? "default",
+                glb_url: firstAssetGlb,
+                stl_url: firstAssetStl,
+                model_3mf_url: firstAsset3mf,
+              }
+            : null,
+      }),
+    [
+      queryConfig.glbUrl,
+      renderPackMode,
+      previewGlbUrl,
+      modelStlUrl,
+      model3mfUrl,
+      selectedAssetGlb,
+      selectedAssetStl,
+      selectedAsset3mf,
+      selectedViewAsset?.id,
+      selectedViewAsset?.label,
+      selectedViewAsset?.kind,
+      firstAssetGlb,
+      firstAssetStl,
+      firstAsset3mf,
+      firstViewAsset?.id,
+      firstViewAsset?.label,
+      firstViewAsset?.kind,
+    ]
+  );
 
   // Load primary 3D model strictly when URL/format/project/baseUrl changes — never on qa_geometry refresh!
   useEffect(() => {
@@ -172,8 +273,12 @@ export function useModelAssets({
     bridge,
   ]);
 
-  // Purely derive bbox QA warning from `payload.qa_geometry` without re-fetching or rebuilding BVH
-  const qaGeometry = payload?.qa_geometry ?? null;
+  // Purely derive bbox QA warning from `payload.qa_geometry` without re-fetching or rebuilding BVH.
+  // Skip root qa_geometry bbox comparison when inspecting an individual sub-plate view.
+  const qaGeometry =
+    !renderPackMode && selectedViewAsset?.kind === "plate"
+      ? null
+      : (payload?.qa_geometry ?? null);
   const model = useMemo<LoadedModelData | null>(() => {
     if (!rawModel) return null;
     const bboxWarning = verifyBboxAgainstQa(

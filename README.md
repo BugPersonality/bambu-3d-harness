@@ -1,105 +1,149 @@
 <h1 align="center">bambu-3d-harness</h1>
 
 <p align="center">
-  <strong>AI-assisted 3D CAD, automated printability QA, and a human-gated 3D Studio for Bambu Lab printers.</strong>
+  <strong>Агентский конвейер для 3D-моделирования, автоматического DfAM-контроля и безопасной печати на Bambu Lab с встроенным 3D Studio.</strong>
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.jpg" alt="Isometric workshop of tiny agents designing, inspecting, and 3D printing a bracket inside a Bambu Lab printer with AMS spools" width="420" />
+  <img src="https://img.shields.io/badge/Python-3.12%20(uv)-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12 via uv" />
+  <img src="https://img.shields.io/badge/Printer-Bambu%20Lab%20P2S%20%2B%20AMS%202%20Pro-00AE42?style=flat-square" alt="Bambu Lab P2S + AMS 2 Pro" />
+  <img src="https://img.shields.io/badge/Agents-Antigravity%20%C2%B7%20Claude%20Code%20%C2%B7%20Codex-6366F1?style=flat-square" alt="Antigravity, Claude Code, Codex" />
+  <img src="https://img.shields.io/badge/3D%20Studio-MCP%20App%20(React%20%2B%20R3F)-0EA5E9?style=flat-square" alt="3D Studio MCP App" />
+  <img src="https://img.shields.io/badge/Skills%20%26%20MCP-7%20%D1%81%D0%BA%D0%B8%D0%BB%D0%BB%D0%BE%D0%B2%20%C2%B7%2030%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-F59E0B?style=flat-square" alt="7 skills and 30 MCP tools" />
 </p>
 
-## What is this?
+<p align="center">
+  <img src="docs/assets/hero.jpg" alt="Изометрическая мастерская с мини-агентами, которые проектируют, проверяют и печатают деталь в принтере Bambu Lab с катушками AMS" width="440" />
+</p>
 
-`bambu-3d-harness` is a personal agentic workflow for turning plain-language ideas into verified, printable 3D parts. AI agents handle parametric CAD modeling, mesh checks, headless slicing, and visual inspection, while **you always stay in control of the physical printer** inside an embedded **3D Studio** viewer.
+## Что это такое
 
-It is tuned out of the box for a **Bambu Lab P2S Combo (EU) + AMS 2 Pro** (`0.4 mm` hardened nozzle, Textured PEI plate, PLA Basic & PETG-CF) in a `15 m²` home office, and works across **Antigravity**, **Claude Code**, and **Codex** from a single shared instruction kernel.
+`bambu-3d-harness` превращает обычное описание детали на человеческом языке в проверенную 3D-модель, готовую к печати. Агенты берут на себя параметрический CAD (`build123d`), органические гибриды (`manifold3d`), топологическую оптимизацию, проверку геометрии, безголовый слайсинг и визуальную ревизию — а **физическим принтером всегда управляете только вы** через встроенный интерактивный просмотрщик **3D Studio**.
 
-## How it works
+Из коробки конвейер откалиброван под **Bambu Lab P2S Combo (EU) + AMS 2 Pro** (`0.4 мм` закалённое сопло, Textured PEI, PLA Basic и PETG-CF) в домашнем кабинете `15 м²` и синхронизирован байт-в-байт между **Antigravity**, **Claude Code** и **Codex**.
+
+> [!IMPORTANT]
+> **Нулевое самоодобрение железа.** Инструменты запуска печати и сушки (`app_start_print`, `app_start_ams_drying` и управление заданием) скрыты от LLM (`visibility: ["app"]`). Агенты могут только подготовить и проверить тикет, а физический запуск выполняется человеком в **3D Studio** после SHA-256 сверки пластины и физического чек-листа.
+
+## Как устроен процесс
 
 ```mermaid
 flowchart LR
-    A["1. Brief"] --> B["2. CAD / Hybrid Build"]
-    B --> C["3. 3-Tier QA & Visual Critic"]
-    C -->|"Needs fix (max 3 loops)"| B
-    C -->|"Pass"| D["4. 3D Studio Human Pre-Flight"]
-    D -->|"Approved"| E["5. Print & Calibrate"]
+    A["1. Бриф и аналоги"] --> B["2. CAD / Гибрид / TopOpt"]
+    B --> C["3. 3-уровневый QA и Критик"]
+    C -->|"Правки (лимит 3 цикла)"| B
+    C -->|"PASS"| D["4. Pre-Flight в 3D Studio"]
+    D -->|"Запуск человеком"| E["5. Печать, мониторинг и ретро"]
 ```
 
-1. **Brief** — Clarify fit, material, and trade-offs in plain language and scaffold a durable project folder under `projects/`.
-2. **CAD / Hybrid Build** — Agents write parametric `build123d` Python parts (or hybrid organic assemblies) inside a sandboxed subprocess and export Z-up `.step`, `.3mf`, `.stl`, and an interactive `preview.glb`.
-3. **3-Tier QA & Visual Critic** — Every iteration passes deterministic geometry checks (walls, islands, bridges, overhangs, center of mass), headless Bambu Studio slicer checks (flush waste, AMS swaps, clearance rules), and a clean-context **Visual Critic** inspecting a 4-sheet diagnostic Render Pack.
-4. **3D Studio Human Pre-Flight** — Inspect the model on a virtual P2S build plate, place spatial feedback pins if anything needs tweaking, complete the physical safety checklist, and trigger the print or drying cycle yourself.
-5. **Print & Calibrate** — After printing, feed back photos and caliper measurements to separate one-off geometry fixes from durable printer calibration updates in `workshop/`.
+- **1. Бриф без инженерного жаргона** — агент ищет готовые аналоги, уточняет только реально важные компромиссы через понятные вилки `A / B` с бытовыми ориентирами (монета €1, банковская карта, батарейка AA) и фиксирует неизменяемый раздел `## Original User Request` в `projects/`.
+- **2. Сборка геометрии в песочнице** — параметрический `build123d`, органические гибриды на `manifold3d` или FDM-оптимизированные силовые кронштейны (`topology-optimization`) собираются в изолированном подпроцессе с экспортом Z-up `.step`, `.3mf`, `.stl` и `preview.glb`.
+- **3. 3-уровневая верификация и Circuit Breaker** — детерминированный Tier 1 Geometry QA (стенки, свесы, островки, зона резака, устойчивость по каждому телу), Tier 2 безголовый Bambu Studio CLI и независимый `fresh-context` визуальный критик по диагностическому Render Pack. Автономные правки останавливаются после 3 попыток, осцилляции или 2 ухудшений подряд.
+- **4. Pre-Flight в 3D Studio** — осмотр модели на виртуальном столе P2S с картой свесов, сечениями X/Y/Z, 3D-штангенциркулем, переключателем `Assembly / Plate` и пространственными пинами правок, после чего вы сами запускаете печать или сушку.
+- **5. Мониторинг P5 и калибровочное ретро P6** — детерминированный watchdog (`0` LLM-токенов) фиксирует телеметрию и снимки камеры, а после печати фото и замеры штангенциркулем разделяют правку конкретной детали (`v+1`) от подтверждённых человеком обновлений `workshop/`.
 
-## Core ideas & why it's safe
+> [!TIP]
+> **Быстрые черновики без потери качества:** для простых измеренных деталей выбирается быстрый поток `T1_express`, одновызовная сборка `build_cad_iteration(..., run_qa=True, render_on_pass="python")` пропускает тяжёлый рендер Playwright на черновиках и 10-минутных **Fit-Test Coupon**, а на релизных кандидатах включается полный `render_on_pass="auto"` и сильный `fresh-context` критик.
 
-- **Zero agent self-approval of physical hardware** — `app_start_print` and `app_start_ams_drying` are strictly app-only MCP tools (`visibility: ["app"]`), invisible to the LLM. Only the human operator can start a print or drying cycle from **3D Studio**, backed by SHA-256 plate verification and a physical Pre-Flight checklist.
-- **3-tier verification with a circuit breaker** — Geometry QA, headless slicer QA, and a read-only visual critic with zero builder excuses run before anything reaches the printer. Autonomous fix loops stop after `3` attempts (or oscillation) and escalate to you with clear `A / B` choices.
-- **Hardware & 15 m² home-office interlocks** — Hard-blocks AMS 2 Pro drying above `48 °C` whenever PLA/TPU spools are loaded (PLA softens at `57 °C`), enforces the `18 × 28 mm` front-left cutter keep-out zone and `245 × 245 × 250 mm` safe AMS envelope, keeps clearances single-source in CAD (`xy_hole_compensation_mm = 0.0`), rejects monolithic `PLA + PETG-CF` mixes, and encodes room air filtration / carbon-fiber safety rules.
-- **Sandboxed CAD & immutable `LOCKED` iterations** — CAD scripts run through a fail-closed AST allowlist and `sys.addaudithook` subprocess blocking outbound sockets and out-of-folder writes. Once an iteration is `LOCKED`, both the CLI and a `PreToolUse` safety hook block edits to it as well as direct LAN MQTT/FTPS bypasses. Printer credentials stay strictly in **macOS Keychain**.
-- **Single-file embedded 3D Studio (`studio/`)** — Bundles into one self-contained HTML MCP App with zero external CDN calls: virtual P2S bed with real-world scale props (€1 coin, credit card, AA battery), bed-aware overhang heatmap, solid X/Y/Z section planes, 3D caliper, synchronized iteration diff, G-code layer scrubber, and 3D spatial pin annotations.
-- **Cross-agent parity** — One canonical `AGENTS.md` kernel, 6 modular skills, and 4 specialized roles (`research-scout`, `design-architect`, `cad-worker`, `critic-reviewer`) stay byte-synchronized across **Antigravity**, **Claude Code**, and **Codex**.
+## Ключевые возможности и контуры безопасности
 
-## Quickstart
+- **Аппаратные и воздушные блокировки (`15 м²`)** — жёсткий запрет сушки в AMS 2 Pro выше `48 °C` при наличии PLA/TPU (PLA размягчается при `57 °C`), единый источник зазоров в CAD (`xy_hole_compensation_mm = 0.0` в `workshop/printer-calibration.json`), запрет монолитного смешивания `PLA + PETG-CF`, контроль зоны резака, проветривания и запрет сухой шлифовки PETG-CF в помещении.
+- **Песочница CAD и неизменяемые итерации `LOCKED`** — CAD-скрипты проходят статический AST-allowlist и runtime `sys.addaudithook`. Зафиксированные версии `LOCKED`, папка `workshop/`, прямые LAN-команды MQTT `:8883` / FTPS `:990` и конфиг `~/.gemini/config/config.json` защищены хуком `PreToolUse`. Учётные данные P2S хранятся строго в **macOS Keychain**.
+- **Встроенный однофайловый 3D Studio (`studio/`)** — собирается в автономный HTML MCP App без внешних CDN: виртуальный стол P2S, масштабные ориентиры, карта свесов, твёрдотельные сечения, 3D-штангенциркуль, сравнение итераций, скраббер слоёв G-code, переключатель сборок/пластин и 3D-пины обратной связи.
+- **Кросс-агентный паритет** — единое ядро `AGENTS.md`, `7` модульных скиллов и `4` роли автоматически синхронизируются для **Antigravity**, **Claude Code** и **Codex** командой `scripts/sync_adapters.py`.
 
-### Prerequisites
+## Быстрый старт
 
-- macOS (Apple Silicon) with Python **3.12** managed via [`uv`](https://docs.astral.sh/uv/)
-- Node.js **22+** and `pnpm`
-- Optional for local headless Tier 2 slicing: `brew install --cask bambu-studio`
+### Требования
 
-### Install & verify
+- **macOS (Apple Silicon)** с **Python 3.12** под управлением [`uv`](https://docs.astral.sh/uv/)
+- **Node.js 22+** и **pnpm**
+- Опционально для локального Tier 2 слайсинга: `brew install --cask bambu-studio`
+
+### Установка и полная проверка
 
 ```bash
 git clone https://github.com/BugPersonality/bambu-3d-harness.git
 cd bambu-3d-harness
 
-# 1. Install the Python 3.12 environment
+# 1. Установить Python 3.12 окружение
 make sync
 
-# 2. Build the single-file 3D Studio MCP App
+# 2. Собрать автономный 3D Studio MCP App
 pnpm --dir studio install
 pnpm --dir studio build
 
-# 3. Run linters, type checks, tests, instruction parity, and Studio checks
+# 3. Прогнать линтеры, типы, тесты, проверку инструкций и сборку Studio
 make check
 ```
 
-### Run with your agent or CLI
+### Запуск в Antigravity, Claude Code и Codex
 
-- **Antigravity plugin (includes embedded 3D Studio):** Update the local `uv` and repository paths in `.mcp.json` and `plugin/hooks.json` for your machine, then run:
+- **Плагин Antigravity (включая встроенный 3D Studio):** обновите локальные пути `uv` и репозитория в `.mcp.json` и `plugin/hooks.json`, затем выполните:
 
   ```bash
   make install-plugin
   ```
 
-  This syncs cross-agent adapters and installs the bundle into `~/.gemini/config/plugins/3d-harness/`.
+  Команда синхронизирует адаптеры и установит бандл в `~/.gemini/config/plugins/3d-harness/`.
 
-- **MCP server (Claude Code / Codex / standalone):**
+- **MCP-сервер (Claude Code / Codex / автономный режим):**
 
   ```bash
   uv run harness-mcp
   ```
 
-  Serves `14` model-visible tools, `8` human-only app tools, and the `3D Studio` UI resource over `stdio`.
+  Поднимает **17 модельных** и **13 аппаратных (`app`-only)** MCP-инструментов (**30 всего**) плюс UI-ресурс **3D Studio** поверх `stdio`. После обновления исходников проверьте перезапуск MCP-сервера через `make restart-mcp`.
 
-- **CLI helpers:**
+- **Основные CLI-утилиты:**
 
   ```bash
   uv run harness project --help
-  uv run harness memory search "<query>"
-  uv run harness check-lock <path>
+  uv run harness memory search "<запрос>"
+  uv run harness print watch --project <project_id>
+  uv run harness check-lock <путь>
   ```
 
-## Repository map
+## Справочник проекта
 
-| Path | What lives here |
-| :--- | :--- |
-| `src/harness/` | Core engine: Pydantic contracts, sandboxed `build123d` runner, `cad_lib/`, Tier 1/2 QA validators, Render Pack generator, safety guards, 5-layer memory, P2S LAN/mock printer adapters, CLI, and unified MCP server |
-| `studio/` | Embedded React 19 + React Three Fiber `3D Studio` MCP App (`vite-plugin-singlefile`) |
-| `workshop/` | Durable workshop truth: operator profile (`maker.md`), ACE printer playbook (`printer-profile.md`), calibrated clearances & limits (`printer-calibration.json`), and evolution log |
-| `plugin/` | Antigravity plugin bundle (`plugin.json`, `mcp_config.json`, `hooks.json`, `PreToolUse` safety guard, synced rules/skills/agents) |
-| `.agents/`, `.claude/`, `.codex/` | Canonical and byte-synchronized skills, subagent roles, and agent host configs (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`) |
-| `docs/` | Hero artwork (`docs/assets/`) and stage-by-stage technical design notes (`docs/stage-notes/`) |
-| `library/` | Workspace-level re-exports of `harness.cad_lib` primitives (clearances, joints, inserts, magnets, coupons) for project CAD scripts |
-| `tests/` | Unit, security/adversarial, MCP wire-level, Render Pack, instruction parity, and Playwright 3D Studio E2E tests |
+<details>
+<summary><strong>Структура репозитория</strong></summary>
+
+- `src/harness/` — ядро: Pydantic-контракты, песочница `build123d`, библиотека `cad_lib/`, лёгкий `harness.mesh`, FP64-движок топологической оптимизации `topopt/`, Tier 1/2 QA, параллельный Render Pack, гарды безопасности, 5-слойная память, LAN/mock-адаптеры P2S, CLI и MCP-сервер.
+- `studio/` — встроенный **3D Studio** MCP App на React 19 + React Three Fiber (`vite-plugin-singlefile`).
+- `workshop/` — постоянная база знаний мастерской: профиль оператора (`maker.md`), ACE-плейбук (`printer-profile.md`), единый числовой SSOT (`printer-calibration.json`) и лог эволюции (`evolution-log.md`).
+- `plugin/` — готовый плагин Antigravity (`plugin.json`, `mcp_config.json`, `hooks.json`, `PreToolUse`-гард и синхронизированные rules/skills/agents).
+- `.agents/`, `.claude/`, `.codex/` — канонические и байт-синхронизированные скиллы, роли и конфиги (`AGENTS.md`, `CLAUDE.md`, `.mcp.json`).
+- `library/` — переиспользуемые параметрические примитивы `harness.cad_lib` (зазоры, соединения, резьбовые вставки, магниты, тестовые купоны).
+- `docs/` — иллюстрация проекта (`docs/assets/`) и заметки по этапам разработки (`docs/stage-notes/`).
+- `tests/` — модульные, security/adversarial, MCP-протокольные, рендерные, TopOpt, instruction-parity и Playwright E2E-тесты.
+
+</details>
+
+<details>
+<summary><strong>Скиллы и роли (7 скиллов · 4 роли)</strong></summary>
+
+**7 модульных скиллов (`.agents/skills/`):**
+- `intake-and-routing` — первичный бриф P0, поиск аналогов, маршрутизация `Track × Tier` и подтверждение не-PLA материалов.
+- `parametric-cad-build123d` — Track A параметрический CAD на `build123d`, `harness.cad_lib`, правило монолитности по умолчанию и 10-минутные Fit-Test Coupon.
+- `organic-and-hybrid-3d` — EU-совместимые Track B/C скульптуры и гибриды (`FLUX.2/Kontext` → `fal.ai` Rodin v2.5 / TRELLIS.2, без Hunyuan3D в ЕС, булевы операции `manifold3d` и разбиение по цветам на штифты).
+- `topology-optimization` — Track C структурная топологическая оптимизация (FP64 SIMP + Langelaar overhang filter + визуальные ворота `bc_preview.png` + гибридные посадочные узлы через `harness.mesh`).
+- `dfam-bambu-p2s` — DfAM под Bambu Lab P2S + AMS 2 Pro, `xy_hole_compensation_mm = 0.0`, блокировка сушки `> 48 °C`, безопасность воздуха `15 м²`, Pre-Flight и мониторинг P5.
+- `visual-critic-review` — независимый `fresh-context` Tier 3 критик, фальсифицируемая VQA, проверка полноты по `## Original User Request`, быстрые сечения `slices_only=True` и Circuit Breaker.
+- `print-postmortem-retro` — разбор фото, штангенциркуля и P5-телеметрии после печати: правка `v+1` или подтверждённые человеком патчи `workshop/`.
+
+**4 канонические роли (`.agents/roles/`):**
+- `research-scout` *(read-only, быстрый `flash`)* — поиск аналогов, точных размеров по даташитам, истории мастерской и телеметрии.
+- `design-architect` *(read-only)* — понятный бриф, выбор `Track × Tier`, стратегия DfAM, фиксация `DecisionCard` и открытие `3D Studio`.
+- `cad-worker` *(read-write в одной открытой `vNNN`)* — сборка CAD/гибридов/TopOpt, одновызовный QA + Render Pack и соблюдение Circuit Breaker.
+- `critic-reviewer` *(read-only, `fresh-context`, сильная модель `inherit`)* — слепое чтение, фальсифицируемая VQA и fail-closed логирование вердикта по живым SHA-256 дайджестам.
+
+</details>
+
+<details>
+<summary><strong>MCP-инструменты и безопасность (17 модельных + 13 аппаратных = 30)</strong></summary>
+
+- **17 модельных инструментов** *(видны агентам)*: управление проектами (`list_projects`, `create_project`, `get_project_state`, `log_decision`, `open_studio`), моделирование и QA (`build_cad_iteration`, `run_topology_optimization`, `run_geometry_qa`, `run_slicer_qa`, `generate_render_pack`, `get_iteration_evidence`, `log_critic_review`), подготовка печати и мониторинг (`stage_print_job`, `stage_ams_dry`, `get_printer_telemetry`, `get_print_monitor_status`, `pause_print`).
+- **13 аппаратных инструментов** *(`visibility: ["app"]`, доступны только человеку в 3D Studio)*: запуск и управление печатью/сушкой (`app_start_print`, `app_start_ams_drying`, `app_resume_print`, `app_stop_print`, `app_skip_objects`, `app_set_chamber_light`, `app_capture_bed_snapshot`, `app_acknowledge_watchdog_alert`) и интерактивные действия Studio (`app_get_studio_state`, `app_get_artifact_b64`, `app_save_feedback_pin`, `app_open_in_bambu_studio`, `app_select_concept`).
+
+</details>

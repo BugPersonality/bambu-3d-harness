@@ -102,6 +102,22 @@ _DESCENDANT_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 
+def _safe_is_dir(path: Path) -> bool:
+    """Return ``path.is_dir()``, returning ``False`` on ``OSError`` (e.g. ``ENAMETOOLONG``)."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return ``path.is_file()``, returning ``False`` on ``OSError`` (e.g. ``ENAMETOOLONG``)."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _find_descendant_project_dirs(
     root: Path,
     *,
@@ -113,7 +129,7 @@ def _find_descendant_project_dirs(
     Prevents ``rm -rf projects/`` or ``delete_file`` on an ancestor above projects
     from wiping projects containing LOCKED iterations.
     """
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return []
     found: list[Path] = []
     visited = 0
@@ -140,9 +156,9 @@ def _find_descendant_project_dirs(
 
 def find_enclosing_project_dir(resolved_path: Path) -> Path | None:
     """Walk upward from ``resolved_path`` to locate a project dir containing ``state.json``."""
-    probe = resolved_path if resolved_path.is_dir() else resolved_path.parent
+    probe = resolved_path if _safe_is_dir(resolved_path) else resolved_path.parent
     for candidate in (probe, *probe.parents):
-        if (candidate / ProjectFiles.STATE).is_file():
+        if _safe_is_file(candidate / ProjectFiles.STATE):
             return candidate
     return None
 
@@ -261,7 +277,7 @@ def check_path_lock(
 
     for proj in candidate_projects:
         state_path = proj / ProjectFiles.STATE
-        if not state_path.is_file():
+        if not _safe_is_file(state_path):
             continue
         try:
             state = ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))

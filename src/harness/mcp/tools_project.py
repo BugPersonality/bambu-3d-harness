@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from mcp import types
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from harness.asset_server import AssetSecurityError
 from harness.contracts import CameraFocusTarget, DecisionCard
@@ -26,18 +26,41 @@ from harness.project import (
 from harness.project import create_project as ledger_create_project
 from harness.project import list_projects as ledger_list_projects
 from harness.studio_state import resolve_strict_project_dir
+from harness.validators.slicer_qa import detect_bambu_studio_cli
+
+TrackLiteral = Literal["parametric_cad", "organic_sculpt", "hybrid_assembly"]
+TierLiteral = Literal["T1_express", "T2_studio"]
+DecisionCategoryLiteral = Literal[
+    "geometry",
+    "material",
+    "tolerance",
+    "dfam",
+    "orientation",
+    "ams",
+    "safety",
+    "cost",
+    "concept",
+    "workflow",
+    "slicer",
+    "fit_test",
+    "postmortem",
+    "other",
+]
 
 
 def handle_list_projects(server: HarnessFastMCP) -> types.CallToolResult:
     """List all durable projects under ``projects/`` sorted by most recently updated."""
     summaries = ledger_list_projects(repo_root=server.repo_root)
     items = [s.model_dump(mode="json") for s in summaries]
+    stale_info = server.check_server_staleness()
     text = (
         f"Found {len(items)} project(s): " + ", ".join(s.project_id for s in summaries[:10])
         if items
         else "No projects found in projects/."
     )
-    return tool_result(text, {"count": len(items), "projects": items})
+    if stale_info.get("server_stale"):
+        text += f" [WARN: {stale_info['server_stale_hint']}]"
+    return tool_result(text, {"count": len(items), "projects": items, **stale_info})
 
 
 def handle_create_project(
@@ -48,6 +71,7 @@ def handle_create_project(
     tier: str = "T1_express",
     title: str | None = None,
     date_str: str | None = None,
+    original_request: str | None = None,
 ) -> types.CallToolResult:
     """Scaffold a new durable project directory under ``projects/<YYYY-MM-DD>-<slug>/``."""
     try:
@@ -57,6 +81,7 @@ def handle_create_project(
             track=track,
             tier=tier,
             title=title,
+            original_request=original_request,
             date_str=date_str,
             repo_root=server.repo_root,
             actor="mcp",
@@ -90,12 +115,22 @@ def handle_get_project_state(
     clamped_limit = max(0, min(int(ledger_limit), 100))
     snapshot = get_project_snapshot(proj_dir, ledger_limit=clamped_limit)
     st = snapshot.state
+    slicer_available = detect_bambu_studio_cli() is not None
+    stale_info = server.check_server_staleness()
     summary = (
         f"Project {st.project_id}: phase={st.phase.value}, "
         f"active={st.active_version or 'none'}, iterations={len(st.iterations)}, "
-        f"locked={len(st.locked)}, decisions={len(snapshot.decisions)}."
+        f"locked={len(st.locked)}, decisions={len(snapshot.decisions)}, "
+        f"slicer_available={slicer_available}."
     )
-    return tool_result(summary, snapshot.model_dump(mode="json"))
+    if stale_info.get("server_stale"):
+        summary += f" [WARN: {stale_info['server_stale_hint']}]"
+    payload = {
+        **snapshot.model_dump(mode="json"),
+        "slicer_available": slicer_available,
+        **stale_info,
+    }
+    return tool_result(summary, payload)
 
 
 def handle_log_decision(
@@ -108,7 +143,7 @@ def handle_log_decision(
     iteration: str | None = None,
     alternatives: list[str] | None = None,
     supersedes: str | None = None,
-    focus: dict[str, Any] | None = None,
+    focus: CameraFocusTarget | dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
 ) -> types.CallToolResult:
     """Append a structured Mini-ADR ``DecisionCard`` to ``decisions.jsonl``."""
@@ -118,7 +153,11 @@ def handle_log_decision(
         return error_result(str(exc), error_code="project_not_found")
 
     try:
-        focus_obj = CameraFocusTarget.model_validate(focus) if focus is not None else None
+        focus_obj = (
+            focus
+            if isinstance(focus, CameraFocusTarget)
+            else (CameraFocusTarget.model_validate(focus) if focus is not None else None)
+        )
         with flock_directory(proj_dir):
             existing = read_decisions(proj_dir)
             resolved_id = (
@@ -166,13 +205,17 @@ def handle_open_studio(
     except (AssetSecurityError, FileNotFoundError, ValueError) as exc:
         return error_result(str(exc), error_code="open_studio_failed")
 
-    active_pid = payload["active_project_id"] or "welcome"
-    active_it = payload["active_iteration"] or "none"
+    stale_info = server.check_server_staleness()
+    result_payload = {**payload, **stale_info}
+    active_pid = result_payload["active_project_id"] or "welcome"
+    active_it = result_payload["active_iteration"] or "none"
     text = (
         f"Opened 3D Studio for project={active_pid}, iteration={active_it} "
-        f"(mode={payload['studio_mode']}, assets={payload['asset_base_url']})."
+        f"(mode={result_payload['studio_mode']}, assets={result_payload['asset_base_url']})."
     )
-    return tool_result(text, payload)
+    if stale_info.get("server_stale"):
+        text += f" [WARN: {stale_info['server_stale_hint']}]"
+    return tool_result(text, result_payload)
 
 
 def register_project_tools(server: HarnessFastMCP) -> None:
@@ -191,15 +234,39 @@ def register_project_tools(server: HarnessFastMCP) -> None:
     @server.tool(
         name="create_project",
         title="Create 3D Project",
-        description="Scaffold a new durable project directory under projects/<YYYY-MM-DD>-<slug>/.",
+        description=(
+            "Scaffold a new durable project under projects/<YYYY-MM-DD>-<slug>/ with "
+            "immutable '## Original User Request' and provenance-tagged brief.md."
+        ),
     )
     def tool_create_project(
-        slug: str,
-        goal: str,
-        track: str = "parametric_cad",
-        tier: str = "T1_express",
-        title: str | None = None,
-        date_str: str | None = None,
+        slug: Annotated[str, Field(description="Short lowercase-hyphen project slug.")],
+        goal: Annotated[str, Field(description="Concise engineering goal for the part.")],
+        track: Annotated[
+            TrackLiteral,
+            Field(
+                description=(
+                    "Generation track: parametric_cad, organic_sculpt, or hybrid_assembly."
+                )
+            ),
+        ] = "parametric_cad",
+        tier: Annotated[
+            TierLiteral,
+            Field(description="Workflow ceremony tier: T1_express or T2_studio."),
+        ] = "T1_express",
+        title: Annotated[str | None, Field(description="Optional human-readable title.")] = None,
+        date_str: Annotated[
+            str | None, Field(description="Optional YYYY-MM-DD date prefix override.")
+        ] = None,
+        original_request: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Verbatim original user prompt preserved in brief.md under "
+                    "'## Original User Request' (defaults to goal)."
+                )
+            ),
+        ] = None,
     ) -> types.CallToolResult:
         return handle_create_project(
             server,
@@ -209,6 +276,7 @@ def register_project_tools(server: HarnessFastMCP) -> None:
             tier=tier,
             title=title,
             date_str=date_str,
+            original_request=original_request,
         )
 
     @server.tool(
@@ -216,12 +284,14 @@ def register_project_tools(server: HarnessFastMCP) -> None:
         title="Get Project State",
         description=(
             "Return structured project state, compiled design constraints, decisions, QA, "
-            "and artifacts."
+            "artifacts, slicer_available flag, and server staleness status."
         ),
     )
     def tool_get_project_state(
-        project_id: str,
-        ledger_limit: int = 25,
+        project_id: Annotated[str, Field(description="Project directory ID (YYYY-MM-DD-slug).")],
+        ledger_limit: Annotated[
+            int, Field(description="Max recent ledger entries to include (0-100).")
+        ] = 25,
     ) -> types.CallToolResult:
         return handle_get_project_state(server, project_id=project_id, ledger_limit=ledger_limit)
 
@@ -234,16 +304,36 @@ def register_project_tools(server: HarnessFastMCP) -> None:
         ),
     )
     def tool_log_decision(
-        project_id: str,
-        title: str,
-        rationale: str,
-        category: str = "dfam",
-        decision_id: str | None = None,
-        iteration: str | None = None,
-        alternatives: list[str] | None = None,
-        supersedes: str | None = None,
-        focus: dict[str, Any] | None = None,
-        metrics: dict[str, Any] | None = None,
+        project_id: Annotated[str, Field(description="Project directory ID (YYYY-MM-DD-slug).")],
+        title: Annotated[str, Field(description="Short decision headline.")],
+        rationale: Annotated[str, Field(description="Why this option was chosen.")],
+        category: Annotated[
+            DecisionCategoryLiteral,
+            Field(
+                description=(
+                    "Decision category (e.g. geometry, tolerance, dfam, material, safety)."
+                )
+            ),
+        ] = "dfam",
+        decision_id: Annotated[
+            str | None, Field(description="Optional explicit ID (defaults to D-NNN).")
+        ] = None,
+        iteration: Annotated[
+            str | None, Field(description="Optional vNNN tag (defaults to active_version).")
+        ] = None,
+        alternatives: Annotated[
+            list[str] | None, Field(description="Rejected alternatives considered.")
+        ] = None,
+        supersedes: Annotated[
+            str | None, Field(description="Optional prior decision ID superseded by this card.")
+        ] = None,
+        focus: Annotated[
+            CameraFocusTarget | None,
+            Field(description="Optional 3D Studio camera target & overlay preset for [Focus]."),
+        ] = None,
+        metrics: Annotated[
+            dict[str, Any] | None, Field(description="Optional numeric key/value metrics.")
+        ] = None,
     ) -> types.CallToolResult:
         return handle_log_decision(
             server,
@@ -269,13 +359,20 @@ def register_project_tools(server: HarnessFastMCP) -> None:
         meta=STUDIO_PANE_META,
     )
     def tool_open_studio(
-        project_id: str | None = None,
-        iteration: str | None = None,
+        project_id: Annotated[
+            str | None, Field(description="Optional project ID; defaults to most recent project.")
+        ] = None,
+        iteration: Annotated[
+            str | None, Field(description="Optional vNNN tag; defaults to project active_version.")
+        ] = None,
     ) -> types.CallToolResult:
         return handle_open_studio(server, project_id=project_id, iteration=iteration)
 
 
 __all__ = [
+    "DecisionCategoryLiteral",
+    "TierLiteral",
+    "TrackLiteral",
     "handle_create_project",
     "handle_get_project_state",
     "handle_list_projects",

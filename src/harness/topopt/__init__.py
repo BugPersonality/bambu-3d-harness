@@ -44,6 +44,7 @@ if TYPE_CHECKING:
         FixedRegion,
         LoadCase,
         MaterialElasticity,
+        MeshRegion,
         NamedRegion,
         RegionSpec,
         TopOptDependencyError,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
         estimate_solve_time_s,
         expand_load_cases_with_perturbations,
         get_material_elasticity,
+        symmetry_voxel_divisor,
         validate_rigid_body_constraints,
     )
 
@@ -71,6 +73,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FixedRegion": ("harness.topopt.spec", "FixedRegion"),
     "LoadCase": ("harness.topopt.spec", "LoadCase"),
     "MaterialElasticity": ("harness.topopt.spec", "MaterialElasticity"),
+    "MeshRegion": ("harness.topopt.spec", "MeshRegion"),
     "NamedRegion": ("harness.topopt.spec", "NamedRegion"),
     "RegionSpec": ("harness.topopt.spec", "RegionSpec"),
     "TopOptDependencyError": ("harness.topopt.spec", "TopOptDependencyError"),
@@ -87,6 +90,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "expand_load_cases_with_perturbations",
     ),
     "get_material_elasticity": ("harness.topopt.spec", "get_material_elasticity"),
+    "symmetry_voxel_divisor": ("harness.topopt.spec", "symmetry_voxel_divisor"),
     "validate_rigid_body_constraints": ("harness.topopt.spec", "validate_rigid_body_constraints"),
     # preview (Pillow + NumPy)
     "render_bc_preview": ("harness.topopt.preview", "render_bc_preview"),
@@ -123,6 +127,7 @@ __all__ = [
     "FixedRegion",
     "LoadCase",
     "MaterialElasticity",
+    "MeshRegion",
     "NamedRegion",
     "PostprocessResult",
     "PreindexedBSRAssembler",
@@ -152,6 +157,7 @@ __all__ = [
     "render_bc_preview",
     "render_topopt_setup_preview",
     "solve_topology_optimization",
+    "symmetry_voxel_divisor",
     "taubin_smooth_pinned",
     "validate_rigid_body_constraints",
 ]

@@ -1,64 +1,51 @@
 ---
 name: organic-and-hybrid-3d
 description: >-
-  Use for Track B artistic/organic 3D models and Track C hybrid assemblies using
-  EU-compliant FLUX.2/Kontext 4-view concepts, fal.ai Rodin v2.5 or TRELLIS.2
-  (strictly no Hunyuan3D in EU), manifold3d booleans, and keyed color splits.
+  Track B sculpts and Track C mesh hybrids. Use for organic art, EU image-to-3D,
+  manifold3d booleans, and color splits.
 ---
 
 # Track B & C Organic Sculpting & Hybrid Assemblies
 
-Build figurines, planters, decorative sculptures, and organic-plus-precision hybrid models while staying 100% EU-license-compliant, watertight, and AMS-waste-efficient.
+Create decorative sculptures and organic-plus-precision hybrid models that are EU-license-compliant, `watertight`, `manifold`, and AMS-flush-efficient.
 
-## 1. Hard EU Legal Compliance Rule
+- EU provider matrix, built-in `harness.mesh` pipeline helpers, and keyed color-split recipe: read [hybrid-pipeline.md](./references/hybrid-pipeline.md).
 
-> **FORBIDDEN IN EU:** **NEVER use Tencent Hunyuan3D 2.0 / 2.1** (API or local weights). Its Community License explicitly prohibits usage in the European Union, United Kingdom, and South Korea.
+## 1. Hard EU Legal Compliance Guardrail
 
-Approved EU-compliant Track B stack:
-- **2D Concept & 4-View Sheet:** `FLUX.2` / `FLUX Kontext` (Front, Back, Left, Right orthographic views on neutral background, flat lighting, zero base clutter).
-- **Image-to-3D Serverless API:** **`fal.ai`** running **Rodin v2.5** (best clean topology & sculpted detail) or MIT-licensed **TRELLIS.2** (fast, permissive MIT license).
-- **Optional Post-Processing API:** **Meshy API v2** (optional print-repair and auto-part-splitting when requested).
+> **FORBIDDEN IN EU — NEVER use Tencent Hunyuan3D 2.0 / 2.1** (API or local weights). Its Community License prohibits use in the EU, UK, and South Korea.
 
-## 2. Two-Step Track B Workflow (Cheap 2D Proof Before 3D)
+Use only EU-compliant providers (`FLUX.2` / `FLUX Kontext` for 2D concepts, `fal.ai` Rodin v2.5 or MIT `TRELLIS.2` for image-to-3D, optional `Meshy API v2` for repair/split).
 
-Never spend 3D generation credits on an unapproved silhouette:
+## 2. External/Host Tools vs Built-In Harness Primitives
 
-1. **Step 1 — 2D Concept Gate (`P1` / `T2_studio`):**
-   - Generate 2–3 distinct `A / B / C` concept visuals in `projects/<id>/concepts/` using `FLUX.2` / `FLUX Kontext`.
-   - Open `3D Studio` (`open_studio`) so the user picks the winning direction (`app_select_concept` → `concepts/selection.json`).
-   - Expand the chosen concept into a consistent 4-view orthographic sheet before 3D generation.
-2. **Step 2 — EU-Compliant 3D Mesh Generation:**
-   - Send the approved 4-view sheet to `fal.ai` (`Rodin v2.5` or MIT `TRELLIS.2`).
-   - Save provenance metadata (provider, model ID, seed, license note) in `iterations/vNNN/params.json`.
+- **External / host-side tools** (outside `harness-mcp`): `generate_image` or external `FLUX.2`/`Kontext` for 2D concepts and 4-view sheets; external `fal.ai` or `Meshy` APIs for 3D mesh generation; headless Blender CLI (`0.15–0.25 mm` voxel remesh) when raw AI meshes are self-intersecting.
+- **Built-in harness primitives:** `harness.mesh` (`load_mesh_cad_mm`, `build_manifold_with_repair`, `boolean_merge_with_interfaces`, `export_mesh_iteration_artifacts`, `normalize_glb`) and `build_cad_iteration` — `build_part()` natively accepts returning a `manifold3d.Manifold` directly (exports Z-up mm `model.stl`, Bambu `model.3mf`, and Y-up m `preview.glb` cleanly without requiring `model.step`).
 
-## 3. Mesh Cleanup & Coordinate Normalization
+## 3. Cheap 2D Proof Before 3D Credits
 
-Raw AI meshes frequently arrive Y-up, unitless, non-manifold, or paper-thin:
+Before generating a 3D mesh for an unapproved silhouette (`P1` / `T2_studio`):
 
-1. Normalize orientation and scale into the canonical CAD contract: **Z-up, millimeters, `Z_min = 0.0`**, scaled explicitly to the user's target height in `brief.md`.
-2. Verify watertightness and manifoldness (`trimesh` → `manifold3d.Manifold`; if raw mesh is messy or self-intersecting, run headless Blender CLI Voxel Remesh at `0.15–0.25 mm` voxel size before `manifold3d` import).
-3. Flatten the base cleanly (`Z = 0.0`) with a subtle `0.4 mm` 45° bottom bevel where appropriate so Textured PEI adhesion passes Tier 1 stability checks (`footprint >= 400 mm²` or outer brim flag).
+- Generate contrasting concept directions in `projects/<id>/concepts/` and open `3D Studio` (`open_studio`) so the user picks the winning look (`app_select_concept` → `concepts/selection.json`).
+- Expand the winning direction into consistent Front/Back/Left/Right orthographic views, run EU-compliant image-to-3D, and record provenance (provider, model ID, seed, license note) in `iterations/vNNN/params.json`.
 
-## 4. Hybrid Assembly Bridge (`build123d` + `manifold3d`)
+## 4. Mesh Normalization & Hybrid Bridge (`build123d` + `manifold3d`)
 
-Follow the recipes in [hybrid-pipeline.md](./references/hybrid-pipeline.md):
+- Normalize raw Y-up/unitless meshes into **Z-up, millimeters, `Z_min = 0.0`** scaled to `brief.md`, repair to `watertight` `manifold`, and seat a stable flat base (`45°` bottom bevel where geometry allows).
+- **Instead of importing dense organic triangle meshes into OpenCASCADE (`build123d`)** (which stalls OCCT) **→** build precision interfaces (magnet pockets, heat-set bosses, mounts, sockets) in `build123d` (`harness.cad_lib`), tessellate cleanly, and execute guaranteed-`watertight` booleans in `manifold3d` via `harness.mesh` (`boolean_merge_with_interfaces`).
 
-- **NEVER import heavy organic triangle meshes into OpenCASCADE B-Rep (`build123d`)** — OCCT chokes on 50k+ triangle soups.
-- Instead:
-  1. Model all precision interfaces (magnet pockets, M2–M5 heat-set insert bosses, charger cradles, mounting brackets, alignment sockets) cleanly in `build123d` via `harness.cad_lib`, and export high-res watertight mesh (`0.015 mm` deflection).
-  2. Convert both the cleaned organic mesh and precision `build123d` mesh into **`manifold3d.Manifold`** objects and execute guaranteed-watertight boolean union/difference/intersection in `manifold3d`.
-- **Color-Split Slicing with Keyed Alignment Pins (AMS Flush Saver):**
-  - Multi-color organic prints with frequent horizontal layer swaps easily blow past `25%` AMS purge waste.
-  - Whenever `flush_g / total_g > 25%` (or color boundaries allow clean part separation), split the model into per-color watertight bodies in `manifold3d` and subtract matching keyed pins/sockets (`alignment_pin` / `alignment_socket` from `harness.cad_lib.joints`, `snug` clearance `0.18 mm` PLA / `0.20 mm` PETG-CF) so each color prints flat with near-zero purge waste and snaps/glues cleanly!
-  - Never fuse PLA Basic and PETG-CF in one monolithic body (hard-fail); keep them as separate snapped/pinned parts if both materials are needed.
+## 5. Keyed Color-Splits vs AMS Flush Waste
 
-## 5. Mandatory Export & Verification
+- Compare multi-color purge against the calibrated AMS flush warning threshold in `workshop/printer-calibration.json`. When layer swaps exceed the threshold (or natural color planes exist), split into per-color `watertight` bodies in `manifold3d` keyed with asymmetric `alignment_pin` / `alignment_socket` (`harness.cad_lib.joints`, `fit="snug"`) so each piece prints flat with minimal purge waste.
+- Never fuse PLA Basic and PETG-CF in one monolithic body; separate them mechanically with keyed joints.
 
-1. Export final `model.3mf` (Z-up mm), `model.stl`, and `preview.glb` (via `normalize_glb` → glTF 2.0 Y-up meters with `asset.extras`).
-2. Run full Tier 1 (`run_geometry_qa`) → Tier 2 (`run_slicer_qa`) → 4-sheet Render Pack (`generate_render_pack`) → clean read-only `critic-reviewer`.
+## 6. Verification Funnel
 
-## Verification Checklist
+- Use single-call `build_cad_iteration(..., run_qa=True, render_on_pass="python")` for iterative drafts and `render_on_pass="auto"` for release/print candidates (plus `generate_render_pack(..., extra_slices=[...], slices_only=True)` for fast `OCCLUDED` `sheet5_targeted_slices.png` re-renders).
+- Dispatch `fresh-context`, read-only `critic-reviewer` (`Model="inherit"`, never `flash`/`flash_lite`) ONLY on release/print-candidate iterations; review multi-plate assemblies (`assembly.glb` + plates) as one package or parallel batch rather than sequential partial-plate waves.
 
-- [ ] Zero Hunyuan3D usage; `params.json` records EU-compliant source (`Rodin v2.5` / `TRELLIS.2` / `Meshy`).
-- [ ] Final mesh is watertight (`manifold3d` valid), Z-up mm, `Z_min = 0.0`, passes Tier 1 wall (`>= 0.84 mm`, target `>= 1.2 mm` PLA) and overhang checks.
-- [ ] Multi-color parts either keep AMS flush `<= 25%` or use keyed pin splits.
+## Done when
+
+- **All release Track B/C iterations:** Zero Hunyuan3D usage; `params.json` records EU-compliant provenance; final mesh is `watertight` and `manifold` at Z-up mm `Z_min = 0.0` with `preview.glb`, passing Tier 1 QA, Tier 2 QA (or honest `slicer_unavailable`), `render_on_pass="auto"` Render Pack, and `fresh-context` `critic-reviewer` (`Model="inherit"`).
+- **Concept gate branch (`T2_studio`):** Winning 2D concept confirmed in `concepts/selection.json` before 3D mesh generation.
+- **Hybrid / multi-color branch:** Precision interfaces or color splits are executed in `manifold3d` (`harness.mesh`) without OCCT mesh imports, keeping AMS flush within the calibrated threshold or using keyed split parts (never monolithic PLA + PETG-CF).

@@ -12,6 +12,7 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from harness.mesh.booleans import boolean_merge_with_interfaces
     from harness.mesh.export import (
         NON_DESIGN_STEP_FILENAME,
         MeshExportResult,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "boolean_merge_with_interfaces": ("harness.mesh.booleans", "boolean_merge_with_interfaces"),
     "NON_DESIGN_STEP_FILENAME": ("harness.mesh.export", "NON_DESIGN_STEP_FILENAME"),
     "MeshExportResult": ("harness.mesh.export", "MeshExportResult"),
     "export_mesh_iteration_artifacts": ("harness.mesh.export", "export_mesh_iteration_artifacts"),
@@ -105,6 +107,7 @@ __all__ = [
     "NON_DESIGN_STEP_FILENAME",
     "THREEMF_CORE_NS",
     "MeshExportResult",
+    "boolean_merge_with_interfaces",
     "build_manifold_safe",
     "build_manifold_with_repair",
     "build_model_settings_xml",

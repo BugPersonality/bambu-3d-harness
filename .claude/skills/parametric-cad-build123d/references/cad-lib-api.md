@@ -1,42 +1,29 @@
-# `harness.cad_lib` Verified API Reference
+# `harness.cad_lib` & `harness.mesh` Conventions, Gotchas & Sandbox Allowlist
 
-All modules live under `src/harness/cad_lib/` and load calibrated P2S values from `workshop/printer-calibration.json`.
+Inspect exact Python signatures and defaults directly in `src/harness/cad_lib/*.py` and `src/harness/mesh/*.py`; numeric tolerances live solely in `workshop/printer-calibration.json`.
 
-## 1. Calibration & Profiles (`harness.cad_lib.profiles`)
-- `load_calibration_profile() -> CalibrationProfile`
-- `get_clearance(material="pla_basic", fit="snug", *, profile=None) -> float` — returns per-side mm clearance (`pla_basic`: `press=0.12`, `snug=0.18`, `sliding=0.28`; `petg_cf`: `press=0.15`, `snug=0.20`, `sliding=0.30`).
-- `get_min_wall_mm(material, *, profile=None)` — target wall (`1.2 mm` PLA, `1.6 mm` PETG-CF).
-- `get_overhang_thresholds(material, *, profile=None)` — `(safe_deg, warn_max_deg)` (`45/55` PLA, `40/50` PETG-CF).
-- `get_bridge_limit_mm(material, *, profile=None)` — `25.0 mm` PLA, `20.0 mm` PETG-CF.
-- `has_incompatible_monolithic_materials(part_materials)` — returns `True` if PLA and PETG/PETG-CF are mixed in one monolithic body.
+## 1. Module Map
 
-## 2. Mechanical Joints (`harness.cad_lib.joints`)
-- `alignment_pin(diameter_mm=6.0, length_mm=8.0, lead_in_chamfer_mm=0.5, bottom_chamfer_mm=0.4) -> bd.Part`
-- `alignment_socket(pin_diameter_mm=6.0, depth_mm=8.5, material="pla_basic", fit="snug", lead_in_chamfer_mm=0.5, overshoot_mm=0.5, *, profile=None) -> bd.Part` *(subtractive cutter, mouth at `Z=0`)*
-- `alignment_socket_diameter(pin_diameter_mm, material="pla_basic", fit="snug", *, profile=None) -> float`
-- `dovetail_tenon(base_width_mm=10.0, height_mm=5.0, length_mm=15.0, angle_deg=60.0, lead_in_chamfer_mm=0.5) -> bd.Part`
-- `dovetail_slot(base_width_mm=10.0, height_mm=5.0, length_mm=15.0, angle_deg=60.0, material="pla_basic", fit="snug", overshoot_mm=0.5, *, profile=None) -> bd.Part`
-- `cantilever_snap_fit(length_mm=14.0, base_thickness_mm=2.0, tip_thickness_mm=1.0, width_mm=6.0, hook_overhang_mm=1.2, material="pla_basic", orientation="xy") -> SnapFitResult` — returns `.part`, `.estimated_strain_pct`, `.xy_oriented`, `.warnings` (print snap arms in XY plane for maximum layer strength!).
-- `apply_bottom_chamfer(part, chamfer_mm=0.5, *, z_tol_mm=0.05) -> bd.Part` — 45° bed-edge relief against elephant's foot.
+- **`harness.cad_lib.profiles`:** `load_calibration_profile`, `get_clearance`, `get_min_wall_mm`, `get_overhang_thresholds`, `get_bridge_limit_mm`, `has_incompatible_monolithic_materials`.
+- **`harness.cad_lib.joints`:** `alignment_pin`, `alignment_socket`, `alignment_socket_diameter`, `dovetail_tenon`, `dovetail_slot`, `cantilever_snap_fit`, `apply_bottom_chamfer`.
+- **`harness.cad_lib.inserts`:** `get_insert_spec`, `heat_set_insert_pocket`, `heat_set_insert_boss` (CNC Kitchen / Ruthex M2–M5; raises `ValueError` if radial wall is below safe floor).
+- **`harness.cad_lib.magnets`:** `magnet_pocket_press_fit`, `magnet_pocket_captive`, `magnet_bar_pocket`.
+- **`harness.cad_lib.coupons`:** `build_p2s_calibration_coupon`, `build_fit_test_coupon`.
+- **`harness.cad_lib.export`:** `export_iteration_artifacts` (Z-up mm `.step`/`.stl`/`.3mf` + Y-up m `preview.glb` with `asset.extras.brep_faces`).
+- **`harness.mesh`:** `boolean_merge_with_interfaces`, `load_mesh_cad_mm`, `build_manifold_with_repair`, `export_mesh_iteration_artifacts`, `normalize_glb` (lightweight mesh/manifold pipeline with zero OCCT/scipy/TopOpt solver overhead).
 
-## 3. CNC Kitchen / Ruthex Heat-Set Inserts (`harness.cad_lib.inserts`)
-- `get_insert_spec(size: "M2"|"M3"|"M4"|"M5", material="pla_basic") -> HeatSetInsertSpec`
-  - M2: `Ø3.38` (PLA) / `Ø3.42` (PETG-CF), wall `≥ 1.5 / 1.6 mm`
-  - M3: `Ø4.22` (PLA) / `Ø4.28` (PETG-CF), wall `≥ 1.8 / 2.0 mm`
-  - M4: `Ø5.82` (PLA) / `Ø5.88` (PETG-CF), wall `≥ 2.0 / 2.2 mm`
-  - M5: `Ø6.62` (PLA) / `Ø6.68` (PETG-CF), wall `≥ 2.2 / 2.4 mm`
-- `heat_set_insert_pocket(size="M3", material="pla_basic", *, depth_mm=None, lead_in_chamfer_mm=0.4, overshoot_mm=0.5) -> bd.Part` *(subtractive cutter, mouth at `Z=0`)*
-- `heat_set_insert_boss(size="M3", material="pla_basic", *, outer_diameter_mm=None, height_mm=None, bottom_floor_mm=2.0, lead_in_chamfer_mm=0.4) -> bd.Part` *(positive cylindrical boss enforcing min radial wall)*
+## 2. Non-Obvious Geometric Conventions & Gotchas
 
-## 4. Neodymium Magnet Pockets (`harness.cad_lib.magnets`)
-- `magnet_pocket_press_fit(diameter_mm=6.0, thickness_mm=3.0, material="pla_basic", *, lead_in_chamfer_mm=0.4, depth_clearance_mm=0.15, overshoot_mm=0.5, profile=None) -> bd.Part`
-- `magnet_pocket_captive(diameter_mm=6.0, thickness_mm=3.0, material="pla_basic", *, top_skin_mm=0.6, z_clearance_mm=0.25, profile=None) -> CaptiveMagnetPocket` *(for `M400 U1` pause-print embedded magnets; requires `top_skin_mm >= 0.4`)*
-- `magnet_bar_pocket(length_mm, width_mm, thickness_mm, material="pla_basic", fit="press", *, corner_fillet_mm=0.4, depth_clearance_mm=0.15, overshoot_mm=0.5, profile=None) -> bd.Part`
+- **Subtractive Cutter Origin (`Z = 0.0` mouth + `0.5 mm` overshoot):** `alignment_socket`, `heat_set_insert_pocket`, `magnet_pocket_press_fit`, and `magnet_bar_pocket` place their mating mouth at **`Z = 0.0`**, extend downward into `-Z`, and overshoot **`+0.5 mm`** above `Z = 0.0` to avoid coplanar OCCT boolean failures. Place them directly on a top face with `bd.Pos(x, y, face_z) * cutter`.
+- **Dovetail Orientation:** `dovetail_tenon` and `dovetail_slot` slide along **Y** (centered in XY, base at `Z = 0.0`), with perpendicular flank clearance and bottom/end overshoot built into `dovetail_slot`.
+- **`apply_bottom_chamfer` Argument Name:** Pass the chamfer length via keyword **`chamfer_mm=`**. Automatically clamps to safe height and retries scaled radii if tight corners reject OCCT chamfer.
+- **`build_fit_test_coupon` Argument Name:** Accepts **`crop_bbox_mm=(xmin, ymin, zmin, xmax, ymax, zmax)`**; raises `ValueError` if the crop box does not intersect geometry.
+- **`cantilever_snap_fit` Orientation & Material:** Always keep `orientation="xy"` so tensile bending stress runs along continuous XY extrusions instead of weak Z layer lines. Inspect returned `SnapFitResult` (`.part`, `.estimated_strain_pct`, `.xy_oriented`, `.warnings`); avoid thin snap-fits in brittle PETG-CF.
+- **`magnet_pocket_captive` Return Shape:** Returns `CaptiveMagnetPocket` (`.cutter`, `.pause_z_offset_from_top_mm`); requires `top_skin_mm >= 0.4` for `M400 U1` pause-print magnet drops using snug XY clearance.
 
-## 5. Calibration & Fit-Test Coupons (`harness.cad_lib.coupons`)
-- `build_p2s_calibration_coupon(material="pla_basic", *, include_pin=True, engrave_labels=True) -> bd.Compound | bd.Part` (`78 × 46 × 4.5 mm`, ~10 min print)
-- `build_fit_test_coupon(part, crop_bbox_mm, *, pad_mm=0.0, seat_on_bed=True, center_xy=True) -> bd.Part | bd.Compound` — intersects `part` with `(xmin, ymin, zmin, xmax, ymax, zmax)` into a standalone bed-flat coupon.
+## 3. CAD Sandbox Allowlist (`src/harness/cad_sandbox.py`)
 
-## 6. Deterministic Artifact Export (`harness.cad_lib.export`)
-- `export_iteration_artifacts(shape, out_dir, material="pla_basic", *, part_slots=None, part_materials=None, linear_deflection=0.015, angular_deflection=0.05, seat_on_bed=True, center_xy=False, profile=None) -> ExportResult`
-  - Writes `model.step`, `model.stl`, `model.3mf` (Z-up mm, `0.015 mm` deflection, Bambu AMS metadata), and `preview.glb` (Y-up meters, `asset.extras.brep_faces`).
+`build_cad_iteration` runs static AST allowlisting + runtime `sys.addaudithook` isolation before committing `model.py`:
+- **Permitted `harness` submodules:** strictly `harness.cad_lib`, `harness.config`, `harness.contracts`, and `harness.mesh`. Never import `harness.topopt` in `model.py` — import `boolean_merge_with_interfaces` from `harness.mesh`.
+- **Permitted third-party roots:** `build123d`, `bd_warehouse`, `manifold3d`, `trimesh`, `shapely`, `numpy`, `scipy` (except `scipy.io`), `OCP`, `PIL`, `pygltflib`, `ezdxf`, `svgpathtools`, `library` (plus pure stdlib math/collections/dataclasses/json/pathlib/re/typing).
+- **Blocked fail-closed:** `eval`/`exec`/`compile`, reflection dunders, wildcard imports outside `build123d`/`math`, relative imports, and `os`/`sys`/`subprocess`/`socket`/`open`/`shutil`/network/keyring modules.

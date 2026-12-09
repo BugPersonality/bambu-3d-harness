@@ -1,4 +1,4 @@
-.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions sync-studio-types check-studio-types studio-test studio-build check
+.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions sync-studio-types check-studio-types studio-test studio-build restart-mcp check
 
 PLUGIN_INSTALL_DIR ?= $(HOME)/.gemini/config/plugins/3d-harness
 
@@ -40,5 +40,14 @@ studio-build:
 	else \
 		echo "[skip] studio not present yet (Stage M3)"; \
 	fi
+
+restart-mcp:
+	@echo "Checking active 3d-harness MCP server processes (read-only; no processes killed):"
+	@pgrep -u "$$(id -u)" -fl "harness-mcp|harness\.mcp_server" || echo "  (none currently running)"
+	@echo ""
+	@echo "To reload updated Python code into harness-mcp:"
+	@echo "  - Antigravity: Plugins Manager -> Reload / Restart '3d-harness' MCP server (or restart window)"
+	@echo "  - Claude Code: run '/mcp' -> reconnect '3d-harness'"
+	@echo "  - Local CLI smoke check: uv run harness-mcp --repo-root \"$(CURDIR)\" --help"
 
 check: lint typecheck test check-instructions check-studio-types studio-test studio-build

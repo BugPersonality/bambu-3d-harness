@@ -14,6 +14,7 @@ from pathlib import Path
 
 import manifold3d
 import numpy as np
+import shapely
 import trimesh
 from shapely.geometry import Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
@@ -39,6 +40,7 @@ from harness.contracts import (
     OverhangSummary,
     QAFinding,
     Severity,
+    SolidStabilitySummary,
     StabilitySummary,
     Vec3,
     WallThicknessSummary,
@@ -66,6 +68,18 @@ class BRepStepCheckResult:
 
 
 @dataclass(frozen=True)
+class CutterZoneCheckResult:
+    """Outcome of checking part XY footprint against the front-left cutter exclusion zone."""
+
+    intersects: bool
+    shiftable: bool = False
+    recommended_offset_xy_mm: tuple[float, float] | None = None
+
+    def __bool__(self) -> bool:
+        return self.intersects
+
+
+@dataclass(frozen=True)
 class EnvelopeCheckResult:
     """Bounding box, build-volume, safe AMS envelope, and cutter keep-out checks."""
 
@@ -76,6 +90,7 @@ class EnvelopeCheckResult:
     exceeds_build_volume: bool
     exceeds_safe_ams_envelope: bool
     intersects_cutter_zone: bool
+    recommended_plate_offset_xy_mm: tuple[float, float] | None = None
     findings: list[QAFinding] = field(default_factory=list)
 
 
@@ -298,47 +313,29 @@ def count_mesh_solids(mesh: trimesh.Trimesh, manifold: manifold3d.Manifold | Non
         return 1
 
 
-def check_cutter_zone_intersection(
-    mesh: trimesh.Trimesh,
-    bbox_min: np.ndarray,
-    bbox_max: np.ndarray,
-    *,
-    plate_coordinates: bool = False,
-    build_volume_xy: tuple[float, float],
-    cutter_zone_xy: tuple[float, float],
+def _footprint_hits_cutter_at_translation(
+    verts_xy: np.ndarray,
+    faces: np.ndarray,
+    dx: float,
+    dy: float,
+    cut_x: float,
+    cut_y: float,
 ) -> bool:
-    """Check whether XY projection encroaches on the front-left filament cutter keep-out zone.
-
-    By default (``plate_coordinates=False``), CAD parts are centered on the build plate
-    at ``(build_x / 2, build_y / 2)`` matching Bambu Studio auto-placement.
-    Pass ``plate_coordinates=True`` to evaluate explicit plate coordinates.
-    """
-    build_x, build_y = build_volume_xy
-    cut_x, cut_y = cutter_zone_xy
-    if cut_x <= 0.0 or cut_y <= 0.0:
-        return False
-
-    verts_xy = np.asarray(mesh.vertices[:, :2], dtype=np.float64)
-    xmin, ymin = float(bbox_min[0]), float(bbox_min[1])
-    xmax, ymax = float(bbox_max[0]), float(bbox_max[1])
-
-    if plate_coordinates is True:
-        px = verts_xy[:, 0]
-        py = verts_xy[:, 1]
-    else:
-        cx = 0.5 * (xmin + xmax)
-        cy = 0.5 * (ymin + ymax)
-        px = verts_xy[:, 0] - cx + (build_x / 2.0)
-        py = verts_xy[:, 1] - cy + (build_y / 2.0)
+    """Return True if XY mesh shifted by ``(dx, dy)`` intersects ``[0, cut_x] x [0, cut_y]``."""
+    px = verts_xy[:, 0] + dx
+    py = verts_xy[:, 1] + dy
 
     if np.any((px > -1e-4) & (px < cut_x - 1e-4) & (py > -1e-4) & (py < cut_y - 1e-4)):
         return True
 
-    cutter_rect = box(0.0, 0.0, cut_x, cut_y)
-    if float(px.max()) > 0.0 and float(px.min()) < cut_x and float(py.max()) > 0.0 and float(
-        py.min()
-    ) < cut_y:
-        tris_2d = np.stack([px, py], axis=1)[np.asarray(mesh.faces, dtype=np.int64)]
+    if (
+        float(px.max()) > 0.0
+        and float(px.min()) < cut_x
+        and float(py.max()) > 0.0
+        and float(py.min()) < cut_y
+    ):
+        cutter_rect = box(0.0, 0.0, cut_x, cut_y)
+        tris_2d = np.stack([px, py], axis=1)[faces]
         tri_xmin = tris_2d[:, :, 0].min(axis=1)
         tri_xmax = tris_2d[:, :, 0].max(axis=1)
         tri_ymin = tris_2d[:, :, 1].min(axis=1)
@@ -355,6 +352,122 @@ def check_cutter_zone_intersection(
             ):
                 return True
     return False
+
+
+def _normalize_zero(value: float, digits: int = 2) -> float:
+    rounded = round(float(value), digits)
+    return 0.0 if abs(rounded) < 1e-9 else rounded
+
+
+def check_cutter_zone_intersection(
+    mesh: trimesh.Trimesh,
+    bbox_min: np.ndarray,
+    bbox_max: np.ndarray,
+    *,
+    plate_coordinates: bool = False,
+    build_volume_xy: tuple[float, float],
+    cutter_zone_xy: tuple[float, float],
+) -> CutterZoneCheckResult:
+    """Check whether XY projection encroaches on the front-left filament cutter keep-out zone.
+
+    By default (``plate_coordinates=False``), CAD parts are centered on the build plate
+    at ``(build_x / 2, build_y / 2)`` matching Bambu Studio auto-placement. When centered
+    placement clips the cutter zone, also tests whether a valid bed-contained XY translation
+    exists inside ``[0, build_x] x [0, build_y]`` avoiding ``[0, cut_x] x [0, cut_y]`` and
+    returns the smallest recommended XY shift relative to centered placement.
+
+    Pass ``plate_coordinates=True`` to evaluate explicit plate coordinates strictly (never
+    downgraded to shiftable).
+    """
+    build_x, build_y = build_volume_xy
+    cut_x, cut_y = cutter_zone_xy
+    if cut_x <= 0.0 or cut_y <= 0.0:
+        return CutterZoneCheckResult(intersects=False)
+
+    verts_xy = np.asarray(mesh.vertices[:, :2], dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int64)
+    xmin, ymin = float(bbox_min[0]), float(bbox_min[1])
+    xmax, ymax = float(bbox_max[0]), float(bbox_max[1])
+
+    if plate_coordinates is True:
+        hits = _footprint_hits_cutter_at_translation(verts_xy, faces, 0.0, 0.0, cut_x, cut_y)
+        return CutterZoneCheckResult(intersects=hits, shiftable=False)
+
+    cx = 0.5 * (xmin + xmax)
+    cy = 0.5 * (ymin + ymax)
+    dx_center = (build_x / 2.0) - cx
+    dy_center = (build_y / 2.0) - cy
+
+    if not _footprint_hits_cutter_at_translation(
+        verts_xy, faces, dx_center, dy_center, cut_x, cut_y
+    ):
+        return CutterZoneCheckResult(intersects=False)
+
+    width = xmax - xmin
+    depth = ymax - ymin
+    if width > build_x + 1e-4 or depth > build_y + 1e-4:
+        return CutterZoneCheckResult(intersects=True, shiftable=False)
+
+    px_min_center = xmin + dx_center
+    py_min_center = ymin + dy_center
+    max_shift_x = max(0.0, build_x - (xmax + dx_center))
+    max_shift_y = max(0.0, build_y - (ymax + dy_center))
+
+    valid_shifts: list[tuple[float, float]] = []
+
+    need_x = max(0.0, cut_x - px_min_center)
+    if need_x <= max_shift_x + 1e-4:
+        sx = min(need_x, max_shift_x)
+        if not _footprint_hits_cutter_at_translation(
+            verts_xy, faces, dx_center + sx, dy_center, cut_x, cut_y
+        ):
+            valid_shifts.append((sx, 0.0))
+
+    need_y = max(0.0, cut_y - py_min_center)
+    if need_y <= max_shift_y + 1e-4:
+        sy = min(need_y, max_shift_y)
+        if not _footprint_hits_cutter_at_translation(
+            verts_xy, faces, dx_center, dy_center + sy, cut_x, cut_y
+        ):
+            valid_shifts.append((0.0, sy))
+
+    if (
+        not valid_shifts
+        and (max_shift_x > 1e-4 or max_shift_y > 1e-4)
+        and not _footprint_hits_cutter_at_translation(
+            verts_xy,
+            faces,
+            dx_center + max_shift_x,
+            dy_center + max_shift_y,
+            cut_x,
+            cut_y,
+        )
+    ):
+        lo, hi = 0.0, 1.0
+        for _ in range(10):
+            mid = 0.5 * (lo + hi)
+            if _footprint_hits_cutter_at_translation(
+                verts_xy,
+                faces,
+                dx_center + mid * max_shift_x,
+                dy_center + mid * max_shift_y,
+                cut_x,
+                cut_y,
+            ):
+                lo = mid
+            else:
+                hi = mid
+        valid_shifts.append((hi * max_shift_x, hi * max_shift_y))
+
+    if valid_shifts:
+        best_sx, best_sy = min(valid_shifts, key=lambda pair: math.hypot(pair[0], pair[1]))
+        return CutterZoneCheckResult(
+            intersects=True,
+            shiftable=True,
+            recommended_offset_xy_mm=(_normalize_zero(best_sx, 2), _normalize_zero(best_sy, 2)),
+        )
+
+    return CutterZoneCheckResult(intersects=True, shiftable=False)
 
 
 def analyze_envelope_and_cutter(
@@ -431,9 +544,8 @@ def analyze_envelope_and_cutter(
             )
         )
 
-    intersects_cutter_zone = bool(
-        ams_mode
-        and check_cutter_zone_intersection(
+    cutter_res = (
+        check_cutter_zone_intersection(
             mesh,
             bmin,
             bmax,
@@ -441,22 +553,45 @@ def analyze_envelope_and_cutter(
             build_volume_xy=(bx, by),
             cutter_zone_xy=(cx, cy),
         )
+        if ams_mode
+        else CutterZoneCheckResult(intersects=False)
     )
-    if intersects_cutter_zone:
-        findings.append(
-            QAFinding(
-                code="CUTTER_EXCLUSION_ZONE",
-                severity=Severity.FAIL,
-                message=(
-                    f"Part XY footprint encroaches on the {profile.printer_model} front-left "
-                    f"filament-cutter exclusion zone (x <= {cx:.0f} mm, y <= {cy:.0f} mm)."
-                ),
-                location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
-                suggestion=(
-                    "Shift placement away from the front-left corner or reduce XY footprint."
-                ),
+    intersects_cutter_zone = bool(cutter_res.intersects)
+    if cutter_res.intersects:
+        if cutter_res.shiftable and cutter_res.recommended_offset_xy_mm is not None:
+            ox, oy = cutter_res.recommended_offset_xy_mm
+            findings.append(
+                QAFinding(
+                    code="CUTTER_EXCLUSION_ZONE",
+                    severity=Severity.WARN,
+                    message=(
+                        f"Centered XY footprint encroaches on the {profile.printer_model} "
+                        f"front-left filament-cutter exclusion zone "
+                        f"(x <= {cx:.0f} mm, y <= {cy:.0f} mm), but fits inside the "
+                        f"{bx:.0f} x {by:.0f} mm plate with XY offset ({ox:+.1f}, {oy:+.1f}) mm."
+                    ),
+                    location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
+                    suggestion=(
+                        f"Shift placement by ({ox:+.1f}, {oy:+.1f}) mm on the build plate "
+                        f"to clear the front-left {cx:.0f} x {cy:.0f} mm cutter zone."
+                    ),
+                )
             )
-        )
+        else:
+            findings.append(
+                QAFinding(
+                    code="CUTTER_EXCLUSION_ZONE",
+                    severity=Severity.FAIL,
+                    message=(
+                        f"Part XY footprint encroaches on the {profile.printer_model} front-left "
+                        f"filament-cutter exclusion zone (x <= {cx:.0f} mm, y <= {cy:.0f} mm)."
+                    ),
+                    location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
+                    suggestion=(
+                        "Shift placement away from the front-left corner or reduce XY footprint."
+                    ),
+                )
+            )
 
     if z_min_mm < -BED_FOOTPRINT_Z_MAX_MM:
         findings.append(
@@ -487,8 +622,86 @@ def analyze_envelope_and_cutter(
         exceeds_build_volume=exceeds_build_volume,
         exceeds_safe_ams_envelope=exceeds_safe_ams_envelope,
         intersects_cutter_zone=intersects_cutter_zone,
+        recommended_plate_offset_xy_mm=cutter_res.recommended_offset_xy_mm,
         findings=findings,
     )
+
+
+def _cluster_overhang_regions_3d(
+    points: np.ndarray,
+    weights: np.ndarray,
+    *,
+    voxel_mm: float = 2.0,
+    cluster_radius_mm: float = 5.0,
+    limit: int = 32,
+) -> list[Vec3]:
+    """Compute area-weighted, spatially deduplicated 3D cluster centroids for overhang faces."""
+    if len(points) == 0 or len(weights) == 0:
+        return []
+    finite_mask = np.all(np.isfinite(points), axis=1) & np.isfinite(weights) & (weights > 0.0)
+    if not np.any(finite_mask):
+        return []
+    pts = points[finite_mask]
+    wts = weights[finite_mask]
+
+    # Step 1: Fast O(N) voxel aggregation so dense meshes (100k+ tris) reduce in milliseconds
+    keys = np.floor(pts / voxel_mm).astype(np.int64)
+    _uniq, inv = np.unique(keys, axis=0, return_inverse=True)
+    n_vox = len(_uniq)
+    vox_w = np.zeros(n_vox, dtype=np.float64)
+    vox_wx = np.zeros(n_vox, dtype=np.float64)
+    vox_wy = np.zeros(n_vox, dtype=np.float64)
+    vox_wz = np.zeros(n_vox, dtype=np.float64)
+    np.add.at(vox_w, inv, wts)
+    np.add.at(vox_wx, inv, pts[:, 0] * wts)
+    np.add.at(vox_wy, inv, pts[:, 1] * wts)
+    np.add.at(vox_wz, inv, pts[:, 2] * wts)
+
+    voxels: list[tuple[float, float, float, float]] = []
+    for i in range(n_vox):
+        w = float(vox_w[i])
+        if w > 0.0:
+            voxels.append((w, float(vox_wx[i] / w), float(vox_wy[i] / w), float(vox_wz[i] / w)))
+    # Largest-area voxels seed clusters first (deterministic tie-break on rounded coords)
+    voxels.sort(
+        key=lambda item: (-item[0], round(item[1], 3), round(item[2], 3), round(item[3], 3))
+    )
+
+    # Step 2: Greedy area-weighted spatial clustering within ``cluster_radius_mm``
+    radius_sq = cluster_radius_mm * cluster_radius_mm
+    # Each cluster: [total_w, sum_wx, sum_wy, sum_wz]
+    clusters: list[list[float]] = []
+    for w, x, y, z in voxels:
+        best_idx = -1
+        best_dist_sq = radius_sq
+        for c_idx, cl in enumerate(clusters):
+            cw = cl[0]
+            cx, cy, cz = cl[1] / cw, cl[2] / cw, cl[3] / cw
+            d_sq = (x - cx) ** 2 + (y - cy) ** 2 + (z - cz) ** 2
+            if d_sq <= best_dist_sq:
+                best_dist_sq = d_sq
+                best_idx = c_idx
+        if best_idx >= 0:
+            cl = clusters[best_idx]
+            cl[0] += w
+            cl[1] += w * x
+            cl[2] += w * y
+            cl[3] += w * z
+        else:
+            clusters.append([w, w * x, w * y, w * z])
+
+    clusters.sort(key=lambda cl: (-cl[0], round(cl[1] / cl[0], 3), round(cl[2] / cl[0], 3)))
+    out: list[Vec3] = []
+    for cl in clusters[:limit]:
+        cw = cl[0]
+        out.append(
+            (
+                _normalize_zero(cl[1] / cw, 2),
+                _normalize_zero(cl[2] / cw, 2),
+                _normalize_zero(cl[3] / cw, 2),
+            )
+        )
+    return out
 
 
 def analyze_overhangs(
@@ -528,6 +741,7 @@ def analyze_overhangs(
             high_risk_area_mm2=0.0,
             warn_triangle_ratio=0.0,
             high_risk_triangle_ratio=0.0,
+            high_risk_regions_cad_mm=[],
         )
         return OverhangCheckResult(summary=summary, findings=[])
 
@@ -539,6 +753,12 @@ def analyze_overhangs(
     # Small tolerance 0.25 deg avoids floating-point jitter right on 45.0 deg chamfers
     high_mask = angles_deg > (warn_max_angle_deg + 0.25)
     warn_mask = (angles_deg > (safe_angle_deg + 0.25)) & (~high_mask)
+
+    high_risk_regions = (
+        _cluster_overhang_regions_3d(down_centroids[high_mask], down_areas[high_mask])
+        if np.any(high_mask)
+        else []
+    )
 
     def _representative_overhang_point(mask: np.ndarray) -> Vec3 | None:
         if not np.any(mask):
@@ -564,6 +784,7 @@ def analyze_overhangs(
         high_risk_area_mm2=round(float(np.sum(down_areas[high_mask])), 3),
         warn_triangle_ratio=round(float(np.sum(warn_mask)) / total_tris, 6),
         high_risk_triangle_ratio=round(float(np.sum(high_mask)) / total_tris, 6),
+        high_risk_regions_cad_mm=high_risk_regions,
     )
 
     findings: list[QAFinding] = []
@@ -940,6 +1161,71 @@ def analyze_z_slices(
     )
 
 
+def _manifold_solid_to_trimesh(solid: manifold3d.Manifold) -> trimesh.Trimesh:
+    """Convert a single decomposed ``manifold3d.Manifold`` into a ``trimesh.Trimesh``."""
+    m_out = solid.to_mesh()
+    verts = np.asarray(m_out.vert_properties[:, :3], dtype=np.float64)
+    faces = np.asarray(m_out.tri_verts, dtype=np.int64)
+    return trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+
+def _evaluate_solid_stability(
+    solid_index: int,
+    solid_mesh: trimesh.Trimesh,
+    solid_manifold: manifold3d.Manifold | None,
+    *,
+    z_min_mm: float,
+    height_mm: float,
+    bed_band_z_mm: float,
+) -> tuple[SolidStabilitySummary, BaseGeometry, BaseGeometry, Vec3]:
+    """Evaluate tipping stability and brim criteria for a single connected solid."""
+    if solid_manifold is not None and abs(z_min_mm) <= bed_band_z_mm and height_mm > 1e-6:
+        foot_z = z_min_mm + min(0.10, max(0.02, height_mm * 0.2))
+        footprint_geom: BaseGeometry = cross_section_to_shapely(solid_manifold.slice(foot_z))
+    else:
+        footprint_geom = Polygon()
+
+    bed_area = float(footprint_geom.area) if not footprint_geom.is_empty else 0.0
+    hull_geom: BaseGeometry = footprint_geom.convex_hull if bed_area > 1e-6 else Polygon()
+
+    com_cad = compute_com(solid_mesh)
+    com_2d = Point(com_cad[0], com_cad[1])
+    com_inside = bool(
+        not hull_geom.is_empty and hull_geom.area > 1e-6 and hull_geom.covers(com_2d)
+    )
+
+    support_radius_mm = 0.0
+    aspect_ratio: float | None = None
+    if com_inside:
+        support_radius_mm = max(0.0, float(com_2d.distance(hull_geom.boundary)))
+        if support_radius_mm > 1e-6:
+            ratio = height_mm / support_radius_mm
+            if math.isfinite(ratio):
+                aspect_ratio = round(ratio, 3)
+
+    auto_brim_recommended = bool(
+        (not com_inside)
+        or (bed_area < AUTO_BRIM_MIN_FOOTPRINT_MM2)
+        or (aspect_ratio is not None and aspect_ratio > AUTO_BRIM_MAX_ASPECT_RATIO)
+    )
+
+    solid_summary = SolidStabilitySummary(
+        solid_index=solid_index,
+        bed_contact_area_mm2=round(bed_area, 3),
+        height_mm=round(max(0.0, height_mm), 3),
+        support_radius_mm=round(support_radius_mm, 3),
+        aspect_ratio=aspect_ratio,
+        com_inside_support_hull=com_inside,
+        auto_brim_recommended=auto_brim_recommended,
+    )
+    com_rounded: Vec3 = (
+        round(com_cad[0], 3),
+        round(com_cad[1], 3),
+        round(com_cad[2], 3),
+    )
+    return solid_summary, footprint_geom, hull_geom, com_rounded
+
+
 def analyze_stability(
     mesh: trimesh.Trimesh,
     manifold: manifold3d.Manifold | None,
@@ -948,77 +1234,201 @@ def analyze_stability(
     height_mm: float,
     bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
 ) -> StabilityCheckResult:
-    """Compute bed contact footprint, convex support hull, CoM stability, and brim advisory."""
-    if manifold is not None and abs(z_min_mm) <= bed_band_z_mm:
-        foot_z = z_min_mm + min(0.10, max(0.02, height_mm * 0.2))
-        footprint_geom: BaseGeometry = cross_section_to_shapely(manifold.slice(foot_z))
-    else:
-        footprint_geom = Polygon()
+    """Compute bed contact footprint, convex support hull, CoM stability, and brim advisory.
 
-    bed_area = float(footprint_geom.area) if not footprint_geom.is_empty else 0.0
-    hull_geom: BaseGeometry = footprint_geom.convex_hull if bed_area > 1e-6 else Polygon()
+    On multi-body plates (``len(manifold.decompose()) > 1``), evaluates each disconnected
+    solid independently so tall or tipping parts cannot hide behind wide neighboring solids,
+    populating ``StabilitySummary.per_solid`` and aggregating worst-case warnings/failures.
+    """
+    decomposed: list[manifold3d.Manifold] = []
+    if manifold is not None:
+        try:
+            raw_solids = [s for s in manifold.decompose() if not s.is_empty()]
+            if raw_solids:
+                # Deterministic ordering by spatial bbox min then descending volume
+                def _solid_sort_key(sol: manifold3d.Manifold) -> tuple[float, float, float, float]:
+                    bb = sol.bounding_box()
+                    return (
+                        round(float(bb[0]), 2),
+                        round(float(bb[1]), 2),
+                        round(float(bb[2]), 2),
+                        -round(float(sol.volume()), 2),
+                    )
 
-    com_cad = compute_com(mesh)
-    com_2d = Point(com_cad[0], com_cad[1])
-    com_inside = bool(
-        not hull_geom.is_empty and hull_geom.area > 1e-6 and hull_geom.covers(com_2d)
-    )
+                decomposed = sorted(raw_solids, key=_solid_sort_key)
+        except Exception:
+            decomposed = []
 
-    min_hull_radius_mm = 0.0
-    height_to_radius_ratio: float | None = None
-    if com_inside:
-        min_hull_radius_mm = max(0.0, float(com_2d.distance(hull_geom.boundary)))
-        if min_hull_radius_mm > 1e-6:
-            ratio = height_mm / min_hull_radius_mm
-            if math.isfinite(ratio):
-                height_to_radius_ratio = round(ratio, 3)
-
-    auto_brim_recommended = bool(
-        (not com_inside)
-        or (bed_area < AUTO_BRIM_MIN_FOOTPRINT_MM2)
-        or (
-            height_to_radius_ratio is not None
-            and height_to_radius_ratio > AUTO_BRIM_MAX_ASPECT_RATIO
+    if len(decomposed) <= 1:
+        single_summary, footprint_geom, hull_geom, com_rounded = _evaluate_solid_stability(
+            0,
+            mesh,
+            manifold,
+            z_min_mm=z_min_mm,
+            height_mm=height_mm,
+            bed_band_z_mm=bed_band_z_mm,
         )
+        per_solid = [single_summary] if manifold is not None else []
+        summary = StabilitySummary(
+            bed_contact_area_mm2=single_summary.bed_contact_area_mm2,
+            com_cad_mm=com_rounded,
+            com_inside_support_hull=single_summary.com_inside_support_hull,
+            min_hull_radius_mm=single_summary.support_radius_mm,
+            height_to_radius_ratio=single_summary.aspect_ratio,
+            auto_brim_recommended=single_summary.auto_brim_recommended,
+            per_solid=per_solid,
+        )
+
+        findings: list[QAFinding] = []
+        if not single_summary.com_inside_support_hull:
+            findings.append(
+                QAFinding(
+                    code="COM_OUTSIDE_SUPPORT_HULL",
+                    severity=Severity.FAIL,
+                    message=(
+                        f"Projected 3D Center of Mass ({com_rounded[0]:.1f}, "
+                        f"{com_rounded[1]:.1f}) mm lies outside bed support convex hull "
+                        f"(contact area {single_summary.bed_contact_area_mm2:.1f} mm^2); "
+                        "part will tip over."
+                    ),
+                    location_cad_mm=com_rounded,
+                    metric_value=single_summary.bed_contact_area_mm2,
+                    suggestion=(
+                        "Reorient part onto a wider flat face, add a base flange, "
+                        "or split geometry."
+                    ),
+                )
+            )
+        elif single_summary.auto_brim_recommended:
+            findings.append(
+                QAFinding(
+                    code="AUTO_BRIM_RECOMMENDED",
+                    severity=Severity.WARN,
+                    message=(
+                        f"Auto-brim recommended (bed contact area "
+                        f"{single_summary.bed_contact_area_mm2:.1f} mm^2, "
+                        f"H/r_min={single_summary.aspect_ratio})."
+                    ),
+                    metric_value=single_summary.bed_contact_area_mm2,
+                    threshold_value=AUTO_BRIM_MIN_FOOTPRINT_MM2,
+                    suggestion="Enable 5 mm outer brim (0.1 mm gap) in Bambu Studio.",
+                )
+            )
+
+        return StabilityCheckResult(
+            footprint_geom=footprint_geom,
+            hull_geom=hull_geom,
+            summary=summary,
+            findings=findings,
+        )
+
+    # Multi-solid plate: evaluate each connected body independently
+    per_solid_summaries: list[SolidStabilitySummary] = []
+    solid_coms: list[Vec3] = []
+    non_empty_footprints: list[BaseGeometry] = []
+    non_empty_hulls: list[BaseGeometry] = []
+
+    for s_idx, solid_m in enumerate(decomposed):
+        solid_mesh = _manifold_solid_to_trimesh(solid_m)
+        bb = solid_m.bounding_box()
+        s_z_min = float(bb[2])
+        s_height = max(0.0, float(bb[5]) - s_z_min)
+        s_sum, s_foot, s_hull, s_com = _evaluate_solid_stability(
+            s_idx,
+            solid_mesh,
+            solid_m,
+            z_min_mm=s_z_min,
+            height_mm=s_height,
+            bed_band_z_mm=bed_band_z_mm,
+        )
+        per_solid_summaries.append(s_sum)
+        solid_coms.append(s_com)
+        if not s_foot.is_empty:
+            non_empty_footprints.append(s_foot)
+        if not s_hull.is_empty:
+            non_empty_hulls.append(s_hull)
+
+    footprint_geom = (
+        shapely.unary_union(non_empty_footprints) if non_empty_footprints else Polygon()
+    )
+    hull_geom = shapely.unary_union(non_empty_hulls) if non_empty_hulls else Polygon()
+
+    total_bed_area = round(sum(s.bed_contact_area_mm2 for s in per_solid_summaries), 3)
+    all_com_inside = all(s.com_inside_support_hull for s in per_solid_summaries)
+    worst_radius = round(min(s.support_radius_mm for s in per_solid_summaries), 3)
+    valid_ratios = [s.aspect_ratio for s in per_solid_summaries if s.aspect_ratio is not None]
+    worst_aspect: float | None = max(valid_ratios) if (all_com_inside and valid_ratios) else None
+    any_brim = any(s.auto_brim_recommended for s in per_solid_summaries)
+
+    tipping_solids = [
+        (s, solid_coms[s.solid_index])
+        for s in per_solid_summaries
+        if not s.com_inside_support_hull
+    ]
+    whole_com = compute_com(mesh)
+    report_com: Vec3 = (
+        tipping_solids[0][1]
+        if tipping_solids
+        else (round(whole_com[0], 3), round(whole_com[1], 3), round(whole_com[2], 3))
     )
 
     summary = StabilitySummary(
-        bed_contact_area_mm2=round(bed_area, 3),
-        com_cad_mm=(round(com_cad[0], 3), round(com_cad[1], 3), round(com_cad[2], 3)),
-        com_inside_support_hull=com_inside,
-        min_hull_radius_mm=round(min_hull_radius_mm, 3),
-        height_to_radius_ratio=height_to_radius_ratio,
-        auto_brim_recommended=auto_brim_recommended,
+        bed_contact_area_mm2=total_bed_area,
+        com_cad_mm=report_com,
+        com_inside_support_hull=all_com_inside,
+        min_hull_radius_mm=worst_radius,
+        height_to_radius_ratio=worst_aspect,
+        auto_brim_recommended=any_brim,
+        per_solid=per_solid_summaries,
     )
 
-    findings: list[QAFinding] = []
-    if not com_inside:
+    findings = []
+    for tip_solid, tip_com in tipping_solids:
         findings.append(
             QAFinding(
                 code="COM_OUTSIDE_SUPPORT_HULL",
                 severity=Severity.FAIL,
                 message=(
-                    f"Projected 3D Center of Mass ({com_cad[0]:.1f}, {com_cad[1]:.1f}) mm lies "
-                    f"outside bed support convex hull (contact area {bed_area:.1f} mm^2); "
+                    f"Solid #{tip_solid.solid_index} projected 3D Center of Mass "
+                    f"({tip_com[0]:.1f}, {tip_com[1]:.1f}) mm lies outside its bed support "
+                    f"convex hull (contact area {tip_solid.bed_contact_area_mm2:.1f} mm^2); "
                     "part will tip over."
                 ),
-                location_cad_mm=summary.com_cad_mm,
-                metric_value=bed_area,
+                location_cad_mm=tip_com,
+                metric_value=tip_solid.bed_contact_area_mm2,
                 suggestion=(
-                    "Reorient part onto a wider flat face, add a base flange, or split geometry."
+                    "Reorient the unstable solid onto a wider flat face, add a base flange, "
+                    "or split geometry."
                 ),
             )
         )
-    elif auto_brim_recommended:
+
+    brim_solids = [
+        (s, solid_coms[s.solid_index])
+        for s in per_solid_summaries
+        if s.com_inside_support_hull and s.auto_brim_recommended
+    ]
+    if brim_solids:
+        worst_brim_solid, worst_brim_com = max(
+            brim_solids,
+            key=lambda pair: (
+                pair[0].aspect_ratio if pair[0].aspect_ratio is not None else -1.0,
+                -pair[0].bed_contact_area_mm2,
+            ),
+        )
+        brim_ids = ", ".join(f"#{s.solid_index}" for s, _ in brim_solids)
         findings.append(
             QAFinding(
                 code="AUTO_BRIM_RECOMMENDED",
                 severity=Severity.WARN,
                 message=(
-                    f"Auto-brim recommended (bed contact area {bed_area:.1f} mm^2, "
-                    f"H/r_min={height_to_radius_ratio})."
+                    f"Auto-brim recommended for {len(brim_solids)}/{len(per_solid_summaries)} "
+                    f"plate solid(s) ({brim_ids}); worst solid #{worst_brim_solid.solid_index} "
+                    f"has contact area {worst_brim_solid.bed_contact_area_mm2:.1f} mm^2, "
+                    f"H/r_min={worst_brim_solid.aspect_ratio}."
                 ),
-                metric_value=bed_area,
+                location_cad_mm=worst_brim_com,
+                metric_value=worst_brim_solid.bed_contact_area_mm2,
                 threshold_value=AUTO_BRIM_MIN_FOOTPRINT_MM2,
                 suggestion="Enable 5 mm outer brim (0.1 mm gap) in Bambu Studio.",
             )
@@ -1036,6 +1446,7 @@ __all__ = [
     "OVERHANG_HIGH_RISK_MIN_AREA_MM2",
     "OVERHANG_WARN_MIN_AREA_MM2",
     "BRepStepCheckResult",
+    "CutterZoneCheckResult",
     "EnvelopeCheckResult",
     "OverhangCheckResult",
     "StabilityCheckResult",

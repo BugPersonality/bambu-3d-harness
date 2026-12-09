@@ -181,10 +181,26 @@ def is_gemini_config_json(path_str: str, *, for_delete: bool = False) -> bool:
     return False
 
 
-def _is_harness_workshop_dir(directory: Path) -> bool:
-    if not directory.is_dir():
+def _safe_is_dir(path: Path) -> bool:
+    """Return ``path.is_dir()``, returning ``False`` on ``OSError`` (e.g. ``ENAMETOOLONG``)."""
+    try:
+        return path.is_dir()
+    except OSError:
         return False
-    return any((directory / sentinel).is_file() for sentinel in _WORKSHOP_SENTINELS)
+
+
+def _safe_is_file(path: Path) -> bool:
+    """Return ``path.is_file()``, returning ``False`` on ``OSError`` (e.g. ``ENAMETOOLONG``)."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_harness_workshop_dir(directory: Path) -> bool:
+    if not _safe_is_dir(directory):
+        return False
+    return any(_safe_is_file(directory / sentinel) for sentinel in _WORKSHOP_SENTINELS)
 
 
 def is_protected_workshop_path(path_str: str, *, for_delete: bool = False) -> bool:
@@ -209,13 +225,19 @@ def is_protected_workshop_path(path_str: str, *, for_delete: bool = False) -> bo
     for probe in probes:
         for ancestor in (probe, *probe.parents):
             if ancestor.name.casefold() == "workshop" and _is_harness_workshop_dir(ancestor):
-                real_anc = Path(os.path.realpath(ancestor))
+                try:
+                    real_anc = Path(os.path.realpath(ancestor))
+                except OSError:
+                    real_anc = ancestor
                 if real_anc not in workshop_roots:
                     workshop_roots.append(real_anc)
-        if for_delete and probe.is_dir():
+        if for_delete and _safe_is_dir(probe):
             child_ws = probe / "workshop"
             if _is_harness_workshop_dir(child_ws):
-                real_child = Path(os.path.realpath(child_ws))
+                try:
+                    real_child = Path(os.path.realpath(child_ws))
+                except OSError:
+                    real_child = child_ws
                 if real_child not in workshop_roots:
                     workshop_roots.append(real_child)
 

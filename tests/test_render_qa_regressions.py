@@ -138,7 +138,7 @@ def test_geometry_checks_overhang_and_stability_in_memory() -> None:
 
 
 def test_scoped_calibration_regexes_reject_false_positives_and_catch_drift(tmp_path: Path) -> None:
-    """Scoped prose checks reject 'SHA-256' and 'bed band Z <= 0.15 mm' false positives."""
+    """SSOT + non-contradiction checks enforce guardrails and reject stale prose caches."""
     assert _contains_token_number("Use SHA-256 hashes", 256.0) is False
     assert _contains_token_number("Build volume > 256 × 256 × 256 mm", 256.0) is True
 
@@ -150,70 +150,100 @@ def test_scoped_calibration_regexes_reject_false_positives_and_catch_drift(tmp_p
         workshop / "printer-calibration.json",
     )
 
-    # Synthetic AGENTS.md with deliberate traps:
-    # - mentions "SHA-256" instead of real 256 mm build volume
-    # - mentions "bed band Z <= 0.15 mm" without elephant-foot or PETG-CF 0.15 clearance
-    trapped_agents = "\n".join(
+    # 1. Clean SSOT prose without duplicated numbers passes, even with °C near overhang text
+    clean_agents = "\n".join(
         [
-            "xy_hole_compensation_mm = 0.0",
-            "Use SHA-256 hashes for all artifacts.",
-            "Cutter keep-out 18 × 28 mm.",
-            "Walls < 0.45 mm fail, < 0.84 mm warn. Overhangs bed band Z <= 0.15 mm.",
-            "Infill: Gyroid. AMS flush > 25%. Drying interlock > 48 °C.",
-            "Clearances: PLA 0.12 / 0.18 / 0.28 mm; PETG-CF 0.20 / 0.30 mm.",
+            "SSOT: workshop/printer-calibration.json (xy_hole_compensation_mm = 0.0).",
+            "Block AMS drying > 48 °C while PLA is loaded.",
             "Human-only tools: app_start_print, app_start_ams_drying.",
         ]
     )
-    trapped_organic = "\n".join(
+    clean_dfam = "\n".join(
         [
-            "Hunyuan3D model notes.",
-            "Never exceed 25% flush waste.",
+            "Read workshop/printer-calibration.json; keep xy_hole_compensation_mm = 0.0.",
+            "Use Gyroid infill. Block drying > 48 °C with PLA inside.",
+            "PETG-CF has stricter overhang caps and > 48 °C drying interlock.",
         ]
     )
+    clean_organic = "FORBIDDEN IN EU: never use Hunyuan3D."
+    ok_errors: list[str] = []
+    _validate_calibration_consistency(
+        tmp_path,
+        clean_agents,
+        {"dfam-bambu-p2s": clean_dfam, "organic-and-hybrid-3d": clean_organic},
+        ok_errors,
+    )
+    assert ok_errors == [], ok_errors
 
-    errors: list[str] = []
+    # 2. Missing single-owner safety guardrails & Hunyuan3D ban are rejected
+    trapped_agents = "Use SHA-256 hashes for all artifacts.\n"
+    trapped_organic = "Hunyuan3D model notes.\n"
+    guard_errors: list[str] = []
     _validate_calibration_consistency(
         tmp_path,
         trapped_agents,
         {"organic-and-hybrid-3d": trapped_organic},
-        errors,
+        guard_errors,
     )
+    assert any("printer-calibration.json" in e for e in guard_errors), guard_errors
+    assert any("48 °C" in e for e in guard_errors), guard_errors
+    assert any("xy_hole_compensation_mm = 0.0" in e for e in guard_errors), guard_errors
+    assert any("app_start_print" in e for e in guard_errors), guard_errors
+    assert any("forbid Hunyuan3D" in e for e in guard_errors), guard_errors
 
-    assert any("build volume dimension (256 mm)" in e for e in errors), errors
-    assert any("elephant-foot compensation (0.15 mm)" in e for e in errors), errors
-    assert any("petg_cf press clearance (0.15 mm)" in e for e in errors), errors
-    assert any("forbid Hunyuan3D" in e for e in errors), errors
-
-    # Verify real drift on elefant_foot_compensation_mm, safe_ams_envelope_mm,
-    # per-material min_wall_target_mm, and overhang thresholds is caught dynamically
+    # 3. Stale/contradictory cached calibration numbers in prose are caught dynamically
     cal_path = workshop / "printer-calibration.json"
     cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
+    cal_data["build_volume_mm"] = [240.0, 240.0, 240.0]
+    cal_data["safe_ams_envelope_mm"] = [230.0, 230.0, 235.0]
+    cal_data["cutter_exclusion_zone_mm"] = [20.0, 30.0]
     cal_data["elefant_foot_compensation_mm"] = 0.22
-    cal_data["safe_ams_envelope_mm"] = [240.0, 240.0, 245.0]
+    cal_data["ams_flush_warn_ratio"] = 0.30
+    cal_data["materials"]["pla_basic"]["clearances"]["snug_mm"] = 0.24
     cal_data["materials"]["pla_basic"]["min_wall_target_mm"] = 1.4
     cal_data["materials"]["pla_basic"]["overhang_safe_deg"] = 42.0
-    cal_data["materials"]["pla_basic"]["overhang_warn_max_deg"] = 52.0
     cal_data["materials"]["petg_cf"]["min_wall_target_mm"] = 1.8
     cal_data["materials"]["petg_cf"]["overhang_safe_deg"] = 38.0
-    cal_data["materials"]["petg_cf"]["overhang_warn_max_deg"] = 48.0
     cal_path.write_text(json.dumps(cal_data, indent=2), encoding="utf-8")
 
-    real_agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    real_dfam = (
-        REPO_ROOT / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
-    ).read_text(encoding="utf-8")
+    stale_cached_dfam = "\n".join(
+        [
+            "Read workshop/printer-calibration.json; xy_hole_compensation_mm = 0.0.",
+            "Block drying > 48 °C. Use Gyroid infill.",
+            "Build volume: 256 × 256 × 256 mm. Safe AMS envelope: 245 × 245 × 250 mm.",
+            "Cutter keep-out: 18 × 28 mm. elefant_foot_compensation_mm = 0.15 mm.",
+            "Clearances: PLA 0.12 / 0.18 / 0.28 mm. AMS flush > 25%.",
+            "Walls: PLA target >= 1.2 mm; PETG-CF target >= 1.6 mm.",
+            "Overhangs: PLA <= 45°; PETG-CF <= 40°.",
+        ]
+    )
     drift_errors: list[str] = []
     _validate_calibration_consistency(
-        tmp_path, real_agents, {"dfam-bambu-p2s": real_dfam}, drift_errors
+        tmp_path,
+        clean_agents,
+        {"dfam-bambu-p2s": stale_cached_dfam},
+        drift_errors,
     )
-    assert any("elephant-foot compensation (0.22 mm)" in e for e in drift_errors), drift_errors
-    assert any("safe AMS envelope (240 × 240 × 245 mm)" in e for e in drift_errors), drift_errors
-    assert any("pla_basic wall target (1.4 mm)" in e for e in drift_errors), drift_errors
-    assert any("petg_cf wall target (1.8 mm)" in e for e in drift_errors), drift_errors
-    assert any("pla_basic safe overhang angle (42°)" in e for e in drift_errors), drift_errors
-    assert any("pla_basic max warn overhang angle (52°)" in e for e in drift_errors), drift_errors
-    assert any("petg_cf safe overhang angle (38°)" in e for e in drift_errors), drift_errors
-    assert any("petg_cf max warn overhang angle (48°)" in e for e in drift_errors), drift_errors
+    assert any("build volume" in e and "240 × 240 × 240 mm" in e for e in drift_errors), (
+        drift_errors
+    )
+    assert any("safe AMS envelope" in e and "230 × 230 × 235 mm" in e for e in drift_errors), (
+        drift_errors
+    )
+    assert any("cutter exclusion zone" in e and "20 × 30 mm" in e for e in drift_errors), (
+        drift_errors
+    )
+    assert any("elephant-foot compensation" in e and "0.22 mm" in e for e in drift_errors), (
+        drift_errors
+    )
+    assert any("pla_basic clearance triple" in e and "0.24" in e for e in drift_errors), (
+        drift_errors
+    )
+    assert any("AMS flush ratio" in e and "30%" in e for e in drift_errors), drift_errors
+    assert any("pla_basic wall target" in e and "1.4 mm" in e for e in drift_errors), drift_errors
+    assert any("petg_cf wall target" in e and "1.8 mm" in e for e in drift_errors), drift_errors
+    assert any("pla_basic overhang angle" in e and "42°" in e for e in drift_errors), drift_errors
+    assert any("petg_cf overhang angle" in e and "38°" in e for e in drift_errors), drift_errors
 
 
 def test_pydantic_plugin_and_hooks_schemas_validate_strictly() -> None:

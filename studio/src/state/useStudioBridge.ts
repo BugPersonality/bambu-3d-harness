@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  CalibrationProfile,
   FeedbackPin,
   HostCapabilitiesSummary,
   StudioStatePayload,
@@ -14,7 +15,10 @@ export interface StatusBannerState {
 
 export interface UseStudioBridgeOptions {
   onHostThemeChange?: (theme: "dark" | "light") => void;
-  onPayloadMaterial?: (materialId: string) => void;
+  onPayloadMaterial?: (
+    materialId: string,
+    calibration?: Partial<CalibrationProfile> | null
+  ) => void;
 }
 
 export interface UseStudioBridgeResult {
@@ -82,8 +86,13 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     (next: StudioStatePayload) => {
       setPayload(next);
       setLocalPins(Array.isArray(next.feedback_pins) ? next.feedback_pins : []);
-      if (!queryConfig.material && next.qa_geometry?.material) {
-        onPayloadMaterialRef.current?.(next.qa_geometry.material);
+      const activeIterMat =
+        next.state?.iterations?.find((it) => it.version === next.active_iteration)?.material ??
+        null;
+      const resolvedMaterial =
+        queryConfig.material || next.qa_geometry?.material || activeIterMat;
+      if (resolvedMaterial) {
+        onPayloadMaterialRef.current?.(resolvedMaterial, next.calibration);
       }
     },
     [queryConfig.material]

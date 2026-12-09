@@ -50,7 +50,9 @@ LANGELAAR_NS: Final[int] = 5
 LANGELAAR_XI0: Final[float] = 0.5
 LANGELAAR_Q: Final[float] = LANGELAAR_P + math.log(LANGELAAR_NS) / math.log(LANGELAAR_XI0)
 LANGELAAR_EPS: Final[float] = 1e-4
-SIMP_E_MIN: Final[float] = 1e-9
+SIMP_E_MIN: Final[float] = 1e-6
+PERTURBATION_RTOL_MULT: Final[float] = 5.0
+PERTURBATION_RTOL_MAX: Final[float] = 5e-4
 
 # Local H8 node natural coordinates (xi, eta, zeta) matching (dx_i, dy_i, dz_i) offsets
 _H8_NAT_COORDS: Final[tuple[tuple[float, float, float], ...]] = (
@@ -207,8 +209,18 @@ def hex8_element_stiffness(
 # ---------------------------------------------------------------------------
 # Physical-mm Cone Filter & Smooth Heaviside Projection
 # ---------------------------------------------------------------------------
-def build_cone_filter(grid: VoxelGrid, r_min_mm: float) -> sp.csr_matrix:
-    """Build row-normalized physical-mm spherical cone filter ``W`` via ``cKDTree``."""
+def build_cone_filter(
+    grid: VoxelGrid,
+    r_min_mm: float,
+    *,
+    sym_hi_x: bool = False,
+    sym_hi_y: bool = False,
+) -> sp.csr_matrix:
+    """Build row-normalized physical-mm spherical cone filter ``W`` via ``cKDTree``.
+
+    When ``sym_hi_x`` / ``sym_hi_y`` is True, reflects ghost neighbors across the upper
+    X / Y symmetry mid-plane so half-/quarter-domain filtering matches the full domain exactly.
+    """
     if r_min_mm <= 0.0:
         raise ValueError(f"r_min_mm must be positive, got {r_min_mm}")
     ox, oy, oz = grid.origin_mm
@@ -219,19 +231,64 @@ def build_cone_filter(grid: VoxelGrid, r_min_mm: float) -> sp.csr_matrix:
     centers = np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()])
     n_elem = len(centers)
 
-    tree = cKDTree(centers)
-    dist_coo = tree.sparse_distance_matrix(tree, max_distance=r_min_mm, output_type="coo_matrix")
-    # Exclude diagonal (explicitly added below so zero-distance self-weight is guaranteed)
-    off_mask = dist_coo.row != dist_coo.col
-    rows_off = dist_coo.row[off_mask]
-    cols_off = dist_coo.col[off_mask]
-    w_off = np.maximum(0.0, r_min_mm - dist_coo.data[off_mask])
-    pos = w_off > 0.0
+    if not sym_hi_x and not sym_hi_y:
+        tree = cKDTree(centers)
+        dist_coo = tree.sparse_distance_matrix(
+            tree, max_distance=r_min_mm, output_type="coo_matrix"
+        )
+        # Exclude diagonal (explicitly added below so zero-distance self-weight is guaranteed)
+        off_mask = dist_coo.row != dist_coo.col
+        rows_off = dist_coo.row[off_mask]
+        cols_off = dist_coo.col[off_mask]
+        w_off = np.maximum(0.0, r_min_mm - dist_coo.data[off_mask])
+        pos = w_off > 0.0
 
-    diag_idx = np.arange(n_elem, dtype=np.int32)
-    rows = np.concatenate([rows_off[pos], diag_idx])
-    cols = np.concatenate([cols_off[pos], diag_idx])
-    vals = np.concatenate([w_off[pos], np.full(n_elem, r_min_mm, dtype=np.float64)])
+        diag_idx = np.arange(n_elem, dtype=np.int32)
+        rows = np.concatenate([rows_off[pos], diag_idx])
+        cols = np.concatenate([cols_off[pos], diag_idx])
+        vals = np.concatenate([w_off[pos], np.full(n_elem, r_min_mm, dtype=np.float64)])
+    else:
+        all_centers_list = [centers]
+        all_src_list = [np.arange(n_elem, dtype=np.int32)]
+
+        if sym_hi_x:
+            x_mid = ox + float(grid.nx) * grid.dx_mm
+            near_x = (x_mid - centers[:, 0]) <= (r_min_mm + 1e-9)
+            if np.any(near_x):
+                ghost_x = centers[near_x].copy()
+                ghost_x[:, 0] = 2.0 * x_mid - ghost_x[:, 0]
+                all_centers_list.append(ghost_x)
+                all_src_list.append(np.flatnonzero(near_x).astype(np.int32))
+
+        if sym_hi_y:
+            y_mid = oy + float(grid.ny) * grid.dy_mm
+            cur_centers = np.vstack(all_centers_list)
+            cur_src = np.concatenate(all_src_list)
+            near_y = (y_mid - cur_centers[:, 1]) <= (r_min_mm + 1e-9)
+            if np.any(near_y):
+                ghost_y = cur_centers[near_y].copy()
+                ghost_y[:, 1] = 2.0 * y_mid - ghost_y[:, 1]
+                all_centers_list.append(ghost_y)
+                all_src_list.append(cur_src[near_y])
+
+        all_centers = np.vstack(all_centers_list)
+        all_src = np.concatenate(all_src_list)
+        tree_real = cKDTree(centers)
+        tree_all = cKDTree(all_centers)
+        dist_coo = tree_real.sparse_distance_matrix(
+            tree_all, max_distance=r_min_mm, output_type="coo_matrix"
+        )
+        # Exclude self-pair (row == col for real centers); add exact self-weight below
+        non_self = dist_coo.row != dist_coo.col
+        rows_off = dist_coo.row[non_self]
+        cols_off = all_src[dist_coo.col[non_self]]
+        w_off = np.maximum(0.0, r_min_mm - dist_coo.data[non_self])
+        pos = w_off > 0.0
+
+        diag_idx = np.arange(n_elem, dtype=np.int32)
+        rows = np.concatenate([rows_off[pos], diag_idx])
+        cols = np.concatenate([cols_off[pos], diag_idx])
+        vals = np.concatenate([w_off[pos], np.full(n_elem, r_min_mm, dtype=np.float64)])
 
     h_mat = sp.coo_matrix((vals, (rows, cols)), shape=(n_elem, n_elem), dtype=np.float64).tocsr()
     row_sums = np.asarray(h_mat.sum(axis=1)).ravel()
@@ -274,6 +331,21 @@ class LangelaarCache:
     p: float
     q: float
     eps: float
+    sym_hi_a: bool = False
+    sym_hi_b: bool = False
+
+
+def _symmetry_to_build_frame_flags(
+    build_direction: BuildDirection,
+    sym_hi_x: bool,
+    sym_hi_y: bool,
+) -> tuple[bool, bool]:
+    """Map X/Y upper symmetry-plane flags into build-up frame ``(axis_a, axis_b)`` flags."""
+    if build_direction in {"+Z", "-Z"}:
+        return (sym_hi_x, sym_hi_y)
+    if build_direction in {"+X", "-X"}:
+        return (sym_hi_y, False)
+    return (sym_hi_x, False)
 
 
 def _to_build_frame(arr: np.ndarray, build_direction: BuildDirection) -> np.ndarray:
@@ -318,6 +390,8 @@ def langelaar_overhang_forward(
     p: float = LANGELAAR_P,
     q: float = LANGELAAR_Q,
     eps: float = LANGELAAR_EPS,
+    sym_hi_x: bool = False,
+    sym_hi_y: bool = False,
 ) -> tuple[np.ndarray, LangelaarCache]:
     """Bottom-to-top 3D Langelaar overhang filter with max-scaled ``smax`` & exact ``smin``."""
     xi_hat_bf = _to_build_frame(np.asarray(xi_hat, dtype=np.float64), build_direction)
@@ -326,6 +400,7 @@ def langelaar_overhang_forward(
         if void_mask is not None
         else None
     )
+    sym_hi_a, sym_hi_b = _symmetry_to_build_frame_flags(build_direction, sym_hi_x, sym_hi_y)
     na, nb, nk = xi_hat_bf.shape
     xi_bf = np.empty_like(xi_hat_bf, dtype=np.float64)
     cap_bf = np.zeros_like(xi_hat_bf, dtype=np.float64)
@@ -345,6 +420,10 @@ def langelaar_overhang_forward(
 
     for k in range(1, nk):
         pad[1 : na + 1, 1 : nb + 1] = np.maximum(xi_bf[:, :, k - 1], 0.0)
+        if sym_hi_a:
+            pad[na + 1, 1 : nb + 1] = pad[na, 1 : nb + 1]
+        if sym_hi_b:
+            pad[1 : na + 1, nb + 1] = pad[1 : na + 1, nb]
         # 5-element cross stencil (NEVER 9-element box!)
         s0 = pad[1 : na + 1, 1 : nb + 1]
         s1 = pad[0:na, 1 : nb + 1]
@@ -390,6 +469,8 @@ def langelaar_overhang_forward(
         p=p,
         q=q,
         eps=eps,
+        sym_hi_a=sym_hi_a,
+        sym_hi_b=sym_hi_b,
     )
     return _from_build_frame(xi_bf, build_direction), cache
 
@@ -445,12 +526,21 @@ def langelaar_overhang_adjoint(
         prev_xi = cache.xi_bf[:, :, k - 1]
         pad_prev.fill(0.0)
         pad_prev[1 : na + 1, 1 : nb + 1] = np.maximum(prev_xi, 0.0)
+        if cache.sym_hi_a:
+            pad_prev[na + 1, 1 : nb + 1] = pad_prev[na, 1 : nb + 1]
+        if cache.sym_hi_b:
+            pad_prev[1 : na + 1, nb + 1] = pad_prev[1 : na + 1, nb]
 
         lam_pad.fill(0.0)
         for ox, oy in _CROSS_OFFSETS:
             s_m = pad_prev[1 + ox : na + 1 + ox, 1 + oy : nb + 1 + oy]
             contrib = f_k * ((s_m * inv_smax) ** exp_ratio)
             lam_pad[1 + ox : na + 1 + ox, 1 + oy : nb + 1 + oy] += contrib
+
+        if cache.sym_hi_a:
+            lam_pad[na, 1 : nb + 1] += lam_pad[na + 1, 1 : nb + 1]
+        if cache.sym_hi_b:
+            lam_pad[1 : na + 1, nb] += lam_pad[1 : na + 1, nb + 1]
 
         lam = lam_pad[1 : na + 1, 1 : nb + 1].copy()
         # Derivative of max(prev_xi, 0) is zero where prev_xi < 0
@@ -653,6 +743,10 @@ def _mask_points_in_region(
             & (pts[:, 2] >= lo[2] - tz)
             & (pts[:, 2] <= hi[2] + tz)
         )
+    if region.kind == "mesh":
+        from harness.topopt.postprocess import mask_points_in_mesh_region
+
+        return mask_points_in_mesh_region(pts, region, tol_xyz=tol_xyz)
     # CylinderRegion
     dx = pts[:, 0] - region.center_mm[0]
     dy = pts[:, 1] - region.center_mm[1]
@@ -807,6 +901,7 @@ class _RhsChannel:
     name: str
     rhs: np.ndarray
     weight: float
+    is_perturbation: bool = False
 
 
 def _build_rhs_channels(
@@ -892,6 +987,7 @@ def _build_rhs_channels(
                         name=f"{lc.name}__perturb_ortho{idx}",
                         rhs=g_rhs,
                         weight=0.5 * float(lc.weight),
+                        is_perturbation=True,
                     )
                 )
 
@@ -916,6 +1012,21 @@ class SolverOutput:
     metrics: TopOptMetrics
     history: list[TopOptIterationHistory] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    fem_dof_count: int = 0
+    symmetry_axes_reduced: tuple[str, ...] = ()
+
+
+@dataclass
+class _ParityFemGroup:
+    """Half-/quarter-domain FEM assembly and SA-AMG cache for one symmetry parity ``(px, py)``."""
+
+    parity: tuple[int, int]
+    assembler: PreindexedBSRAssembler
+    fixed_dofs_flat: np.ndarray
+    channels: list[_RhsChannel]
+    u_prev: list[np.ndarray]
+    ml: Any = None
+    m_precond: Any = None
 
 
 def _enforce_symmetry(arr_3d: np.ndarray, *, sym_x: bool, sym_y: bool) -> np.ndarray:
@@ -925,6 +1036,209 @@ def _enforce_symmetry(arr_3d: np.ndarray, *, sym_x: bool, sym_y: bool) -> np.nda
     if sym_y:
         out = 0.5 * (out + out[:, ::-1, :])
     return out
+
+
+def _reflect_x_nodal_force(f_grid: np.ndarray) -> np.ndarray:
+    ref = f_grid[::-1, :, :, :].copy()
+    ref[:, :, :, 0] *= -1.0
+    return ref
+
+
+def _reflect_y_nodal_force(f_grid: np.ndarray) -> np.ndarray:
+    ref = f_grid[:, ::-1, :, :].copy()
+    ref[:, :, :, 1] *= -1.0
+    return ref
+
+
+def _mirror_sub_density(arr_sub: np.ndarray, *, reduce_x: bool, reduce_y: bool) -> np.ndarray:
+    out = arr_sub
+    if reduce_x:
+        out = np.concatenate([out, out[::-1, :, :]], axis=0)
+    if reduce_y:
+        out = np.concatenate([out, out[:, ::-1, :]], axis=1)
+    return np.ascontiguousarray(out)
+
+
+def _check_symmetry_reduction(
+    spec: TopOptSpec,
+    grid: VoxelGrid,
+    fixed_grid: np.ndarray,
+    solid_mask_3d: np.ndarray,
+    void_mask_3d: np.ndarray,
+    warnings_list: list[str],
+) -> tuple[bool, bool]:
+    """Verify exact physical & geometric compatibility for half-/quarter-domain FEM reduction."""
+    reduce_x = False
+    if spec.symmetry_x:
+        if grid.nx < 4 or grid.nx % 2 != 0:
+            warnings_list.append(
+                f"symmetry_x half-domain fallback: nx={grid.nx} must be even and >= 4; "
+                "using full-domain density symmetrization."
+            )
+        elif spec.overhang_filter and spec.build_direction[1] == "X":
+            warnings_list.append(
+                f"symmetry_x half-domain fallback: overhang_filter with build_direction="
+                f"{spec.build_direction!r} breaks X reflection symmetry."
+            )
+        elif not np.array_equal(fixed_grid, fixed_grid[::-1, :, :, :]):
+            warnings_list.append(
+                "symmetry_x half-domain fallback: fixed_regions are not symmetric across the X "
+                "mid-plane; using full-domain FEM."
+            )
+        elif not (
+            np.array_equal(solid_mask_3d, solid_mask_3d[::-1, :, :])
+            and np.array_equal(void_mask_3d, void_mask_3d[::-1, :, :])
+        ):
+            warnings_list.append(
+                "symmetry_x half-domain fallback: passive_solid/passive_void regions are not "
+                "symmetric across the X mid-plane; using full-domain FEM."
+            )
+        else:
+            reduce_x = True
+
+    reduce_y = False
+    if spec.symmetry_y:
+        if grid.ny < 4 or grid.ny % 2 != 0:
+            warnings_list.append(
+                f"symmetry_y half-domain fallback: ny={grid.ny} must be even and >= 4; "
+                "using full-domain density symmetrization."
+            )
+        elif spec.overhang_filter and spec.build_direction[1] == "Y":
+            warnings_list.append(
+                f"symmetry_y half-domain fallback: overhang_filter with build_direction="
+                f"{spec.build_direction!r} breaks Y reflection symmetry."
+            )
+        elif not np.array_equal(fixed_grid, fixed_grid[:, ::-1, :, :]):
+            warnings_list.append(
+                "symmetry_y half-domain fallback: fixed_regions are not symmetric across the Y "
+                "mid-plane; using full-domain FEM."
+            )
+        elif not (
+            np.array_equal(solid_mask_3d, solid_mask_3d[:, ::-1, :])
+            and np.array_equal(void_mask_3d, void_mask_3d[:, ::-1, :])
+        ):
+            warnings_list.append(
+                "symmetry_y half-domain fallback: passive_solid/passive_void regions are not "
+                "symmetric across the Y mid-plane; using full-domain FEM."
+            )
+        else:
+            reduce_y = True
+
+    return (reduce_x, reduce_y)
+
+
+def _build_parity_fem_groups(
+    full_grid: VoxelGrid,
+    sub_grid: VoxelGrid,
+    ke: np.ndarray,
+    fixed_grid_full: np.ndarray,
+    rhs_channels_full: list[_RhsChannel],
+    *,
+    reduce_x: bool,
+    reduce_y: bool,
+    warnings_list: list[str],
+) -> list[_ParityFemGroup]:
+    """Project full-grid RHS channels onto exact symmetric/antisymmetric half/quarter FEM groups."""
+    if not reduce_x and not reduce_y:
+        fixed_n3 = fixed_grid_full.reshape(full_grid.node_count, 3)
+        assembler = PreindexedBSRAssembler(full_grid, ke, fixed_n3)
+        return [
+            _ParityFemGroup(
+                parity=(0, 0),
+                assembler=assembler,
+                fixed_dofs_flat=fixed_n3.ravel(),
+                channels=rhs_channels_full,
+                u_prev=[
+                    np.zeros(full_grid.dof_count, dtype=np.float64) for _ in rhs_channels_full
+                ],
+            )
+        ]
+
+    nx, ny, nz = full_grid.nx, full_grid.ny, full_grid.nz
+    sub_nx, sub_ny = sub_grid.nx, sub_grid.ny
+    px_opts = (1, -1) if reduce_x else (0,)
+    py_opts = (1, -1) if reduce_y else (0,)
+
+    groups: list[_ParityFemGroup] = []
+    saw_asymmetric_primary = False
+
+    for px in px_opts:
+        for py in py_opts:
+            sub_fixed = fixed_grid_full[: sub_nx + 1, : sub_ny + 1, :, :].copy()
+            # Exact roller BCs on symmetry mid-planes:
+            # +1 (symmetric): normal displacement u_n = 0
+            # -1 (antisymmetric): tangential displacements u_t1 = u_t2 = 0
+            if reduce_x:
+                if px == 1:
+                    sub_fixed[sub_nx, :, :, 0] = True
+                else:
+                    sub_fixed[sub_nx, :, :, 1] = True
+                    sub_fixed[sub_nx, :, :, 2] = True
+            if reduce_y:
+                if py == 1:
+                    sub_fixed[:, sub_ny, :, 1] = True
+                else:
+                    sub_fixed[:, sub_ny, :, 0] = True
+                    sub_fixed[:, sub_ny, :, 2] = True
+
+            sub_channels: list[_RhsChannel] = []
+            for ch in rhs_channels_full:
+                f_grid = ch.rhs.reshape(nx + 1, ny + 1, nz + 1, 3)
+                f_norm = float(np.linalg.norm(f_grid))
+                f_proj = f_grid
+                if reduce_x:
+                    f_proj = 0.5 * (f_proj + float(px) * _reflect_x_nodal_force(f_proj))
+                if reduce_y:
+                    f_proj = 0.5 * (f_proj + float(py) * _reflect_y_nodal_force(f_proj))
+                if float(np.linalg.norm(f_proj)) <= 1e-11 * max(f_norm, 1e-30):
+                    continue
+                if not ch.is_perturbation and (px == -1 or py == -1):
+                    saw_asymmetric_primary = True
+
+                # Restrict to half/quarter domain with exact 0.5 mid-plane load halving
+                f_sub = f_proj[: sub_nx + 1, : sub_ny + 1, :, :].copy()
+                if reduce_x:
+                    f_sub[sub_nx, :, :, :] *= 0.5
+                if reduce_y:
+                    f_sub[:, sub_ny, :, :] *= 0.5
+                f_sub[sub_fixed] = 0.0
+                if float(np.linalg.norm(f_sub)) <= 1e-15:
+                    continue
+                tag = f"p{px:+d}_{py:+d}"
+                sub_channels.append(
+                    _RhsChannel(
+                        name=f"{ch.name}__{tag}",
+                        rhs=f_sub.ravel(),
+                        weight=ch.weight,
+                        is_perturbation=ch.is_perturbation,
+                    )
+                )
+
+            if sub_channels:
+                sub_fixed_n3 = sub_fixed.reshape(sub_grid.node_count, 3)
+                assembler = PreindexedBSRAssembler(sub_grid, ke, sub_fixed_n3)
+                groups.append(
+                    _ParityFemGroup(
+                        parity=(px, py),
+                        assembler=assembler,
+                        fixed_dofs_flat=sub_fixed_n3.ravel(),
+                        channels=sub_channels,
+                        u_prev=[
+                            np.zeros(sub_grid.dof_count, dtype=np.float64) for _ in sub_channels
+                        ],
+                    )
+                )
+
+    if saw_asymmetric_primary:
+        warnings_list.append(
+            "Primary load case has an antisymmetric component across the symmetry mid-plane; "
+            "resolved via exact symmetric + antisymmetric half/quarter-domain parity decomposition."
+        )
+    if not groups:
+        raise ValueError(
+            "All load cases vanished after symmetry projection; verify load_cases and fixed_regions"
+        )
+    return groups
 
 
 def solve_topology_optimization(
@@ -938,11 +1252,11 @@ def solve_topology_optimization(
 
     mat_el = get_material_elasticity(spec.material_id, profile=profile)
     grid = compute_voxel_grid(spec, profile=profile)
-    shape_3d = (grid.nx, grid.ny, grid.nz)
-    n_elem = grid.active_voxels
+    full_shape = (grid.nx, grid.ny, grid.nz)
+    n_elem_full = grid.active_voxels
     warnings_list: list[str] = []
 
-    # 1. Rasterize BCs and passive regions
+    # 1. Rasterize BCs and passive regions on canonical full grid
     node_coords = _grid_node_coords(grid)
     voxel_centers = _grid_voxel_centers(grid)
 
@@ -977,27 +1291,76 @@ def solve_topology_optimization(
             "so non-collinear discrete grid nodes constrain all 6 rigid-body modes."
         )
 
-    solid_mask_flat = np.zeros(n_elem, dtype=bool)
+    solid_mask_flat_full = np.zeros(n_elem_full, dtype=bool)
     for ps in spec.passive_solid:
-        solid_mask_flat |= _match_voxels_for_region(
+        solid_mask_flat_full |= _match_voxels_for_region(
             voxel_centers, ps.region, grid, domain_mm=spec.domain_mm
         )
 
-    void_mask_flat = np.zeros(n_elem, dtype=bool)
+    void_mask_flat_full = np.zeros(n_elem_full, dtype=bool)
     for pv in spec.passive_void:
-        void_mask_flat |= _match_voxels_for_region(
+        void_mask_flat_full |= _match_voxels_for_region(
             voxel_centers, pv.region, grid, domain_mm=spec.domain_mm
         )
 
-    overlap = solid_mask_flat & void_mask_flat
+    overlap = solid_mask_flat_full & void_mask_flat_full
     if np.any(overlap):
         raise ValueError(
             f"passive_solid and passive_void overlap on {int(np.sum(overlap))} voxel(s); "
             "keep-in and keep-out regions must be disjoint"
         )
 
-    solid_mask_3d = solid_mask_flat.reshape(shape_3d)
-    void_mask_3d = void_mask_flat.reshape(shape_3d)
+    solid_mask_3d_full = solid_mask_flat_full.reshape(full_shape)
+    void_mask_3d_full = void_mask_flat_full.reshape(full_shape)
+    fixed_grid_full = fixed_mask_n3.reshape(grid.nx + 1, grid.ny + 1, grid.nz + 1, 3)
+
+    # 2. Check exact symmetry reduction (true half-/quarter-domain FEM with roller BCs)
+    reduce_x, reduce_y = _check_symmetry_reduction(
+        spec, grid, fixed_grid_full, solid_mask_3d_full, void_mask_3d_full, warnings_list
+    )
+    sym_axes_reduced: tuple[str, ...] = tuple(
+        ax for ax, on in (("X", reduce_x), ("Y", reduce_y)) if on
+    )
+    sub_nx = grid.nx // 2 if reduce_x else grid.nx
+    sub_ny = grid.ny // 2 if reduce_y else grid.ny
+    sub_nz = grid.nz
+    sub_shape = (sub_nx, sub_ny, sub_nz)
+    n_elem = sub_nx * sub_ny * sub_nz
+    if n_elem > spec.max_voxels:
+        raise ValueError(
+            f"Effective solve grid {sub_nx}x{sub_ny}x{sub_nz} = {n_elem:,} voxels exceeds "
+            f"max_voxels={spec.max_voxels:,} after symmetry compatibility fallback "
+            f"(warnings: {'; '.join(warnings_list)}). Fix asymmetric BCs or increase voxel_size_mm."
+        )
+
+    if reduce_x or reduce_y:
+        sub_nodes = (sub_nx + 1) * (sub_ny + 1) * (sub_nz + 1)
+        sub_grid = VoxelGrid(
+            nx=sub_nx,
+            ny=sub_ny,
+            nz=sub_nz,
+            dx_mm=grid.dx_mm,
+            dy_mm=grid.dy_mm,
+            dz_mm=grid.dz_mm,
+            origin_mm=grid.origin_mm,
+            grid_extent_mm=(sub_nx * grid.dx_mm, sub_ny * grid.dy_mm, sub_nz * grid.dz_mm),
+            active_voxels=n_elem,
+            node_count=sub_nodes,
+            dof_count=3 * sub_nodes,
+            build_direction=grid.build_direction,
+            overhang_filter=grid.overhang_filter,
+            overhang_safe_deg=grid.overhang_safe_deg,
+            aspect_ratio_build_over_trans=grid.aspect_ratio_build_over_trans,
+        )
+        solid_mask_3d = np.ascontiguousarray(solid_mask_3d_full[:sub_nx, :sub_ny, :])
+        void_mask_3d = np.ascontiguousarray(void_mask_3d_full[:sub_nx, :sub_ny, :])
+    else:
+        sub_grid = grid
+        solid_mask_3d = solid_mask_3d_full
+        void_mask_3d = void_mask_3d_full
+
+    solid_mask_flat = solid_mask_3d.ravel()
+    void_mask_flat = void_mask_3d.ravel()
     free_mask_flat = (~solid_mask_flat) & (~void_mask_flat)
     active_count = n_elem - int(np.sum(void_mask_flat))
     if active_count <= 0 or not np.any(free_mask_flat):
@@ -1013,28 +1376,45 @@ def solve_topology_optimization(
             "free region will shrink toward minimum volume."
         )
 
-    # 2. RHS channels (primary + linearity-reduced ±15% perturbations)
-    rhs_channels, effective_load_count = _build_rhs_channels(
+    # 3. Full-grid RHS channels -> exact half/quarter parity groups (roller BCs on mid-planes)
+    rhs_channels_full, effective_load_count = _build_rhs_channels(
         spec, grid, node_coords, fixed_dofs_flat
     )
-
-    # 3. Element stiffness, pre-indexed BSR assembler, 6 RBMs, and physical-mm cone filter
     c_mat = orthotropic_constitutive_matrix(mat_el, build_direction=spec.build_direction)
     ke = hex8_element_stiffness(grid.dx_mm, grid.dy_mm, grid.dz_mm, c_mat)
-    assembler = PreindexedBSRAssembler(grid, ke, fixed_mask_n3)
-    b_rbm = build_rigid_body_modes(grid)
+    fem_groups = _build_parity_fem_groups(
+        grid,
+        sub_grid,
+        ke,
+        fixed_grid_full,
+        rhs_channels_full,
+        reduce_x=reduce_x,
+        reduce_y=reduce_y,
+        warnings_list=warnings_list,
+    )
+    sym_mult = (2.0 if reduce_x else 1.0) * (2.0 if reduce_y else 1.0)
+    b_rbm = build_rigid_body_modes(sub_grid)
 
     r_min_mm = max(float(spec.min_member_size_mm), 1.5 * max(grid.dx_mm, grid.dy_mm, grid.dz_mm))
-    w_filter = build_cone_filter(grid, r_min_mm)
+    w_filter = build_cone_filter(
+        sub_grid,
+        r_min_mm,
+        sym_hi_x=reduce_x,
+        sym_hi_y=reduce_y,
+    )
     w_filter_t = w_filter.T.tocsr()
 
-    # 4. Initialize design field
+    # Remaining axes requiring full-domain averaging only if symmetry fallback occurred
+    fallback_sym_x = spec.symmetry_x and not reduce_x
+    fallback_sym_y = spec.symmetry_y and not reduce_y
+
+    # 4. Initialize design field on active solve domain
     rho = np.full(n_elem, target_vf, dtype=np.float64)
     rho[solid_mask_flat] = 1.0
     rho[void_mask_flat] = 0.0
-    if spec.symmetry_x or spec.symmetry_y:
+    if fallback_sym_x or fallback_sym_y:
         rho = _enforce_symmetry(
-            rho.reshape(shape_3d), sym_x=spec.symmetry_x, sym_y=spec.symmetry_y
+            rho.reshape(sub_shape), sym_x=fallback_sym_x, sym_y=fallback_sym_y
         ).ravel()
         rho[solid_mask_flat] = 1.0
         rho[void_mask_flat] = 0.0
@@ -1051,23 +1431,22 @@ def solve_topology_optimization(
         dxi_hat = np.where(solid_mask_flat | void_mask_flat, 0.0, dxi_hat)
         if spec.overhang_filter:
             xi_3d, l_cache = langelaar_overhang_forward(
-                xi_hat.reshape(shape_3d),
+                xi_hat.reshape(sub_shape),
                 build_direction=spec.build_direction,
                 void_mask=void_mask_3d if np.any(void_mask_3d) else None,
+                sym_hi_x=reduce_x,
+                sym_hi_y=reduce_y,
             )
             return xi_3d.ravel(), dxi_hat, l_cache
         return xi_hat, dxi_hat, None
 
-    # 5. Main beta-continuation SIMP loop with AMG reuse & adaptive CG rtol
+    # 5. Main beta-continuation SIMP loop with SA-AMG & adaptive CG rtol
     beta_schedule = spec.beta_schedule
     n_beta = len(beta_schedule)
     step_per_beta = max(1, spec.max_iterations // n_beta)
     beta_idx = 0
     iters_at_beta = 0
 
-    u_prev: list[np.ndarray] = [np.zeros(grid.dof_count, dtype=np.float64) for _ in rhs_channels]
-    ml: Any = None
-    m_precond: Any = None
     amg_rebuilds = 0
     total_cg_iters = 0
     max_cg_rel_res = 0.0
@@ -1084,34 +1463,46 @@ def solve_topology_optimization(
     xi = np.zeros(n_elem, dtype=np.float64)
     final_compliance = 0.0
 
+    def _run_pcg(
+        k_mat: sp.bsr_matrix,
+        rhs_vec: np.ndarray,
+        precond: Any,
+        init_x: np.ndarray,
+        tol: float,
+    ) -> tuple[np.ndarray, int, int]:
+        cg_count = 0
+
+        def _cb(_xk: np.ndarray) -> None:
+            nonlocal cg_count
+            cg_count += 1
+
+        u_sol, info = scipy_cg(
+            k_mat,
+            rhs_vec,
+            x0=init_x,
+            rtol=tol,
+            atol=0.0,
+            maxiter=400,
+            M=precond,
+            callback=_cb,
+        )
+        return np.asarray(u_sol, dtype=np.float64), int(info), cg_count
+
     for it in range(spec.max_iterations):
         beta = float(beta_schedule[beta_idx])
         xi, dxi_hat, l_cache = _eval_physical_density(rho, beta)
         xi_clamped = np.clip(xi, 0.0, 1.0)
         e_scale = SIMP_E_MIN + e_contrast * (xi_clamped**p_exp)
 
-        k_bsr = assembler.assemble(e_scale)
-
-        # Decide whether to build/rebuild SA-AMG hierarchy
+        # Decide whether to build/rebuild SA-AMG hierarchy across active parity groups
         need_amg_rebuild = (
-            ml is None
+            any(grp.ml is None for grp in fem_groups)
             or (it % spec.amg_rebuild_interval == 0)
             or (iters_at_beta == 0 and it > 0)
             or (prev_iter_max_cg > spec.amg_max_cg_iters_before_rebuild)
         )
-        amg_rebuilt = False
-        if need_amg_rebuild:
-            ml = pyamg.smoothed_aggregation_solver(
-                k_bsr,
-                B=b_rbm,
-                presmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
-                postsmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
-            )
-            m_precond = ml.aspreconditioner(cycle="V")
-            amg_rebuilds += 1
-            amg_rebuilt = True
 
-        # Adaptive PCG tolerance (cg_rtol_start -> cg_rtol_end)
+        # Adaptive PCG tolerance (cg_rtol_start -> cg_rtol_end); looser for perturbation RHS
         frac = float(it) / float(max(1, spec.max_iterations - 1))
         if beta_idx == n_beta - 1:
             cg_rtol = float(spec.cg_rtol_end)
@@ -1119,80 +1510,77 @@ def solve_topology_optimization(
             cg_rtol = float(spec.cg_rtol_start) * (
                 (float(spec.cg_rtol_end) / float(spec.cg_rtol_start)) ** frac
             )
+        pert_rtol = min(PERTURBATION_RTOL_MAX, max(cg_rtol, cg_rtol * PERTURBATION_RTOL_MULT))
 
         iter_compliance = 0.0
         weighted_ce = np.zeros(n_elem, dtype=np.float64)
         iter_cg_total = 0
         iter_cg_max = 0
         iter_max_res = 0.0
+        iter_amg_rebuilt = False
 
-        for ch_idx, ch in enumerate(rhs_channels):
-            rhs = ch.rhs
-            rhs_norm = float(np.linalg.norm(rhs))
-            x0 = u_prev[ch_idx]
-            x0[fixed_dofs_flat] = 0.0
-
-            def _run_pcg(
-                k_mat: sp.bsr_matrix,
-                rhs_vec: np.ndarray,
-                precond: Any,
-                init_x: np.ndarray,
-                tol: float,
-            ) -> tuple[np.ndarray, int, int]:
-                cg_count = 0
-
-                def _cb(_xk: np.ndarray) -> None:
-                    nonlocal cg_count
-                    cg_count += 1
-
-                u_sol, info = scipy_cg(
-                    k_mat,
-                    rhs_vec,
-                    x0=init_x,
-                    rtol=tol,
-                    atol=0.0,
-                    maxiter=400,
-                    M=precond,
-                    callback=_cb,
-                )
-                return np.asarray(u_sol, dtype=np.float64), int(info), cg_count
-
-            u_sol, info, cg_count = _run_pcg(k_bsr, rhs, m_precond, x0, cg_rtol)
-            rel_res = float(np.linalg.norm(k_bsr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
-
-            # Fail-safe: rebuild AMG once and retry if reused hierarchy struggled
-            needs_retry = (
-                info != 0 or not math.isfinite(rel_res) or rel_res > max(1e-3, 10.0 * cg_rtol)
-            )
-            if needs_retry and not amg_rebuilt:
-                ml = pyamg.smoothed_aggregation_solver(
+        for grp in fem_groups:
+            k_bsr = grp.assembler.assemble(e_scale)
+            grp_rebuilt = False
+            if need_amg_rebuild or grp.ml is None:
+                grp.ml = pyamg.smoothed_aggregation_solver(
                     k_bsr,
                     B=b_rbm,
                     presmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
                     postsmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
                 )
-                m_precond = ml.aspreconditioner(cycle="V")
-                amg_rebuilds += 1
-                amg_rebuilt = True
-                u_sol, info, cg_count = _run_pcg(
-                    k_bsr, rhs, m_precond, np.zeros_like(x0), cg_rtol
-                )
+                grp.m_precond = grp.ml.aspreconditioner(cycle="V")
+                grp_rebuilt = True
+                iter_amg_rebuilt = True
+
+            for ch_idx, ch in enumerate(grp.channels):
+                rhs = ch.rhs
+                rhs_norm = float(np.linalg.norm(rhs))
+                x0 = grp.u_prev[ch_idx]
+                x0[grp.fixed_dofs_flat] = 0.0
+                ch_rtol = pert_rtol if ch.is_perturbation else cg_rtol
+
+                u_sol, info, cg_count = _run_pcg(k_bsr, rhs, grp.m_precond, x0, ch_rtol)
                 rel_res = float(np.linalg.norm(k_bsr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
 
-            if not np.all(np.isfinite(u_sol)) or not math.isfinite(rel_res) or rel_res > 1e-2:
-                raise RuntimeError(
-                    f"SA-AMG PCG failed on iteration {it}, channel {ch.name!r} "
-                    f"(info={info}, rel_res={rel_res:.3e}). Check boundary conditions and supports."
+                # Fail-safe: rebuild AMG once and retry if reused hierarchy struggled
+                needs_retry = (
+                    info != 0
+                    or not math.isfinite(rel_res)
+                    or rel_res > max(1e-3, 10.0 * ch_rtol)
                 )
+                if needs_retry and not grp_rebuilt:
+                    grp.ml = pyamg.smoothed_aggregation_solver(
+                        k_bsr,
+                        B=b_rbm,
+                        presmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
+                        postsmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
+                    )
+                    grp.m_precond = grp.ml.aspreconditioner(cycle="V")
+                    grp_rebuilt = True
+                    iter_amg_rebuilt = True
+                    u_sol, info, cg_count = _run_pcg(
+                        k_bsr, rhs, grp.m_precond, np.zeros_like(x0), ch_rtol
+                    )
+                    rel_res = float(np.linalg.norm(k_bsr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
 
-            u_sol[fixed_dofs_flat] = 0.0
-            u_prev[ch_idx] = u_sol
-            iter_cg_total += cg_count
-            iter_cg_max = max(iter_cg_max, cg_count)
-            iter_max_res = max(iter_max_res, rel_res)
+                if not np.all(np.isfinite(u_sol)) or not math.isfinite(rel_res) or rel_res > 1e-2:
+                    raise RuntimeError(
+                        f"SA-AMG PCG failed on iteration {it}, channel {ch.name!r} "
+                        f"(info={info}, rel_res={rel_res:.3e}). Check BCs and supports."
+                    )
 
-            iter_compliance += ch.weight * float(np.dot(rhs, u_sol))
-            weighted_ce += ch.weight * assembler.element_strain_energy(u_sol)
+                u_sol[grp.fixed_dofs_flat] = 0.0
+                grp.u_prev[ch_idx] = u_sol
+                iter_cg_total += cg_count
+                iter_cg_max = max(iter_cg_max, cg_count)
+                iter_max_res = max(iter_max_res, rel_res)
+
+                iter_compliance += sym_mult * ch.weight * float(np.dot(rhs, u_sol))
+                weighted_ce += sym_mult * ch.weight * grp.assembler.element_strain_energy(u_sol)
+
+        if iter_amg_rebuilt:
+            amg_rebuilds += 1
 
         total_cg_iters += iter_cg_total
         prev_iter_max_cg = iter_cg_max
@@ -1206,8 +1594,8 @@ def solve_topology_optimization(
         dv_dxi = np.where(void_active_mask, 1.0 / float(active_count), 0.0)
 
         if l_cache is not None:
-            dc_dxi_hat = langelaar_overhang_adjoint(dc_dxi.reshape(shape_3d), l_cache).ravel()
-            dv_dxi_hat = langelaar_overhang_adjoint(dv_dxi.reshape(shape_3d), l_cache).ravel()
+            dc_dxi_hat = langelaar_overhang_adjoint(dc_dxi.reshape(sub_shape), l_cache).ravel()
+            dv_dxi_hat = langelaar_overhang_adjoint(dv_dxi.reshape(sub_shape), l_cache).ravel()
         else:
             dc_dxi_hat = dc_dxi
             dv_dxi_hat = dv_dxi
@@ -1244,9 +1632,9 @@ def solve_topology_optimization(
             cand[free_mask_flat] = np.clip(upd, lo_b, hi_b)
             cand[solid_mask_flat] = 1.0
             cand[void_mask_flat] = 0.0
-            if spec.symmetry_x or spec.symmetry_y:
+            if fallback_sym_x or fallback_sym_y:
                 cand = _enforce_symmetry(
-                    cand.reshape(shape_3d), sym_x=spec.symmetry_x, sym_y=spec.symmetry_y
+                    cand.reshape(sub_shape), sym_x=fallback_sym_x, sym_y=fallback_sym_y
                 ).ravel()
                 cand[solid_mask_flat] = 1.0
                 cand[void_mask_flat] = 0.0
@@ -1290,7 +1678,7 @@ def solve_topology_optimization(
                 max_change=round(max_change, 6),
                 cg_iters_total=iter_cg_total,
                 cg_max_rel_residual=float(f"{iter_max_res:.3e}"),
-                amg_rebuilt=amg_rebuilt,
+                amg_rebuilt=iter_amg_rebuilt,
             )
         )
 
@@ -1317,7 +1705,7 @@ def solve_topology_optimization(
                 converged = True
                 break
 
-    # Final physical density evaluation at final beta
+    # Final physical density evaluation at final beta -> mirror cleanly back to full domain
     final_beta = float(beta_schedule[beta_idx])
     xi_final, _, _ = _eval_physical_density(rho, final_beta)
     xi_final_clamped = np.clip(xi_final, 0.0, 1.0)
@@ -1334,6 +1722,13 @@ def solve_topology_optimization(
             )
     else:
         keep_in_sat = 1.0
+
+    rho_full_3d = _mirror_sub_density(
+        rho.reshape(sub_shape), reduce_x=reduce_x, reduce_y=reduce_y
+    )
+    xi_full_3d = _mirror_sub_density(
+        xi_final_clamped.reshape(sub_shape), reduce_x=reduce_x, reduce_y=reduce_y
+    )
 
     elapsed_solve = time.perf_counter() - t_start
     init_c = initial_compliance if initial_compliance is not None else final_compliance
@@ -1359,15 +1754,17 @@ def solve_topology_optimization(
     return SolverOutput(
         spec=spec,
         grid=grid,
-        rho=rho.reshape(shape_3d),
-        xi=xi_final_clamped.reshape(shape_3d),
-        passive_solid_mask=solid_mask_3d,
-        passive_void_mask=void_mask_3d,
+        rho=rho_full_3d,
+        xi=xi_full_3d,
+        passive_solid_mask=solid_mask_3d_full,
+        passive_void_mask=void_mask_3d_full,
         fixed_dof_count=fixed_dof_count,
         effective_load_case_count=effective_load_count,
         metrics=metrics,
         history=history,
         warnings=warnings_list,
+        fem_dof_count=sub_grid.dof_count,
+        symmetry_axes_reduced=sym_axes_reduced,
     )
 
 

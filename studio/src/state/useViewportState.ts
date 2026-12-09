@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useReducer } from "react";
 import type {
   BRepFaceMeta,
+  CalibrationProfile,
   CaliperState,
   CameraCommand,
   CameraFocusTarget,
@@ -16,12 +17,17 @@ import type {
   Vec3,
 } from "../types/studio";
 import type { StandaloneQueryConfig } from "../lib/mcpBridge";
-import { cadToThreeMm, computePresetCameraPose } from "../lib/coords";
+import {
+  cadToThreeMm,
+  computePresetCameraPose,
+  type CameraFramingOptions,
+} from "../lib/coords";
 import { presetFromMaterialId } from "../lib/materials";
 
 export interface ViewportState {
   darkViewport: boolean;
   viewMode: StudioViewMode;
+  activeViewAssetId: string | null;
   showPlate: boolean;
   scaleProp: ScalePropId;
   showOverhang: boolean;
@@ -46,12 +52,17 @@ export type ViewportAction =
   | { type: "SET_DARK_VIEWPORT"; dark: boolean }
   | { type: "TOGGLE_DARK_VIEWPORT" }
   | { type: "SET_VIEW_MODE"; mode: StudioViewMode }
+  | { type: "SET_VIEW_ASSET"; assetId: string | null }
   | { type: "TOGGLE_PLATE" }
   | { type: "SET_SCALE_PROP"; prop: ScalePropId }
   | { type: "TOGGLE_OVERHANG" }
   | { type: "TOGGLE_EDGES" }
   | { type: "SET_FILAMENT_PRESET"; preset: FilamentPresetId }
-  | { type: "SYNC_MATERIAL_PRESET"; materialId: string }
+  | {
+      type: "SYNC_MATERIAL_PRESET";
+      materialId: string;
+      calibration?: Partial<CalibrationProfile> | null;
+    }
   | { type: "SET_SECTION"; section: SectionState }
   | { type: "TOGGLE_CALIPER" }
   | { type: "CLEAR_CALIPER" }
@@ -68,7 +79,11 @@ export type ViewportAction =
   | { type: "TOGGLE_INSPECTOR_OPEN" }
   | { type: "SET_EXPORTING_USDZ"; exporting: boolean }
   | { type: "SEND_CAMERA_COMMAND"; positionThree: Vec3; targetThree: Vec3; instant?: boolean }
-  | { type: "RESET_CAMERA"; model: Pick<LoadedModelData, "centerCadMm" | "bboxSizeCadMm"> | null }
+  | {
+      type: "RESET_CAMERA";
+      model: Pick<LoadedModelData, "centerCadMm" | "bboxSizeCadMm"> | null;
+      framing?: CameraFramingOptions;
+    }
   | { type: "FOCUS_TARGET"; focus: CameraFocusTarget; model: LoadedModelData | null }
   | { type: "FOCUS_PIN"; pin: FeedbackPin }
   | { type: "APPLY_RENDER_PACK_VIEW"; view: RenderPackView; centerCadMm: Vec3 | null }
@@ -79,6 +94,7 @@ export function createInitialViewportState(queryConfig: StandaloneQueryConfig): 
   return {
     darkViewport: true,
     viewMode: "inspect",
+    activeViewAssetId: null,
     showPlate: !renderPackMode,
     scaleProp: "none",
     showOverhang: renderPackMode && queryConfig.view === "overhang",
@@ -117,6 +133,8 @@ export function viewportReducer(state: ViewportState, action: ViewportAction): V
       return { ...state, darkViewport: !state.darkViewport };
     case "SET_VIEW_MODE":
       return { ...state, viewMode: action.mode };
+    case "SET_VIEW_ASSET":
+      return { ...state, activeViewAssetId: action.assetId };
     case "TOGGLE_PLATE":
       return { ...state, showPlate: !state.showPlate };
     case "SET_SCALE_PROP":
@@ -129,7 +147,10 @@ export function viewportReducer(state: ViewportState, action: ViewportAction): V
       return { ...state, filamentPreset: action.preset, overrideSpoolColor: true };
     case "SYNC_MATERIAL_PRESET":
       if (state.overrideSpoolColor) return state;
-      return { ...state, filamentPreset: presetFromMaterialId(action.materialId) };
+      return {
+        ...state,
+        filamentPreset: presetFromMaterialId(action.materialId, action.calibration),
+      };
     case "SET_SECTION":
       return { ...state, section: action.section };
     case "TOGGLE_CALIPER":
@@ -212,7 +233,7 @@ export function viewportReducer(state: ViewportState, action: ViewportAction): V
       };
     }
     case "RESET_CAMERA": {
-      const pose = computePresetCameraPose("iso", action.model);
+      const pose = computePresetCameraPose("iso", action.model, action.framing);
       const nextSeq = state.camSeq + 1;
       return {
         ...state,
@@ -374,9 +395,12 @@ export function useViewportState(queryConfig: StandaloneQueryConfig) {
     dispatch({ type: "SET_DARK_VIEWPORT", dark });
   }, []);
 
-  const syncMaterialPreset = useCallback((materialId: string) => {
-    dispatch({ type: "SYNC_MATERIAL_PRESET", materialId });
-  }, []);
+  const syncMaterialPreset = useCallback(
+    (materialId: string, calibration?: Partial<CalibrationProfile> | null) => {
+      dispatch({ type: "SYNC_MATERIAL_PRESET", materialId, calibration });
+    },
+    []
+  );
 
   return {
     viewport,

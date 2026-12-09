@@ -33,10 +33,17 @@ def material_base_rgb(material: str) -> np.ndarray:
     """Return studio base RGB color vector for ``material``."""
     norm = normalize_material_id(material)
     if norm == str(MaterialId.PETG_CF):
-        return np.array([50.0, 54.0, 63.0], dtype=np.float32)  # #32363F matte carbon
+        # Studio-lit matte graphite carbon: clearly dark yet legible against #161A24
+        return np.array([92.0, 99.0, 112.0], dtype=np.float32)
     if norm == str(MaterialId.TPU):
         return np.array([120.0, 185.0, 215.0], dtype=np.float32)
     return np.array([232.0, 236.0, 242.0], dtype=np.float32)  # #E8ECF2 White PLA Basic
+
+
+def _is_dark_material_rgb(base_rgb: np.ndarray) -> bool:
+    """Return True when ``base_rgb`` has low relative luminance needing contrast lift."""
+    luma = float(0.2126 * base_rgb[0] + 0.7152 * base_rgb[1] + 0.0722 * base_rgb[2])
+    return luma < 130.0
 
 
 def compute_camera_basis(
@@ -184,6 +191,7 @@ def rasterize_mesh_view(
     rim_light = cam_dir * 0.40 + up * 0.70
     rim_light /= max(float(np.linalg.norm(rim_light)), 1e-9)
 
+    is_dark_material = False
     if color_mode == "overhang":
         intensity = (
             0.52
@@ -208,15 +216,38 @@ def rasterize_mesh_view(
         base_colors[high_mask] = np.array([242.0, 68.0, 68.0], dtype=np.float32)
         tri_rgb = np.clip(base_colors * intensity[:, None], 0, 255).astype(np.uint8)
     else:
-        intensity = (
-            0.26
-            + 0.52 * np.clip(fn @ key_light, 0.0, 1.0)
-            + 0.18 * np.clip(fn @ fill_light, 0.0, 1.0)
-            + 0.10 * np.clip(fn @ rim_light, 0.0, 1.0)
-        )
-        intensity = np.clip(intensity, 0.22, 1.05).astype(np.float32)
         base_rgb = material_base_rgb(material)
-        tri_rgb = np.clip(intensity[:, None] * base_rgb[None, :], 0, 255).astype(np.uint8)
+        is_dark_material = _is_dark_material_rgb(base_rgb)
+        if is_dark_material:
+            # Lifted 3-point + grazing rim + soft carbon specular for dark filaments on #161A24
+            intensity = (
+                0.40
+                + 0.48 * np.clip(fn @ key_light, 0.0, 1.0)
+                + 0.22 * np.clip(fn @ fill_light, 0.0, 1.0)
+                + 0.14 * np.clip(fn @ rim_light, 0.0, 1.0)
+            )
+            intensity = np.clip(intensity, 0.38, 1.18).astype(np.float32)
+            half_vec = key_light + cam_dir
+            half_vec /= max(float(np.linalg.norm(half_vec)), 1e-9)
+            spec = np.power(np.clip(fn @ half_vec, 0.0, 1.0), 12.0).astype(np.float32)
+            grazing = np.power(np.clip(1.0 - np.abs(fn @ cam_dir), 0.0, 1.0), 2.0).astype(
+                np.float32
+            )
+            rim_tint = np.array([0.88, 0.94, 1.0], dtype=np.float32)
+            lit = (
+                intensity[:, None] * base_rgb[None, :]
+                + (26.0 * grazing + 32.0 * spec)[:, None] * rim_tint[None, :]
+            )
+            tri_rgb = np.clip(lit, 0, 255).astype(np.uint8)
+        else:
+            intensity = (
+                0.26
+                + 0.52 * np.clip(fn @ key_light, 0.0, 1.0)
+                + 0.18 * np.clip(fn @ fill_light, 0.0, 1.0)
+                + 0.10 * np.clip(fn @ rim_light, 0.0, 1.0)
+            )
+            intensity = np.clip(intensity, 0.22, 1.05).astype(np.float32)
+            tri_rgb = np.clip(intensity[:, None] * base_rgb[None, :], 0, 255).astype(np.uint8)
 
     px = sx[tris]
     py = sy[tris]
@@ -235,35 +266,69 @@ def rasterize_mesh_view(
     nondeg = np.abs(area) > 1e-6
 
     zbuf = np.full((height, width), -np.inf, dtype=np.float32)
+    tri_idx_buf = np.full((height, width), -1, dtype=np.int32)
 
-    for idx in np.flatnonzero(nondeg):
-        ix0, ix1 = int(minx[idx]), int(maxx[idx])
-        iy0, iy1 = int(miny[idx]), int(maxy[idx])
-        if ix1 == ix0 and iy1 == iy0:
-            zi = float(max(z0[idx], z1[idx], z2[idx]))
-            if zi > zbuf[iy0, ix0]:
-                zbuf[iy0, ix0] = zi
-                img_arr[iy0, ix0] = tri_rgb[idx]
-            continue
+    is_single = nondeg & (minx == maxx) & (miny == maxy)
+    single_idx = np.flatnonzero(is_single)
+    if len(single_idx) > 0:
+        # Reverse before stable argsort so exact depth ties keep the earliest triangle index
+        rev_idx = single_idx[::-1]
+        sz = np.maximum(np.maximum(z0[rev_idx], z1[rev_idx]), z2[rev_idx]).astype(
+            np.float32, copy=False
+        )
+        order = np.argsort(sz, kind="stable")
+        s_ord = rev_idx[order]
+        sx_i = minx[s_ord]
+        sy_i = miny[s_ord]
+        zbuf[sy_i, sx_i] = sz[order]
+        tri_idx_buf[sy_i, sx_i] = s_ord.astype(np.int32)
+        img_arr[sy_i, sx_i] = tri_rgb[s_ord]
 
-        xs = np.arange(ix0, ix1 + 1, dtype=np.float32) + 0.5
-        ys = np.arange(iy0, iy1 + 1, dtype=np.float32) + 0.5
-        gx, gy = np.meshgrid(xs, ys)
-        inv_a = 1.0 / float(area[idx])
-        w0 = ((x1[idx] - gx) * (y2[idx] - gy) - (x2[idx] - gx) * (y1[idx] - gy)) * inv_a
-        w1 = ((x2[idx] - gx) * (y0[idx] - gy) - (x0[idx] - gx) * (y2[idx] - gy)) * inv_a
-        w2 = 1.0 - w0 - w1
-        mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
-        if not np.any(mask):
-            continue
-        zd = w0 * z0[idx] + w1 * z1[idx] + w2 * z2[idx]
-        sub_z = zbuf[iy0 : iy1 + 1, ix0 : ix1 + 1]
-        hit = mask & (zd > sub_z)
-        if np.any(hit):
-            sub_z[hit] = zd[hit]
-            img_arr[iy0 : iy1 + 1, ix0 : ix1 + 1][hit] = tri_rgb[idx]
+    multi_idx = np.flatnonzero(nondeg & (~is_single))
+    if len(multi_idx) > 0:
+        xs_grid = np.arange(width, dtype=np.float32) + 0.5
+        ys_grid = np.arange(height, dtype=np.float32) + 0.5
+        inv_area_arr = (1.0 / area[multi_idx]).astype(np.float32)
+        minx_m = minx[multi_idx].tolist()
+        maxx_m = maxx[multi_idx].tolist()
+        miny_m = miny[multi_idx].tolist()
+        maxy_m = maxy[multi_idx].tolist()
+        x0_m = x0[multi_idx].astype(np.float32).tolist()
+        x1_m = x1[multi_idx].astype(np.float32).tolist()
+        x2_m = x2[multi_idx].astype(np.float32).tolist()
+        y0_m = y0[multi_idx].astype(np.float32).tolist()
+        y1_m = y1[multi_idx].astype(np.float32).tolist()
+        y2_m = y2[multi_idx].astype(np.float32).tolist()
+        z0_m = z0[multi_idx].astype(np.float32).tolist()
+        z1_m = z1[multi_idx].astype(np.float32).tolist()
+        z2_m = z2[multi_idx].astype(np.float32).tolist()
+        inv_m = inv_area_arr.tolist()
+        idx_m = multi_idx.tolist()
 
-    # Subtle silhouette / depth-discontinuity edge enhancement for CAD legibility
+        for k in range(len(idx_m)):
+            ix0 = minx_m[k]
+            ix1 = maxx_m[k]
+            iy0 = miny_m[k]
+            iy1 = maxy_m[k]
+            gx = xs_grid[None, ix0 : ix1 + 1]
+            gy = ys_grid[iy0 : iy1 + 1, None]
+            inv_a = inv_m[k]
+            w0 = ((x1_m[k] - gx) * (y2_m[k] - gy) - (x2_m[k] - gx) * (y1_m[k] - gy)) * inv_a
+            w1 = ((x2_m[k] - gx) * (y0_m[k] - gy) - (x0_m[k] - gx) * (y2_m[k] - gy)) * inv_a
+            w2 = 1.0 - w0 - w1
+            mask = (w0 >= -1e-4) & (w1 >= -1e-4) & (w2 >= -1e-4)
+            if not np.any(mask):
+                continue
+            zd = w0 * z0_m[k] + w1 * z1_m[k] + w2 * z2_m[k]
+            sub_z = zbuf[iy0 : iy1 + 1, ix0 : ix1 + 1]
+            hit = mask & (zd > sub_z)
+            if np.any(hit):
+                tri_id = idx_m[k]
+                sub_z[hit] = zd[hit]
+                tri_idx_buf[iy0 : iy1 + 1, ix0 : ix1 + 1][hit] = tri_id
+                img_arr[iy0 : iy1 + 1, ix0 : ix1 + 1][hit] = tri_rgb[tri_id]
+
+    # Silhouette / depth-discontinuity and normal-crease edge enhancement for CAD legibility
     valid_px = np.isfinite(zbuf)
     if np.any(valid_px):
         depth_span = max(float(d_all.max() - d_all.min()), 1.0)
@@ -274,8 +339,48 @@ def rasterize_mesh_view(
         edge = np.zeros((height, width), dtype=bool)
         edge[:, :-1] |= dx > thresh
         edge[:-1, :] |= dy > thresh
+        if is_dark_material:
+            # Also catch outer silhouette boundaries next to background on all four sides
+            edge[:, 1:] |= (~valid_px[:, :-1]) & valid_px[:, 1:]
+            edge[1:, :] |= (~valid_px[:-1, :]) & valid_px[1:, :]
         edge &= valid_px
-        img_arr[edge] = (img_arr[edge].astype(np.float32) * 0.55).astype(np.uint8)
+
+        crease = np.zeros((height, width), dtype=bool)
+        if color_mode == "material":
+            # Detect dihedral creases (> ~28 deg) so embossed text & steps stay sharp
+            both_h = valid_px[:, :-1] & valid_px[:, 1:]
+            if np.any(both_h):
+                n_left = fn[tri_idx_buf[:, :-1][both_h]]
+                n_right = fn[tri_idx_buf[:, 1:][both_h]]
+                diff_h = np.einsum("ij,ij->i", n_left, n_right) < 0.88
+                if np.any(diff_h):
+                    rows_h, cols_h = np.nonzero(both_h)
+                    crease[rows_h[diff_h], cols_h[diff_h]] = True
+            both_v = valid_px[:-1, :] & valid_px[1:, :]
+            if np.any(both_v):
+                n_top = fn[tri_idx_buf[:-1, :][both_v]]
+                n_bot = fn[tri_idx_buf[1:, :][both_v]]
+                diff_v = np.einsum("ij,ij->i", n_top, n_bot) < 0.88
+                if np.any(diff_v):
+                    rows_v, cols_v = np.nonzero(both_v)
+                    crease[rows_v[diff_v], cols_v[diff_v]] = True
+
+        if is_dark_material:
+            crease_only = crease & (~edge)
+            if np.any(crease_only):
+                boosted = img_arr[crease_only].astype(np.float32) * 1.30 + 22.0
+                img_arr[crease_only] = np.clip(boosted, 0, 255).astype(np.uint8)
+            if np.any(edge):
+                rim_boost = img_arr[edge].astype(np.float32) * 1.42 + 28.0
+                img_arr[edge] = np.clip(rim_boost, 0, 255).astype(np.uint8)
+        else:
+            crease_only = crease & (~edge)
+            if np.any(crease_only):
+                img_arr[crease_only] = (img_arr[crease_only].astype(np.float32) * 0.80).astype(
+                    np.uint8
+                )
+            if np.any(edge):
+                img_arr[edge] = (img_arr[edge].astype(np.float32) * 0.55).astype(np.uint8)
 
     return RasterViewResult(
         image=Image.fromarray(img_arr, mode="RGB"),

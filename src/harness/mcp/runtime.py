@@ -64,6 +64,7 @@ MODEL_VISIBLE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "run_geometry_qa",
     "run_slicer_qa",
     "generate_render_pack",
+    "get_iteration_evidence",
     "log_decision",
     "log_critic_review",
     "stage_print_job",
@@ -247,6 +248,82 @@ def staged_ams_dry_matches(
     )
 
 
+def _read_git_head_sha(repo_root: Path) -> str | None:
+    """Read current git HEAD SHA directly from ``.git`` without spawning subprocesses."""
+    dot_git = repo_root / ".git"
+    git_dir: Path | None = None
+    try:
+        if dot_git.is_dir():
+            git_dir = dot_git
+        elif dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+            if raw.lower().startswith("gitdir:"):
+                rel = raw.split(":", 1)[1].strip()
+                cand = Path(rel)
+                git_dir = cand if cand.is_absolute() else (repo_root / cand).resolve()
+        if git_dir is None:
+            return None
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head_text = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not head_text:
+            return None
+        if head_text.startswith("ref:"):
+            ref_name = head_text.split(":", 1)[1].strip()
+            ref_file = git_dir / ref_name
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8", errors="ignore").strip() or None
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("#") or " " not in line:
+                        continue
+                    sha, ref = line.split(" ", 1)
+                    if ref.strip() == ref_name:
+                        return sha.strip() or None
+            return ref_name
+        return head_text
+    except OSError:
+        return None
+
+
+def _max_python_src_mtime(src_root: Path) -> float:
+    """Return max mtime (epoch seconds) of ``*.py`` files under ``src_root``, or ``0.0``."""
+    if not src_root.is_dir():
+        return 0.0
+    max_mtime = 0.0
+    stack: list[Path] = [src_root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == "__pycache__" or name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        elif name.endswith(".py") and entry.is_file(follow_symlinks=False):
+                            mt = entry.stat(follow_symlinks=False).st_mtime
+                            if mt > max_mtime:
+                                max_mtime = mt
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return max_mtime
+
+
+def capture_source_fingerprint(repo_root: Path) -> tuple[str | None, float]:
+    """Capture lightweight ``(git_head_sha, max_src_mtime)`` fingerprint for staleness checks."""
+    return (
+        _read_git_head_sha(repo_root),
+        _max_python_src_mtime(repo_root / "src" / "harness"),
+    )
+
+
 class HarnessFastMCP(FastMCP):
     """``FastMCP`` server owning the companion loopback asset server and printer adapter."""
 
@@ -266,11 +343,32 @@ class HarnessFastMCP(FastMCP):
         self.adapter: PrinterAdapter = adapter
         self.studio_html_path: Path | None = studio_html_path
         self.allow_missing_studio_html: bool = allow_missing_studio_html
+        self._startup_git_head, self._startup_src_mtime = capture_source_fingerprint(repo_root)
         self._staged_ams_dry_lock = threading.Lock()
         self._staged_ams_dry_by_project: dict[str | None, StagedAmsDryTicket] = {}
         self._last_staged_ams_dry_key: str | None = None
         self._watchdog_lock = threading.RLock()
         self._watchdog: PrintWatchdog | None = None
+
+    def check_server_staleness(self) -> dict[str, Any]:
+        """Detect whether git HEAD or ``src/harness/**/*.py`` changed since server startup."""
+        cur_head, cur_mtime = capture_source_fingerprint(self.repo_root)
+        head_changed = cur_head != self._startup_git_head
+        src_changed = cur_mtime > (self._startup_src_mtime + 1e-6)
+        stale = head_changed or src_changed
+        result: dict[str, Any] = {"server_stale": stale}
+        if stale:
+            reasons: list[str] = []
+            if head_changed:
+                reasons.append("git HEAD changed")
+            if src_changed:
+                reasons.append("src/harness/*.py modified")
+            result["server_stale_hint"] = (
+                f"MCP server code is stale ({', '.join(reasons)}); "
+                "restart harness-mcp (run `make restart-mcp` for instructions) "
+                "to load latest changes."
+            )
+        return result
 
     @property
     def mcp_server(self) -> LowLevelMCPServer[Any, Any]:
@@ -483,6 +581,11 @@ def register_studio_resource(server: HarnessFastMCP, asset_origin: str) -> None:
         return read_studio_html_bundle(server)
 
 
+def check_server_staleness(server: HarnessFastMCP) -> dict[str, Any]:
+    """Return ``{"server_stale": bool}`` (plus ``server_stale_hint`` when stale)."""
+    return server.check_server_staleness()
+
+
 __all__ = [
     "APP_ONLY_META",
     "APP_ONLY_TOOL_NAMES",
@@ -493,6 +596,8 @@ __all__ = [
     "STUDIO_PANE_META",
     "HarnessFastMCP",
     "build_default_adapter",
+    "capture_source_fingerprint",
+    "check_server_staleness",
     "error_result",
     "read_studio_html_bundle",
     "register_studio_resource",

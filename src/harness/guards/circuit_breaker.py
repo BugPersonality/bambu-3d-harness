@@ -15,9 +15,10 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Final, Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from harness.config import CIRCUIT_BREAKER_MAX_ATTEMPTS, CIRCUIT_BREAKER_MONOTONIC_WORSEN_LIMIT
 from harness.contracts import (
@@ -26,6 +27,7 @@ from harness.contracts import (
     HarnessModel,
     VersionTag,
 )
+from harness.io_atomic import atomic_write_text
 
 _SEVERITY_METRIC_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -136,6 +138,18 @@ class CircuitBreakerDecision(HarnessModel):
     escalation: EscalationPacket | None = None
 
 
+class CircuitBreakerState(HarnessModel):
+    """JSON-serializable persistence snapshot of a ``CircuitBreaker`` instance."""
+
+    schema_version: str = "1.0"
+    project_id: str = Field(min_length=1)
+    milestone: str = Field(min_length=1)
+    max_attempts: int = Field(default=CIRCUIT_BREAKER_MAX_ATTEMPTS, ge=1)
+    monotonic_worsen_limit: int = Field(default=CIRCUIT_BREAKER_MONOTONIC_WORSEN_LIMIT, ge=1)
+    metric_precision: int = Field(default=3, ge=0)
+    history: list[AttemptSnapshot] = Field(default_factory=list)
+
+
 class CircuitBreaker:
     """Stateful circuit breaker guarding one autonomous repair milestone."""
 
@@ -177,6 +191,89 @@ class CircuitBreaker:
     def reset(self) -> None:
         """Clear attempt history for a fresh milestone run."""
         self._history.clear()
+
+    def to_state(self) -> CircuitBreakerState:
+        """Return a validated :class:`CircuitBreakerState` snapshot."""
+        return CircuitBreakerState(
+            project_id=self.project_id,
+            milestone=self.milestone,
+            max_attempts=self.max_attempts,
+            monotonic_worsen_limit=self.monotonic_worsen_limit,
+            metric_precision=self.metric_precision,
+            history=[snap.model_copy(deep=True) for snap in self._history],
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize circuit breaker configuration and attempt history to a JSON-safe dict."""
+        return self.to_state().model_dump(mode="json")
+
+    def to_json(self, *, indent: int = 2) -> str:
+        """Serialize circuit breaker state to formatted JSON text."""
+        return self.to_state().model_dump_json(indent=indent) + "\n"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CircuitBreaker:
+        """Reconstruct a :class:`CircuitBreaker` from a serialized dictionary."""
+        state = CircuitBreakerState.model_validate(data)
+        breaker = cls(
+            project_id=state.project_id,
+            milestone=state.milestone,
+            max_attempts=state.max_attempts,
+            monotonic_worsen_limit=state.monotonic_worsen_limit,
+            metric_precision=state.metric_precision,
+        )
+        breaker._history = [snap.model_copy(deep=True) for snap in state.history]
+        return breaker
+
+    @classmethod
+    def from_json(cls, raw_json: str) -> CircuitBreaker:
+        """Reconstruct a :class:`CircuitBreaker` from a serialized JSON string."""
+        state = CircuitBreakerState.model_validate_json(raw_json)
+        return cls.from_dict(state.model_dump(mode="json"))
+
+    def save(self, path: Path | str) -> Path:
+        """Atomically persist circuit breaker state JSON to ``path``."""
+        target = Path(path)
+        atomic_write_text(target, self.to_json())
+        return target
+
+    @classmethod
+    def load(cls, path: Path | str) -> CircuitBreaker:
+        """Load a previously saved :class:`CircuitBreaker` from ``path``."""
+        target = Path(path)
+        return cls.from_json(target.read_text(encoding="utf-8"))
+
+    @classmethod
+    def load_or_create(
+        cls,
+        path: Path | str,
+        project_id: str,
+        milestone: str,
+        *,
+        max_attempts: int = CIRCUIT_BREAKER_MAX_ATTEMPTS,
+        monotonic_worsen_limit: int = CIRCUIT_BREAKER_MONOTONIC_WORSEN_LIMIT,
+        metric_precision: int = 3,
+    ) -> CircuitBreaker:
+        """Load breaker from ``path`` if present and matching ``(project_id, milestone)``.
+
+        Returns a fresh :class:`CircuitBreaker` when the file is missing, unreadable,
+        corrupt, or belongs to a different project/milestone.
+        """
+        target = Path(path)
+        if target.is_file():
+            try:
+                loaded = cls.load(target)
+                if loaded.project_id == project_id and loaded.milestone == milestone:
+                    return loaded
+            except (OSError, ValidationError, ValueError):
+                pass
+        return cls(
+            project_id=project_id,
+            milestone=milestone,
+            max_attempts=max_attempts,
+            monotonic_worsen_limit=monotonic_worsen_limit,
+            metric_precision=metric_precision,
+        )
 
     def _is_monotonically_degrading(self) -> bool:
         needed = self.monotonic_worsen_limit + 1
@@ -421,6 +518,7 @@ __all__ = [
     "AttemptSnapshot",
     "CircuitBreaker",
     "CircuitBreakerDecision",
+    "CircuitBreakerState",
     "compute_defect_severity",
     "compute_state_hash",
 ]

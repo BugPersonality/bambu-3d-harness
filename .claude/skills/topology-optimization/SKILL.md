@@ -1,81 +1,56 @@
 ---
 name: topology-optimization
 description: >-
-  Use for Track C structural topology optimization of load-bearing brackets,
-  cantilever mounts, and stiffness-to-weight arms on Bambu Lab P2S (45 deg PLA
-  Basic / 40 deg PETG-CF Langelaar overhang filter, 6-DOF support check, BC
-  preview gate, and hybrid build123d + manifold3d mounting interfaces).
+  Track C structural topology optimization. Use for load-bearing brackets or
+  arms with self-supporting ribs and mounts.
 ---
 
 # Track C Sub-Flow — FDM-Aware 3D Topology Optimization
 
-Generate lightweight, self-supporting structural brackets and arms using CPU FP64 3D SIMP with Langelaar overhang constraints calibrated to the **Bambu Lab P2S Combo (EU)** (`0.4 mm` nozzle, Textured PEI, `15 m²` home office).
+Generate lightweight, `self-supporting` structural brackets and arms with FP64 3D SIMP + Langelaar overhang filtering coupled to `workshop/printer-calibration.json`. Full `TopOptSpec` schema fields, bounds, `MeshRegion` masks, and `symmetry_x`/`symmetry_y` half/quarter-domain options live in `src/harness/topopt/spec.py`.
 
-## 1. Decision Rule: When TopOpt Fits vs When Regular Track A Is Better
+## 1. When TopOpt Fits vs Regular Track A
 
-| Use Topology Optimization (Track C Sub-Flow) | Use Regular Parametric CAD (Track A) |
+| Use Topology Optimization (`hybrid_assembly` sub-flow) | Use Regular Parametric CAD (`parametric-cad-build123d`) |
 | :--- | :--- |
-| Load-bearing brackets, wall/desk cantilevers, camera or monitor arms | Simple enclosures, trays, organizers, clips, covers, cable combs |
-| Clear mechanical load path (fixed bolts/mounts + known hanging/pushing force) | Fit-driven housings where geometry is governed by clearances rather than load |
-| Weight/filament reduction or organic ribbed stiffness matters | Flat plates or box ribs that are faster, cleaner, and stronger in `build123d` |
-| Envelope fits `<= 256 × 256 × 256 mm` (safe AMS `<= 245 × 245 × 250 mm`) | Decorative sculptures or figurines (use Track B `organic-and-hybrid-3d`) |
+| Load-bearing brackets, wall/desk cantilevers, camera or monitor arms | Enclosures, trays, organizers, clips, covers, cable combs |
+| Clear mechanical load path (fixed mounts + known force vector) | Fit-driven housings governed by clearances rather than load |
+| Weight/filament reduction or ribbed stiffness-to-weight matters | Flat plates or simple gussets faster and cleaner in `build123d` |
+| Envelope fits calibrated P2S volume | Decorative sculptures or figurines (`organic-and-hybrid-3d`) |
 
-**Rule of thumb:** If you cannot point to where the part bolts down **and** which way a real force pushes or pulls on it, skip TopOpt and build a clean Track A part in `build123d`.
+**Rule of thumb:** If you cannot point to where the part anchors **and** which way a real force pushes or pulls on it, build a clean Track A part in `build123d`.
 
-## 2. Four Plain-Language User Intake Questions (Ask Before Specifying)
+## 2. Physical Well-Posedness & User Intake
 
-Ask the user in everyday language — never dump FEA jargon ("Dirichlet DOFs", "SIMP penalization", "compliance"):
+Collect every physical boundary condition in plain everyday language (never FEA jargon), translating real objects into Newtons with a safety factor (1 L bottle ≈ `10 N`, DSLR ≈ `15 N`, laptop ≈ `15–20 N`, monitor/shelf ≈ `50–100 N`):
 
-1. **Where does it attach, and how is it held?**
-   - Example: *"Does it screw into a wall with two M4 bolts, clamp onto a 25 mm desk edge, or sit flat on a shelf?"*
-   - Translate into `fixed_regions` + `passive_solid` (keep-in mounting pads) that eliminate all 6 rigid-body motions (3 slides + 3 twists).
-2. **What is it holding, and which way does the weight pull or push?**
-   - Translate everyday props into Newtons with a `2–3×` safety factor:
-     - Full 1 L water bottle ≈ `10 N` | DSLR camera ≈ `15 N` | Laptop ≈ `15–20 N` | Heavy monitor/shelf load ≈ `50–100 N`.
-   - Keep `inject_secondary_perturbations = true` (`±15%` orthogonal lateral/torsional loads) so accidental side-bumps never snap a razor-thin 2D web.
-3. **What spaces must stay completely clear for hands, cables, tools, or mating objects?**
-   - Example: *"Do you need screwdriver clearance above the mounting bolts, or a cable channel through the middle?"*
-   - Translate into `passive_void` (keep-out boxes/cylinders).
-4. **How rigid vs light should it be, and PLA Basic or PETG-CF?**
-   - Offer a clear **A / B** trade-off:
-     - **Option A — PLA Basic (Recommended default for 15 m² room):** low emissions, `45°` self-supporting ribs, great everyday stiffness, no pre-drying needed.
-     - **Option B — PETG-CF (High-stiffness structural):** stiffer in XY (`E_xy = 5500 MPa`, weaker Z interlayer ratio `0.40`), steeper `40°` overhang cap, **requires drying `65 °C / 8–12 h` with all PLA spools removed from AMS 2 Pro** (`> 48 °C` PLA-melt interlock) + window micro-ventilation + HEPA H13 + carbon purifier. Never dry-sand indoors and never fuse monolithically with PLA.
-   - Choose `volume_fraction` strictly in `[0.20, 0.60]` (start at `0.30–0.40` for brackets) and `min_member_size_mm >= 2.0 mm` (`2.4–3.0 mm` recommended).
+- **Supports (`fixed_regions` + keep-in pads):** Anchor mounts so all **6 rigid-body modes** (3 translations + 3 rotations) are constrained; reserve solid mounting pads via `passive_solid` or `MeshRegion` CAD masks.
+- **Loads & stability:** Capture primary force direction/magnitude and keep secondary lateral/torsional perturbations enabled (`inject_secondary_perturbations`) so accidental side-bumps never snap a thin 2D web.
+- **Clearances (`passive_void`):** Reserve keep-out space for hands, tools, cables, or mating bodies (box, cylinder, or `MeshRegion`).
+- **Material & stiffness-vs-weight (`A / B`):** Default to **PLA Basic** (`15 m²` low-emission default, no pre-drying) vs **PETG-CF** (higher XY stiffness, stricter calibrated overhang cap, mandatory high-temp drying with the `> 48 °C` PLA-melt interlock + window micro-ventilation + HEPA/carbon; never fuse monolithically with PLA or dry-sand indoors).
+- Use `symmetry_x` / `symmetry_y` when geometry and loads are symmetric for true half/quarter-domain FEM speedup. Check exact bounds and defaults in `src/harness/topopt/spec.py`.
 
-## 3. Mandatory 2-Stage Workflow (`preview` Gate → `solve`)
+## 3. Mandatory 2-Stage Preview Gate (`mode="preview"` → `mode="solve"`)
 
-Never jump straight into a multi-minute solve on unconfirmed boundary conditions:
+Never launch a multi-minute solve on unconfirmed boundary conditions:
 
-1. **Stage 1 — Fast BC Preview Gate (`mode="preview"`, `< 0.5 s`):**
-   - Call `run_topology_optimization(project_id=..., spec=..., mode="preview")`.
-   - Generates `topopt_spec.json`, `bc_preview.png` (mirrored to `renders/bc_preview.png`), and `topopt_report.json` with exact voxel budget (`<= 45,000` active voxels) and estimated solve time.
-   - Call `open_studio(project_id=...)` so the user visually inspects green fixed mounts, red force arrows with Newton labels, cyan keep-in pads, magenta keep-out zones, build direction, and overhang badge (`45°` PLA / `40°` PETG-CF) before solving.
-2. **Stage 2 — P2S-Calibrated Solve (`mode="solve"`):**
-   - After user confirmation, call `run_topology_optimization(project_id=..., spec=..., mode="solve", iteration=...)` (or omit `iteration` if the preview iteration is already `LOCKED`).
-   - Solver runs strictly in FP64 CPU inside an isolated subprocess (`pyamg` SA-AMG + `mcubes` + pinned Taubin smoothing + `manifold3d` repair) and writes `density_field.npz`, `topopt_organic.stl`, and `topopt_report.json` (plus `model.stl`, `model.3mf`, `preview.glb` if `export_iteration_artifacts=True`).
-   - If optional TopOpt extras are not installed yet, instruct the user to run `uv sync --extra topopt`.
+1. **Stage 1 — Visual BC Preview Gate (`mode="preview"`):**
+   - Call `run_topology_optimization(project_id=..., spec=..., mode="preview")` to emit `topopt_spec.json`, `bc_preview.png` (mirrored to `renders/bc_preview.png`), and `topopt_report.json` (voxel count and calibrated solve ETA).
+   - Call `open_studio(project_id=...)` so the user visually verifies green supports, red force arrows, cyan keep-in zones, magenta keep-out zones, build direction, and overhang badge.
+2. **Stage 2 — Gated FP64 Solve (`mode="solve", preview_approved=True`):**
+   - `mode="solve"` is mechanically `fail-closed` unless `preview_approved=True`. Pass `preview_approved=True` ONLY after explicit user visual confirmation of `bc_preview.png`.
+   - If optional TopOpt extras (`pyamg`/`mcubes`) are absent, instruct the user to run `uv sync --extra topopt`.
 
-## 4. Calibrated P2S Physics & Printability Coupling
+## 4. P2S Physics & Hybrid Precision Finish (`build123d` + `manifold3d`)
 
-- **Exact Overhang Geometry:** When `overhang_filter = true`, the 3D 5-cross Langelaar filter locks voxel aspect ratio `d_build / d_trans = 1 / tan(overhang_safe_deg)`:
-  - **PLA Basic (`45°`):** `dz / dx = 1.0000` (cubic voxels).
-  - **PETG-CF (`40°`):** `dz / dx = 1.1918` (taller Z voxels so every organic rib stays `<= 40°` from vertical).
-- **Minimum Strut Thickness:** `min_member_size_mm >= 2.0 mm` keeps organic ribs well above the `0.45 mm` hard-fail and `0.84 mm` warn thresholds (`target >= 1.2 mm` PLA / `>= 1.6 mm` PETG-CF).
-- **Bed Seating & Adhesion:** Post-processing pins build-bed and `passive_solid` vertices during Taubin smoothing, trims any sub-zero overhang at `Z = 0.0`, and seats the final watertight manifold flat at `Z_min = 0.0`.
-- **Infill & Slicing:** Slice with **Gyroid** (`20–25%`, never Grid) and `3–4` wall loops so organic struts carry shell bending loads cleanly.
+- **Self-Supporting Ribs:** Langelaar overhang filtering locks build-axis voxel aspect ratio to the material's calibrated `overhang_safe_deg` in `workshop/printer-calibration.json`; upsampled field conditioning + overhang re-projection + planar Z trim deliver `watertight`, `manifold` geometry seated flat at `Z_min = 0.0`. Slice with **Gyroid** infill and `3–4` wall loops.
+- **Precision Mounting Interfaces:** Organic marching-cubes meshes should not carry precision bolt holes or heat-set pockets directly:
+  1. Model crisp mounting pads, bolt clearances, and `harness.cad_lib` inserts/magnets in `build123d` (optionally archiving `non_design.step`).
+  2. Inside `model.py`, import **`from harness.mesh import boolean_merge_with_interfaces`** (allowlisted by `cad_sandbox.py`; never import `harness.topopt` in CAD scripts and never import dense organic STLs into OCCT) to union precision mounts onto `topopt_organic.stl` and subtract clearances cleanly.
+  3. Return the resulting `manifold3d.Manifold` directly from `build_part()` via single-call `build_cad_iteration(..., run_qa=True, render_on_pass="python")` for iterative mount drafts and `render_on_pass="auto"` for the release candidate (use `generate_render_pack(..., extra_slices=[...], slices_only=True)` for fast `OCCLUDED` re-renders).
+- **Verification Funnel:** Confirm Tier 1 QA (`ok=true`, `watertight`, `manifold`, `Z_min=0.0`), Tier 2 QA, and `render_on_pass="auto"` Render Pack, then dispatch `fresh-context`, read-only `critic-reviewer` (`Model="inherit"`, `log_critic_review`) on the release candidate.
 
-## 5. Hybrid Precision Finish (`build123d` + `manifold3d`) & 3-Tier QA
+## Done when
 
-Organic marching-cubes surfaces should never carry precision M3/M4 bolt holes or heat-set pockets directly:
-
-1. Build crisp mounting pads, countersunk bolt holes, and `harness.cad_lib.inserts` / `magnets` features in `build123d` (exporting optional `non_design.step` for CAD archival).
-2. In `model.py` (using allowlisted `harness.mesh` + `manifold3d`), boolean-union the precision `build123d` mounting interfaces onto `topopt_organic.stl` and subtract bolt clearances via `boolean_merge_with_interfaces` (never import dense organic STL meshes into OCCT B-Rep!).
-3. Return the watertight `manifold3d.Manifold` directly from `build_part()` (or call `export_mesh_iteration_artifacts`) — `build_cad_iteration` exports Z-up mm `model.stl`, Bambu `model.3mf`, and Y-up m `preview.glb` cleanly without requiring `model.step`.
-4. **Mandatory Verification Gate:** Run `run_geometry_qa` (verify `is_watertight=True`, `is_manifold=True`, `Z_min=0.0`, zero high-risk overhangs, zero `< 0.45 mm` walls) → `run_slicer_qa` → `generate_render_pack` → clean read-only `critic-reviewer` (`log_critic_review`).
-
-## Verification Checklist
-
-- [ ] Asked the 4 plain-language intake questions and confirmed TopOpt beats a simpler Track A part.
-- [ ] `bc_preview.png` generated via `mode="preview"` and approved by the user in `3D Studio` before `mode="solve"`.
-- [ ] 6/6 rigid-body modes constrained, `volume_fraction ∈ [0.20, 0.60]`, `min_member_size_mm >= 2.0 mm`, `±15%` perturbations enabled.
-- [ ] Precision bolt/insert interfaces merged cleanly in `manifold3d` (`Z_min = 0.0`, watertight) and passed full Tier 1 → Tier 2 → Render Pack → Tier 3 review.
+- **Stage 1 preview branch:** Boundary conditions constrain all 6 rigid-body modes, `bc_preview.png` is generated via `mode="preview"`, and the user explicitly approves it in `3D Studio`.
+- **Stage 2 solve & hybrid branch:** `mode="solve"` ran with `preview_approved=True`, precision mounts/holes are merged cleanly via `from harness.mesh import boolean_merge_with_interfaces` (or wired `keep_in_meshes`/`keep_out_meshes`/`non_design_step_path`), and the final `watertight`, `manifold` part (`Z_min = 0.0`) passes Tier 1, Tier 2, Render Pack, and `fresh-context` `critic-reviewer`.

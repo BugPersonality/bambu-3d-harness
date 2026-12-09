@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import type {
+  CalibrationProfile,
   CameraFocusTarget,
   DecisionCard,
   FeedbackPin,
@@ -16,17 +17,22 @@ import type {
   PrintChecklistAck,
   RenderPackView,
   StudioStatePayload,
+  StudioViewAsset,
 } from "../types/studio";
 import type { StandaloneQueryConfig } from "../lib/mcpBridge";
 import { resolveBuildVolumeMm } from "../lib/coords";
-import { FILAMENT_PRESETS } from "../lib/materials";
+import {
+  buildFilamentPresets,
+  resolveFilamentPreset,
+  type FilamentPresetSpec,
+} from "../lib/materials";
 import { computeMonitorSessionKey } from "../lib/printMonitor";
 import { exportModelToUsdz } from "../lib/usdzExporter";
 import {
   useStudioBridge,
   type StatusBannerState,
 } from "./useStudioBridge";
-import { useModelAssets } from "./useModelAssets";
+import { resolveActiveViewAsset, useModelAssets } from "./useModelAssets";
 import {
   useViewportState,
   type ViewportAction,
@@ -68,6 +74,10 @@ export interface StudioContextValue {
   gcodeError: string | null;
   hasPrevIteration: boolean;
   hasGcode: boolean;
+  viewAssets: StudioViewAsset[];
+  activeViewAsset: StudioViewAsset | null;
+  filamentPresets: FilamentPresetSpec[];
+  activeFilamentSpec: FilamentPresetSpec;
   outOfBounds: boolean;
   cutterWarning: boolean;
 
@@ -107,11 +117,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const htmlPortalRef = useRef<HTMLDivElement>(null);
 
   const setDarkRef = useRef<(dark: boolean) => void>(() => {});
-  const syncMaterialRef = useRef<(materialId: string) => void>(() => {});
+  const syncMaterialRef = useRef<
+    (materialId: string, calibration?: Partial<CalibrationProfile> | null) => void
+  >(() => {});
 
   const bridgeState = useStudioBridge({
     onHostThemeChange: (theme) => setDarkRef.current(theme === "dark"),
-    onPayloadMaterial: (materialId) => syncMaterialRef.current(materialId),
+    onPayloadMaterial: (materialId, calibration) =>
+      syncMaterialRef.current(materialId, calibration),
   });
 
   const {
@@ -164,11 +177,39 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [renderPackMode, queryConfig.view, dispatch]
   );
 
+  const viewAssets = useMemo<StudioViewAsset[]>(
+    () => payload?.artifacts?.view_assets ?? [],
+    [payload?.artifacts?.view_assets]
+  );
+
+  // Reset selected plate/assembly view when switching project or iteration
+  const activeContextKey = `${payload?.active_project_id ?? ""}:${payload?.active_iteration ?? ""}`;
+  useEffect(() => {
+    dispatch({ type: "SET_VIEW_ASSET", assetId: null });
+  }, [activeContextKey, dispatch]);
+
+  const activeViewAsset = useMemo(
+    () => resolveActiveViewAsset(viewAssets, viewport.activeViewAssetId),
+    [viewAssets, viewport.activeViewAssetId]
+  );
+
+  const filamentPresets = useMemo(
+    () => buildFilamentPresets(payload?.calibration),
+    [payload?.calibration]
+  );
+
+  const activeFilamentSpec = useMemo(
+    () => resolveFilamentPreset(viewport.filamentPreset, payload?.calibration),
+    [viewport.filamentPreset, payload?.calibration]
+  );
+
   const assets = useModelAssets({
     bridge,
     queryConfig,
     payload,
     viewMode: viewport.viewMode,
+    renderPackMode,
+    selectedViewAsset: viewAssets.length > 1 ? activeViewAsset : null,
     onModelSourceChange: handleModelSourceChange,
     onPrimaryModelLoaded: handlePrimaryModelLoaded,
   });
@@ -225,8 +266,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     try {
       const slug = payload?.state?.slug ?? "model";
       const iter = payload?.active_iteration ?? "v001";
-      const preset = FILAMENT_PRESETS[viewport.filamentPreset];
-      const res = await exportModelToUsdz(model, preset.colorHex, `${slug}-${iter}.usdz`);
+      const res = await exportModelToUsdz(
+        model,
+        activeFilamentSpec.colorHex,
+        `${slug}-${iter}.usdz`
+      );
       showToast(
         "ok",
         `Exported AR Quick Look ${res.filename} (${(res.bytes / 1024).toFixed(1)} KiB)`
@@ -236,7 +280,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     } finally {
       dispatch({ type: "SET_EXPORTING_USDZ", exporting: false });
     }
-  }, [model, payload?.state?.slug, payload?.active_iteration, viewport.filamentPreset, dispatch, showToast]);
+  }, [
+    model,
+    payload?.state?.slug,
+    payload?.active_iteration,
+    activeFilamentSpec.colorHex,
+    dispatch,
+    showToast,
+  ]);
 
   const saveDraftPin = useCallback(
     async (
@@ -545,6 +596,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       resolveAssetUrl,
       clearToast,
       ...assets,
+      viewAssets,
+      activeViewAsset,
+      filamentPresets,
+      activeFilamentSpec,
       outOfBounds,
       cutterWarning,
       viewport,
@@ -583,6 +638,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       resolveAssetUrl,
       clearToast,
       assets,
+      viewAssets,
+      activeViewAsset,
+      filamentPresets,
+      activeFilamentSpec,
       outOfBounds,
       cutterWarning,
       viewport,

@@ -47,7 +47,7 @@ export function SceneController({
   onRenderPackViewChange,
   onCaptureReady,
 }: SceneControllerProps) {
-  const { camera, gl, scene } = useThree();
+  const { camera, gl, scene, size } = useThree();
   const animRef = useRef<{
     goalPos: THREE.Vector3;
     goalTarget: THREE.Vector3;
@@ -60,8 +60,10 @@ export function SceneController({
   const framedModelUrlRef = useRef<string | null>(null);
   const readyFramesRef = useRef(0);
   const modelRef = useRef(model);
+  const sizeRef = useRef(size);
   const onRenderPackViewChangeRef = useRef(onRenderPackViewChange);
   modelRef.current = model;
+  sizeRef.current = size;
   onRenderPackViewChangeRef.current = onRenderPackViewChange;
 
   // Provide synchronous canvas PNG + CAD camera pose snapshot helper to parent
@@ -95,7 +97,12 @@ export function SceneController({
     framedModelUrlRef.current = model.sourceUrl;
 
     const view = renderPackMode ? initialRenderPackView : "iso";
-    const pose = computePresetCameraPose(view, model);
+    const fovDeg = camera instanceof THREE.PerspectiveCamera ? camera.fov : 38;
+    const aspect =
+      sizeRef.current.width > 0 && sizeRef.current.height > 0
+        ? sizeRef.current.width / sizeRef.current.height
+        : undefined;
+    const pose = computePresetCameraPose(view, model, { fovDeg, aspect });
     camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
     if (controlsRef.current) {
       controlsRef.current.target.set(pose.target[0], pose.target[1], pose.target[2]);
@@ -129,7 +136,12 @@ export function SceneController({
     window.__HARNESS_STUDIO__ = {
       setView: async (view: RenderPackView) => {
         onRenderPackViewChangeRef.current?.(view);
-        const pose = computePresetCameraPose(view, modelRef.current);
+        const fovDeg = camera instanceof THREE.PerspectiveCamera ? camera.fov : 38;
+        const aspect =
+          sizeRef.current.width > 0 && sizeRef.current.height > 0
+            ? sizeRef.current.width / sizeRef.current.height
+            : undefined;
+        const pose = computePresetCameraPose(view, modelRef.current, { fovDeg, aspect });
         animRef.current.active = false;
         camera.position.set(pose.position[0], pose.position[1], pose.position[2]);
         if (controlsRef.current) {

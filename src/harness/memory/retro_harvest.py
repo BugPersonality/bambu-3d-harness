@@ -54,6 +54,7 @@ _DEFECT_TO_CAL_RULE: Final[dict[str, tuple[str, str]]] = {
     "build_plate_marker": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "overhang_droop": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
     "thin_wall": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
+    "infill_strike": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
     "stringing": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "wet_filament": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "nozzle_clog": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
@@ -63,7 +64,9 @@ _DEFECT_TO_CAL_RULE: Final[dict[str, tuple[str, str]]] = {
     "thermal_anomaly": ("CAL-10", "15 m² Air Quality & Thermal Discipline"),
     "fit_too_tight": ("CAL-04", "Single-Source Clearances (0.4 mm Hardened Nozzle)"),
     "fit_too_loose": ("CAL-04", "Single-Source Clearances (0.4 mm Hardened Nozzle)"),
+    "elephants_foot": ("CAL-04", "Single-Source Clearances (0.4 mm Hardened Nozzle)"),
     "flush_waste": ("CAL-06", "No Monolithic PLA + PETG-CF Mixing & Flush Waste Guard"),
+    "material_delamination": ("CAL-06", "No Monolithic PLA + PETG-CF Mixing & Flush Waste Guard"),
 }
 
 logger = logging.getLogger(__name__)

@@ -1,7 +1,7 @@
 import { useCallback, useRef, type ComponentRef } from "react";
 import { Canvas } from "@react-three/fiber";
 import { OrbitControls, PerspectiveCamera, View } from "@react-three/drei";
-import { cadToThreeMm } from "../../lib/coords";
+import { computePresetCameraPose } from "../../lib/coords";
 import { useStudio } from "../../state/StudioContext";
 import { BuildPlateP2S } from "./BuildPlateP2S";
 import { ModelMesh } from "./ModelMesh";
@@ -29,15 +29,9 @@ export function DiffViewport() {
   const syncingRef = useRef(false);
 
   const primary = currModel ?? prevModel;
-  const center = primary
-    ? cadToThreeMm(primary.centerCadMm)
-    : ([0, 15, 0] as [number, number, number]);
-  const span = primary ? Math.max(40, ...primary.bboxSizeCadMm) : 80;
-  const initialCamPos: [number, number, number] = [
-    center[0] + span * 1.75,
-    center[1] + span * 1.35,
-    center[2] + span * 1.75,
-  ];
+  const initialPose = computePresetCameraPose("iso", primary, { fovDeg: 38, aspect: 1.0 });
+  const center = initialPose.target;
+  const initialCamPos = initialPose.position;
 
   const syncControls = useCallback((source: "left" | "right") => {
     if (syncingRef.current) return;

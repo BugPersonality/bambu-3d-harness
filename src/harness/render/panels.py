@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import functools
+import io
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Final, Literal
@@ -28,6 +29,7 @@ from harness.contracts import (
     Vec3,
     WallThicknessSummary,
 )
+from harness.io_atomic import atomic_write_bytes
 from harness.mesh.slicing import (
     build_manifold_safe,
     iter_polygons,
@@ -65,9 +67,24 @@ ColorRGBA = tuple[int, int, int, int]
 Color = ColorRGB | ColorRGBA
 
 
-@functools.lru_cache(maxsize=16)
-def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Load a crisp monospace/sans font with cached lookup and Pillow fallback."""
+def normalize_zero(value: float, *, eps: float = 1e-9) -> float:
+    """Normalize IEEE-754 negative zero and sub-epsilon noise to positive ``0.0``."""
+    v = float(value)
+    return 0.0 if abs(v) < eps else v
+
+
+def format_mm(value: float, decimals: int = 2) -> str:
+    """Format a millimeter coordinate without IEEE-754 ``-0.00`` display artifacts."""
+    norm = normalize_zero(value)
+    if math.isfinite(norm) and abs(norm) < 0.5 * (10.0 ** (-decimals)):
+        norm = 0.0
+    return f"{norm:.{decimals}f}"
+
+
+_FONT_CACHE_LOCAL = threading.local()
+
+
+def _load_font_uncached(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     for candidate in _FONT_CANDIDATES:
         if os.path.isfile(candidate):
             try:
@@ -78,6 +95,22 @@ def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
         return ImageFont.load_default(size=size)
     except TypeError:
         return ImageFont.load_default()
+
+
+def load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    """Load a crisp monospace/sans font with thread-local cache (FreeType-safe)."""
+    cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] | None = getattr(
+        _FONT_CACHE_LOCAL, "fonts", None
+    )
+    if cache is None:
+        cache = {}
+        _FONT_CACHE_LOCAL.fonts = cache
+    cached = cache.get(size)
+    if cached is not None:
+        return cached
+    font = _load_font_uncached(size)
+    cache[size] = font
+    return font
 
 
 def draw_shapely_geometry(
@@ -618,8 +651,9 @@ def render_qa_metrics_panel(
         rows.append(
             (
                 "BBox (W×D×H mm)",
-                f"{qa_report.bbox_mm[0]:.1f} × {qa_report.bbox_mm[1]:.1f} × "
-                f"{qa_report.bbox_mm[2]:.1f}  (Z_min={qa_report.z_min_mm:.2f})",
+                f"{format_mm(qa_report.bbox_mm[0], 1)} × {format_mm(qa_report.bbox_mm[1], 1)} × "
+                f"{format_mm(qa_report.bbox_mm[2], 1)}  "
+                f"(Z_min={format_mm(qa_report.z_min_mm, 2)})",
                 ACCENT_RED if qa_report.exceeds_build_volume else TEXT_PRIMARY,
             )
         )
@@ -814,12 +848,25 @@ def render_scale_and_specs_panel(
     vol_lbl = f"{bx:g}³" if (bx == by == bz) else f"{bx:g}×{by:g}×{bz:g}"
 
     spec_rows = [
-        ("X Range (Width)", f"[{bmin[0]:.2f}, {bmax[0]:.2f}] -> {ext[0]:.2f} mm"),
-        ("Y Range (Depth)", f"[{bmin[1]:.2f}, {bmax[1]:.2f}] -> {ext[1]:.2f} mm"),
-        ("Z Range (Height)", f"[{bmin[2]:.2f}, {bmax[2]:.2f}] -> {ext[2]:.2f} mm"),
+        (
+            "X Range (Width)",
+            f"[{format_mm(float(bmin[0]), 2)}, {format_mm(float(bmax[0]), 2)}] "
+            f"-> {format_mm(float(ext[0]), 2)} mm",
+        ),
+        (
+            "Y Range (Depth)",
+            f"[{format_mm(float(bmin[1]), 2)}, {format_mm(float(bmax[1]), 2)}] "
+            f"-> {format_mm(float(ext[1]), 2)} mm",
+        ),
+        (
+            "Z Range (Height)",
+            f"[{format_mm(float(bmin[2]), 2)}, {format_mm(float(bmax[2]), 2)}] "
+            f"-> {format_mm(float(ext[2]), 2)} mm",
+        ),
         (
             "Bed Seating (Z_min)",
-            f"{bmin[2]:.3f} mm ({'OK' if abs(bmin[2]) <= BED_FOOTPRINT_Z_MAX_MM else 'CHECK'})",
+            f"{format_mm(float(bmin[2]), 3)} mm "
+            f"({'OK' if abs(float(bmin[2])) <= BED_FOOTPRINT_Z_MAX_MM else 'CHECK'})",
         ),
         ("Volume / Triangles", f"{vol_cm3:.2f} cm³  |  {len(mesh.faces):,} tris  |  {material}"),
         (
@@ -1006,8 +1053,9 @@ def render_footprint_map(
         fill=(203, 213, 225, 255),
     )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(str(out_path), format="PNG")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    atomic_write_bytes(out_path, buf.getvalue())
     return out_path
 
 
@@ -1029,7 +1077,9 @@ __all__ = [
     "draw_header",
     "draw_mm_grid",
     "draw_shapely_geometry",
+    "format_mm",
     "load_font",
+    "normalize_zero",
     "paste_panel",
     "render_2d_section_panel",
     "render_bed_footprint_panel",

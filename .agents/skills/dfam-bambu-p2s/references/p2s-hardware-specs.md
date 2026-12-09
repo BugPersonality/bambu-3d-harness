@@ -1,20 +1,15 @@
 # Bambu Lab P2S Combo (EU) + AMS 2 Pro Hardware Specifications
 
-## 1. Loaded AMS 2 Pro Slot Baseline (`workshop/printer-calibration.json`)
+## 1. Live AMS Slots & Numeric Calibration SSOT
 
-| Slot | Material ID | Filament | Color | Finish |
-| :---: | :--- | :--- | :--- | :--- |
-| 1 | `pla_basic` | Bambu Lab PLA Basic | Yellow (`#F4D03F`) | Satin |
-| 2 | `pla_basic` | Bambu Lab PLA Basic | White (`#F8F9FA`) | Satin |
-| 3 | `pla_basic` | Bambu Lab PLA Basic | Red (`#DC2626`) | Satin |
-| 4 | `petg_cf` | Bambu Lab PETG-CF | Black (`#1F2937`) | Matte carbon |
+Never cache AMS spool slots or dimensional thresholds in docs. Read current `ams_slots`, build envelope, clearances, overhangs, temperatures, and flush ratios directly from `workshop/printer-calibration.json` (and live spool telemetry from `get_printer_telemetry`).
 
-## 2. P2S-Specific Hardware Facts (Do Not Confuse with P1S / X1C)
+## 2. P2S-Specific Hardware Quirks (Distinct from P1S / X1C)
 
-- **Firmware Target:** `01.03.00.00+` (Z-axis noise reduction for 15 m² office, 1000 mm/s travel, post-print air purification, Print-While-Drying support when external 24V/4A adapter is added).
-- **Extruder & Hotend:** PMSM DynaSense servo extruder (hardened gears) + quick-swap 0.4 mm hardened steel nozzle (30 s latch) + eddy-current flow sensor (works reliably on Textured PEI). Inspect PTFE tubes every 3–5 kg of PETG-CF; consider 0.6 mm hardened nozzle if PETG-CF exceeds 20% of total print volume.
+- **Firmware Target:** `01.03.00.00+` (Z-axis noise reduction for `15 m²` office, `1000 mm/s` travel, post-print air purification, Print-While-Drying only when external `24V/4A` adapter is installed).
+- **Extruder & Hotend:** PMSM DynaSense servo extruder (hardened gears), quick-swap `0.4 mm` hardened steel nozzle (30 s latch; `0.2 mm` and High-Flow nozzles are prohibited for CF), and eddy-current flow sensor (works on Textured PEI). Inspect PTFE tubes every 3–5 kg of PETG-CF; consider `0.6 mm` hardened nozzle if PETG-CF exceeds 20% of print volume.
 - **Storage:** 8 GB internal eMMC + USB port (no microSD slot). In Phase 1 LAN-Only FTPS (`:990`), `BambuP2SLanAdapter` auto-probes `/cache`, `/model`, and `/` rather than hardcoding `/sdcard/`.
-- **Camera & Local NPU AI:** 1080p 30 fps **RTSPS on port `322`** (NOT port 6000!). Local NPU spaghetti/bed-object detection works in LAN-Only mode when chamber light is ON; set sensitivity to *Low* for matte black PETG-CF.
+- **Camera & Local NPU AI:** 1080p 30 fps **RTSPS on port `322`** (NOT port `6000`). Local NPU spaghetti/bed-object AI works in LAN-Only mode when chamber light is ON; set sensitivity to *Low* for matte black PETG-CF.
 
 ## 3. Rollout Modes & Network Boundaries
 
@@ -25,6 +20,6 @@
 
 ## 4. HMS Alert Severity & Action Map
 
-- `03xx` (Motion / Heatbed / AI), `05xx` (AP / Mainboard), `07xx` (AMS), `08xx` (Toolhead), `0Cxx` (XCAM/Camera).
-- Group 3 severity: `0001` = `CRITICAL` (blocks print launch; triggers immediate pause/inspection), `0002` = `WARN` (pause/check), `0003` = `INFO`.
-- Agents may call read-only `get_printer_telemetry` and safety `pause_print`, NEVER `app_start_print` or `app_start_ams_drying`.
+- **Subsystems:** `03xx` (Motion / Heatbed / AI), `05xx` (AP / Mainboard), `07xx` (AMS), `08xx` (Toolhead), `0Cxx` (XCAM / Camera).
+- **Group 3 Severity:** `0001` = `CRITICAL` (blocks print launch; triggers immediate pause/inspection), `0002` = `WARN` (pause/check), `0003` = `INFO`.
+- **Authority Boundary:** Agents may call read-only `get_printer_telemetry` / `get_print_monitor_status` and fail-closed `pause_print`; `app_start_print`, `app_start_ams_drying`, `app_resume_print`, `app_stop_print`, and `app_skip_objects` stay strictly `human-only`.

@@ -8,8 +8,9 @@ one-way from :mod:`harness.asset_server` (no circular import).
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from pydantic import ValidationError
 
@@ -48,6 +49,157 @@ from harness.project import (
     resolve_project_dir,
 )
 from harness.validators.slicer_qa import detect_bambu_studio_cli
+
+_PLATE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PLATE_UPPER_TOKENS: Final[frozenset[str]] = frozenset({"pla", "petg", "cf", "tpu", "ams", "cad"})
+_ASSEMBLY_GLB_NAME: Final[str] = "assembly.glb"
+_ASSEMBLY_STL_NAME: Final[str] = "assembly.stl"
+_ASSEMBLY_3MF_NAME: Final[str] = "assembly.3mf"
+_PLATES_DIR_NAME: Final[str] = "plates"
+
+
+def _is_contained_regular_file(path: Path, root_real: Path) -> bool:
+    """Return True if ``path`` exists, is a regular file, and resolves inside ``root_real``."""
+    try:
+        resolved = Path(os.path.realpath(path))
+        return resolved.is_relative_to(root_real) and resolved.is_file()
+    except OSError:
+        return False
+
+
+def _format_plate_label(plate_name: str) -> str:
+    """Turn a directory slug like ``plate_a`` into a clean UI pill label ``Plate A``."""
+    cleaned = plate_name.replace("-", " ").replace("_", " ").strip()
+    words: list[str] = []
+    for word in cleaned.split():
+        lower = word.lower()
+        if len(word) == 1 or lower in _PLATE_UPPER_TOKENS:
+            words.append(word.upper())
+        else:
+            words.append(word.capitalize())
+    return " ".join(words) or plate_name
+
+
+def _discover_iteration_view_assets(
+    iter_dir: Path,
+    url_prefix: str,
+    *,
+    root_glb_url: str | None,
+    root_stl_url: str | None,
+    root_3mf_url: str | None,
+) -> list[dict[str, Any]]:
+    """Detect optional ``assembly.glb`` and ``plates/<name>/*`` views inside ``iter_dir``."""
+    iter_real = Path(os.path.realpath(iter_dir))
+
+    assembly_entry: dict[str, Any] | None = None
+    asm_glb = iter_dir / _ASSEMBLY_GLB_NAME
+    if _is_contained_regular_file(asm_glb, iter_real):
+        asm_stl = iter_dir / _ASSEMBLY_STL_NAME
+        asm_3mf = iter_dir / _ASSEMBLY_3MF_NAME
+        assembly_entry = {
+            "id": "assembly",
+            "label": "Assembly",
+            "kind": "assembly",
+            "glb_url": f"{url_prefix}/{_ASSEMBLY_GLB_NAME}",
+            "stl_url": (
+                f"{url_prefix}/{_ASSEMBLY_STL_NAME}"
+                if _is_contained_regular_file(asm_stl, iter_real)
+                else None
+            ),
+            "model_3mf_url": (
+                f"{url_prefix}/{_ASSEMBLY_3MF_NAME}"
+                if _is_contained_regular_file(asm_3mf, iter_real)
+                else None
+            ),
+        }
+
+    plate_entries: list[dict[str, Any]] = []
+    plates_dir = iter_dir / _PLATES_DIR_NAME
+    if plates_dir.is_dir():
+        try:
+            plates_real = Path(os.path.realpath(plates_dir))
+            plates_ok = plates_real.is_relative_to(iter_real)
+        except OSError:
+            plates_ok = False
+        if plates_ok:
+            for plate_dir in sorted(plates_dir.iterdir(), key=lambda p: p.name):
+                plate_name = plate_dir.name
+                if (
+                    plate_name.startswith(".")
+                    or not _PLATE_NAME_RE.fullmatch(plate_name)
+                    or not plate_dir.is_dir()
+                ):
+                    continue
+                try:
+                    plate_real = Path(os.path.realpath(plate_dir))
+                    if not plate_real.is_relative_to(iter_real):
+                        continue
+                except OSError:
+                    continue
+
+                p_glb = plate_dir / IterationFiles.PREVIEW_GLB
+                p_stl = plate_dir / IterationFiles.MODEL_STL
+                p_3mf = plate_dir / IterationFiles.MODEL_3MF
+                glb_url = (
+                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.PREVIEW_GLB}"
+                    if _is_contained_regular_file(p_glb, iter_real)
+                    else None
+                )
+                stl_url = (
+                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.MODEL_STL}"
+                    if _is_contained_regular_file(p_stl, iter_real)
+                    else None
+                )
+                m3mf_url = (
+                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.MODEL_3MF}"
+                    if _is_contained_regular_file(p_3mf, iter_real)
+                    else None
+                )
+                if glb_url or stl_url or m3mf_url:
+                    plate_entries.append(
+                        {
+                            "id": f"plate:{plate_name}",
+                            "label": _format_plate_label(plate_name),
+                            "kind": "plate",
+                            "glb_url": glb_url,
+                            "stl_url": stl_url,
+                            "model_3mf_url": m3mf_url,
+                        }
+                    )
+
+    if assembly_entry is None and not plate_entries:
+        return []
+
+    has_root_model = bool(root_glb_url or root_stl_url or root_3mf_url)
+    views: list[dict[str, Any]] = []
+    if assembly_entry is not None:
+        views.append(assembly_entry)
+        views.extend(plate_entries)
+        if not plate_entries and has_root_model:
+            views.append(
+                {
+                    "id": "default",
+                    "label": "Part",
+                    "kind": "default",
+                    "glb_url": root_glb_url,
+                    "stl_url": root_stl_url,
+                    "model_3mf_url": root_3mf_url,
+                }
+            )
+    else:
+        if has_root_model:
+            views.append(
+                {
+                    "id": "default",
+                    "label": "Combined",
+                    "kind": "default",
+                    "glb_url": root_glb_url,
+                    "stl_url": root_stl_url,
+                    "model_3mf_url": root_3mf_url,
+                }
+            )
+        views.extend(plate_entries)
+    return views
 
 
 def resolve_strict_project_dir(
@@ -305,6 +457,7 @@ def build_studio_state_payload(
         "model_3mf_url": None,
         "plate_gcode_3mf_url": None,
         "renders": [],
+        "view_assets": [],
     }
 
     if project_dir is not None and selected_project_id is not None:
@@ -352,6 +505,14 @@ def build_studio_state_payload(
                 artifacts["model_3mf_url"] = f"{url_prefix}/{IterationFiles.MODEL_3MF}"
             if (iter_dir / IterationFiles.PLATE_GCODE_3MF).is_file():
                 artifacts["plate_gcode_3mf_url"] = f"{url_prefix}/{IterationFiles.PLATE_GCODE_3MF}"
+
+            artifacts["view_assets"] = _discover_iteration_view_assets(
+                iter_dir,
+                url_prefix,
+                root_glb_url=artifacts["preview_glb_url"],
+                root_stl_url=artifacts["model_stl_url"],
+                root_3mf_url=artifacts["model_3mf_url"],
+            )
 
             if prev_iteration is not None:
                 prev_glb = (

@@ -1,65 +1,57 @@
 ---
 name: intake-and-routing
 description: >-
-  Use at P0 when starting a new 3D modeling or printing request to search for
-  reusable model analogs, run jargon-free meaning-only intake grilling with A/B
-  trade-offs, route Track x Ceremony Tier, and scaffold the durable project.
+  P0 intake and Track x Tier routing. Use on new 3D requests for analog search,
+  plain-language scoping, and scaffolding.
 ---
 
 # P0 Intake, Analog Search & Track × Tier Routing
 
-Turn a raw user idea, photo, sketch, or caliper measurement into a crisp, jargon-free project brief and sticky `Track × Tier` route before writing a single line of CAD code.
+Turn a raw user request, sketch, photo, or measurement into a testable project brief and sticky `Track × Tier` route before modeling.
 
-## 1. Search Workshop Memory & Reusable Analogs First
+- Track × Tier matrix, analog search URLs, jargon-free prompts, and scale anchors: read [routing-matrix.md](./references/routing-matrix.md).
 
-Never reinvent solved geometry blindly:
+## 1. Reusable Analogs & Verified Specs
 
-1. Search local memory for prior designs and calibrated quirks:
-   `uv run harness memory search "<object or mechanism>"`
-2. Dispatch `research-scout` (read-only) to check:
-   - Open CAD repos: GitHub (`build123d`, `CadQuery`, `.scad`, `.step`), `PartCAD`, and Thingiverse API.
-   - Clickable search links for the user on **MakerWorld** (`https://makerworld.com/en/search/models?keyword=<query>`) and **Printables** (`https://www.printables.com/search/models?q=<query>`).
-   - Verified millimeter datasheets for any mating object (chargers, USB-C plugs, bearings, neodymium magnets, ISO M2–M6 fasteners).
-3. If a strong reusable analog exists, offer an `A / B` fork:
-   - **A:** Remix/adapt the verified analog (`.scad` / `.py` / `.step` / `.stl`) inside our QA & P2S pipeline.
-   - **B:** Build clean parametric geometry from scratch for exact custom fit.
+For solved geometry or mating hardware, check local workshop history first (`uv run harness memory search "<query>"`):
 
-## 2. Classify Sticky `Track × Ceremony Tier`
+- **Lightweight `research-scout` Policy:** Dispatch read-only `research-scout` on `Model="flash"` (targeting focused parallel search batches) ONLY when external mating specs or reusable analogs are genuinely unknown (not already in `workshop/` or user measurements). Skip web scouting on quick `T1_express` / already-measured parts — local memory search suffices.
+- Never guess critical mating dimensions (chargers, USB-C plugs, bearings, magnets, fasteners). When a strong reusable analog exists, offer a concise `A / B` choice: remix/adapt the analog inside the P2S QA pipeline vs build custom parametric geometry from scratch.
 
-Select one sticky **Track** and one **Ceremony Tier** using [routing-matrix.md](./references/routing-matrix.md):
+## 2. Sticky `Track × Ceremony Tier` Route
 
-- **Tracks:**
-  - `parametric_cad` — functional/engineering parts with exact dimensions, holes, mounts, brackets, enclosures.
-  - `organic_sculpt` — figurines, characters, decorative curves, stylized art (Track B; EU-compliant `FLUX.2` → `fal.ai` only).
-  - `hybrid_assembly` — organic shell combined with precise functional mounts, magnets, or inserts (`build123d` + `manifold3d`).
-- **Ceremony Tiers:**
-  - `T1_express` — simple single-body functional part with clear dimensions; skips 2D concept boards and goes straight from Brief → `P2` CAD/QA/Slice → `3D Studio` review.
-  - `T2_studio` — decorative, organic, multi-part, tight-mechanism, or ambiguous aesthetic build; runs `P1` 2D concept selection (`A / B / C`) in `3D Studio` and offers a 10-minute Fit-Test Coupon before full print.
+Choose one sticky **Track** and one **Ceremony Tier** (details in [routing-matrix.md](./references/routing-matrix.md)):
 
-## 3. Jargon-Free Meaning-Only Grilling
+- `parametric_cad` (Track A): functional engineering parts governed by dimensions, mounts, holes, or enclosures (`parametric-cad-build123d`).
+- `organic_sculpt` (Track B): figurines, characters, or decorative art (`organic-and-hybrid-3d`; EU-compliant providers only).
+- `hybrid_assembly` (Track C):
+  - **Sculpted organic + precision mount:** organic shell fused with `build123d` functional interfaces via `manifold3d` (`organic-and-hybrid-3d`).
+  - **Load-bearing structural bracket/arm:** force-driven cantilever or stiffness-to-weight part solved with self-supporting ribs and precision mounts (`topology-optimization`).
+- `T1_express` vs `T2_studio`: use `T1_express` for crisp single-body functional parts; use `T2_studio` for decorative, organic, multi-part, tight-mechanism, or visually ambiguous builds (adds `P1` concept review in `3D Studio` and offers a 10-minute Fit-Test Coupon).
 
-Read `workshop/maker.md` first — the user is a software developer starting out in 3D printing. Classify every open question into four buckets (see [routing-matrix.md](./references/routing-matrix.md)):
+## 3. Plain-Language Scoping & Ambiguity Discipline
 
-1. **Verifiable facts** (charger size, M3 clearance, P2S bed size) → resolve silently via `research-scout` or `workshop/printer-calibration.json`.
-2. **Internal craft** (B-Rep fillets, wall loops, `xy_hole_compensation_mm = 0.0`, Gyroid infill, elephant-foot relief) → handle internally; never quiz the user unless asked.
-3. **Reversible defaults** (chamfer size, wall thickness `≥ 1.2 mm` PLA / `≥ 1.6 mm` PETG-CF) → record explicitly in `brief.md` as labeled assumptions `A1..An` with `Reopen if:` triggers.
-4. **User-owned meaning & trade-offs** (load, mating fit, mounting method, look/feel, color/material) → ask at most 3–5 crisp plain-language questions using anti-yes-bias `A / B` forks and familiar scale props (**€1 coin `23.25 mm`**, **credit card `85.6 × 54 mm`**, **AA battery `Ø14.5 × 50.5 mm`**).
+Read `workshop/maker.md` and `workshop/printer-calibration.json` first.
 
-## 4. Material & Home-Office Defaulting
+- Resolve verifiable facts silently (datasheets, calibration JSON) and handle internal printing craft silently (clearances, walls, infill, bottom chamfers) unless the user asks.
+- Record reasonable reversible defaults in `brief.md` as labeled assumptions `A1..An` with explicit reopen triggers.
+- Ask concise, plain-language questions ONLY for genuine user-owned ambiguities (load, mating feel, mounting method, aesthetic feel, material/color trade-offs), pairing each with anti-yes-bias `A / B` options and familiar scale props from [routing-matrix.md](./references/routing-matrix.md). Convert vague qualifiers (`"strong"`, `"nice"`, `"approx"`) into concrete targets or choices.
 
-- Default to **Bambu PLA Basic** (Yellow / White / Red in AMS slots 1–3) for minimum emissions in the `15 m²` home office.
-- Recommend **Bambu PETG-CF** (Black, AMS slot 4) ONLY when stiffness, heat resistance (`> 50 °C`), or matte-carbon aesthetics are genuinely needed — and state upfront that it requires `65 °C` pre-drying (with PLA spools removed) and window micro-ventilation.
-- Reject vague qualifiers (`"nice"`, `"strong enough"`, `"approx"`) in `brief.md`; convert them into concrete numbers or explicit `A / B` choices.
+## 4. Material Default & Color-to-Non-PLA Confirmation Gate
 
-## 5. Scaffold Durable Project & Lock Initial Brief
+Read active AMS spool assignments from `workshop/printer-calibration.json` (or live `get_printer_telemetry`).
 
-1. Create the durable ledger via MCP `create_project(slug, goal, track, tier, title)` (or `uv run harness project create <slug> --goal "..." --track ... --tier ...`).
-2. Populate `projects/<id>/brief.md` with goal, confirmed mating dimensions (mm), material/color choice, scale reference, and labeled assumptions `A1..An`.
-3. Record key intake decisions via `log_decision` (`DecisionCard`) and append initial user preferences to `design-log.md` (`## [DL-01] ...`), then compile `uv run harness memory compile <project_id>`.
-4. Open `3D Studio` (`open_studio(project_id=...)`) when entering `P1` concept review or `P2` geometry preview.
+- Default to **PLA Basic** for lowest emissions in the `15 m²` home office.
+- **Color-to-Non-PLA Gate:** Whenever the user requests a color that maps only to a non-PLA AMS spool (for example, Black → `PETG-CF`), surface the material impact BEFORE locking the brief or material: explain mandatory high-temp drying (`> 48 °C` PLA-melt interlock requiring all PLA spools removed), `15 m²` window micro-ventilation + HEPA/carbon filtration, and 2-plate mechanical separation if combined with PLA colors. Obtain an explicit `A / B` confirmation (proceed with that non-PLA filament vs switch to an available PLA color or separate pinned parts).
 
-## Verification Checklist
+## 5. Scaffold Durable Project
 
-- [ ] `state.json` has concrete `track` and `tier`, and `brief.md` has zero `TBD`/placeholder dimensions.
-- [ ] Every mating dimension is tagged either `user-measured`, `datasheet-cited`, or `assumption A<n>`.
-- [ ] `uv run harness memory compile <project_id> --verify` exits `0`.
+1. Scaffold via `create_project(slug, goal, track, tier, title, original_request=...)` (preserving the user's raw prompt verbatim in immutable `## Original User Request` inside `brief.md`).
+2. Populate `brief.md` with confirmed dimensions tagged `[user-stated]`, `[measured]`, or `[assumed]` (`A1..An`), confirmed material/color decision, and scale reference.
+3. Record key trade-offs via `log_decision`, capture durable user preferences in `design-log.md`, compile via `uv run harness memory compile <project_id>`, and open `3D Studio` (`open_studio`) when entering visual review.
+
+## Done when
+
+- **All projects:** `state.json` records sticky `track` and `tier`; `brief.md` preserves immutable `## Original User Request`, contains zero unresolved placeholders, tags every critical dimension with provenance, and passes `uv run harness memory compile <project_id> --verify`.
+- **Non-PLA / color-triggered material branch:** User explicitly confirmed drying, `15 m²` ventilation, and multi-plate separation trade-offs in `brief.md` / `decisions.jsonl` before material lock.
+- **Reusable analog branch:** User explicitly chose remix vs custom scratch build via an `A / B` decision.

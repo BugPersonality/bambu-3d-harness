@@ -1,69 +1,60 @@
 ---
 name: visual-critic-review
 description: >-
-  Use at Tier 3 visual and DfAM review (P3) to evaluate the 4-sheet Render Pack
-  in a clean read-only critic context using CADCodeVerify falsification VQA,
-  OCCLUDED re-render rules, Blind Functional Read, and Circuit Breaker logic.
+  Tier 3 fresh-context visual critic review. Use for Render Pack falsifiable
+  VQA, Blind Read, and Circuit Breaker.
 ---
 
 # Tier 3 Independent Visual Critic Review & Circuit Breaker
 
-Prevent confirmation bias ("pretty render = printable part") by enforcing clean-context multimodal falsification backed by SHA-256 deterministic proofs.
+Prevent confirmation bias by enforcing `fresh-context`, Default-FAIL multimodal falsification backed by live on-disk SHA-256 proofs.
 
-## 1. Hard Entry Gate (Never Waste Vision Tokens on Broken Geometry)
+- 4-sheet Default-FAIL audit matrix, canonical `defect_classes`, and `log_critic_review` schema fields: read [vqa-rubric.md](./references/vqa-rubric.md).
 
-Before dispatching `critic-reviewer`, verify ALL prerequisites exist in `iterations/vNNN/`:
+## 1. Hard Entry Gate
 
-1. `qa-geometry.json` exists and has **`ok: true`** (`run_geometry_qa`).
-2. `qa-slice.json` exists with **`ok: true`** (or honest `status: "slicer_unavailable"` when Bambu Studio CLI is absent).
-3. All **4 diagnostic PNG sheets** exist in `iterations/vNNN/renders/` (`generate_render_pack`):
-   - `sheet1_iso.png` — multi-angle isometric hero views + material/part header
-   - `sheet2_ortho_dims.png` — Top / Front / Right orthographic projections with calibrated mm rulers & scale bar
-   - `sheet3_sections.png` — X-mid, Y-mid, and horizontal Z cross-sections with morphological thin-wall highlights
-   - `sheet4_printability.png` — bed-aware overhang heatmap (`Z ≤ 0.15 mm` emerald), `256 × 256 mm` plate footprint, `18 × 28 mm` cutter zone, CoM, and QA metrics
+Before dispatching `critic-reviewer`, verify `iterations/vNNN/` has:
+- `qa-geometry.json` with **`ok: true`** (`run_geometry_qa`),
+- `qa-slice.json` with **`ok: true`** or honest `status: "slicer_unavailable"` (`run_slicer_qa`), and
+- all 4 diagnostic PNG sheets in `renders/` (`generate_render_pack`, plus `renders/render_manifest.json` and `sheet5_targeted_slices.png` if targeted slices were generated).
 
-## 2. Clean Read-Only Context Rule (`fork_turns: "none"`)
+## 2. `fresh-context` Dispatch, Launch Policy & Cryptographic Evidence
 
-- Dispatch `critic-reviewer` with **ZERO builder chat history and ZERO builder excuses**.
-- Supply ONLY file paths: `brief.md`, `design-active.md`, `iterations/vNNN/qa-geometry.json`, `iterations/vNNN/qa-slice.json`, and the 4 PNG sheets in `iterations/vNNN/renders/`.
-- The critic treats every iteration as **Default-FAIL** until every check passes with direct visual + numeric proof.
+- **Release-Candidate Gate & Model Bar:** Dispatch full `fresh-context` Tier 3 `critic-reviewer` ONLY on **release / print-candidate iterations** — never on 10-minute Fit-Test Coupons or intermediate drafts (Tier 1 QA + orchestrator check suffice). Always run `critic-reviewer` on the strong model (`Model="inherit"` — never downgrade visual 3D review to `flash`/`flash_lite`).
+- **Unified Multi-Plate Review:** Review assembled multi-plate iterations (`assembly.glb` + plates) as one package (or parallel batch) rather than sequential partial-plate waves.
+- **Zero Builder Bias:** Start `critic-reviewer` with `fork_turns: "none"`, **zero builder chat history, and zero builder rationale** — supply ONLY `project_id`, `iteration`, and on-disk artifact paths (`brief.md`, `design-active.md`, `qa-geometry.json`, `qa-slice.json`, `renders/*.png`).
+- `critic-reviewer` fetches exact live SHA-256 hashes directly via read-only **`get_iteration_evidence(project_id, iteration)`** (or `renders/render_manifest.json` for render sheets) — never rely on builder-supplied digests or shell commands.
 
-## 3. `CADCodeVerify` Falsification VQA + `OCCLUDED` Protocol
+## 3. `CADCodeVerify` `falsifiable` VQA, Completeness & `OCCLUDED` Rule
 
-Follow the rubric in [vqa-rubric.md](./references/vqa-rubric.md):
+Apply a **Default-FAIL** posture using [vqa-rubric.md](./references/vqa-rubric.md):
 
-1. Derive **4–8 concrete, falsifiable binary questions** directly from `brief.md`, `design-active.md`, and P2S DfAM rules (e.g., *"Does the USB-C cutout pass fully through the front wall with visible clearance on `sheet2_ortho_dims.png` and `sheet3_sections.png`?"*).
-2. Answer each question strictly from observed pixels and JSON metrics as:
-   - `PASS` — directly confirmed by visible geometry/dimensions.
-   - `FAIL` — visibly violated, mismatched, floating, colliding, or out of proportion.
-   - `OCCLUDED` — feature is hidden behind outer walls, shadows, or angle truncation.
-3. **`OCCLUDED` Rule:** **NEVER guess through an occluded view.** Any `OCCLUDED` check mechanically blocks `PASS` in `review_guard.py`. Request a targeted cross-section or camera angle re-render from `cad-worker`, inspect the new PNG, and only then re-score.
+- **Original User Request Completeness:** Always check rendered geometry against the immutable `## Original User Request` section of `brief.md` (not just `design-active.md`) so silent feature drops or unapproved substitutions fail immediately.
+- **Falsifiable VQA:** Derive concrete binary spatial, dimensional, completeness, and P2S DfAM checks covering every critical requirement, scoring each strictly from pixels and JSON metrics as `PASS`, `FAIL`, or `OCCLUDED`.
+- **`OCCLUDED` Fast Re-Render & Focused Re-Review:** Never guess through hidden geometry — mark `OCCLUDED` (mechanically blocks `PASS` in `src/harness/guards/review_guard.py`) and request targeted sections via `generate_render_pack(..., extra_slices=[{"axis": "x"|"y"|"z", "pos_mm": ..., "label": "..."}], slices_only=True)` (renders `sheet5_targeted_slices.png` in `< 1 s` while preserving base sheets). On re-review, pass the exact open `OCCLUDED` check IDs alongside `sheet5_targeted_slices.png` for focused verification (still zero builder rationale).
 
 ## 4. Blind Functional Read
 
-Without reading builder commentary, write a 2–4 sentence cold assessment answering:
-- What real-world object mates with this part, and does the measured scale on `sheet2_ortho_dims.png` match real proportions?
-- Which face sits on the Textured PEI plate (`Z = 0`), is the footprint stable, and where are the highest-stress or steepest-overhang zones?
-- Would a beginner immediately understand how to orient, assemble, and use this part?
+Write a concise cold assessment purely from the renders: what real-world object mates with the part, whether measured dimensions match real proportions, which face sits on Textured PEI (`Z = 0`), where stress or steep overhang risks lie, and whether orientation and use are immediately clear to a beginner.
 
-## 5. Fail-Closed Proof Logging (`log_critic_review`)
+## 5. `fail-closed` Verdict Logging (`log_critic_review`)
 
-Call MCP `log_critic_review` with exact SHA-256 hashes (`model_sha256`, `qa_geometry_sha256`, `qa_slice_sha256` if sliced, and `render_sha256` for all 4 sheets). `review_guard.py` mechanically rejects `PASS` if:
-- any VQA check is `FAIL` or `OCCLUDED`,
-- any file hash mismatches disk or a PNG is invalid, or
-- `slicer_unavailable` is not explicitly acknowledged when the slicer binary is absent.
+Record verdicts (`PASS`, `CONCERNS`, or `FAIL`) exclusively via `log_critic_review` using exact live digests from `get_iteration_evidence`:
 
-## 6. Circuit Breaker & Constructive Escalation (`circuit_breaker.py`)
+- **Mandatory `qa_slice_sha256` rule:** Pass `qa_slice_sha256` **whenever `qa-slice.json` exists on disk — including when `status == "slicer_unavailable"`** (omit/null only if `qa-slice.json` is genuinely absent). Set `slicer_unavailable_acknowledged=True` ONLY when Bambu Studio CLI is absent and `qa-slice.json` reports `slicer_unavailable`.
+- `src/harness/guards/review_guard.py` mechanically rejects `PASS` if any VQA item is `FAIL`/`OCCLUDED`, any hash mismatches disk, a PNG fails decode, or `slicer_unavailable` is unacknowledged.
 
-When Tier 1, Tier 2, or Tier 3 returns `FAIL` / `CONCERNS`, track attempts with `CircuitBreaker`:
+## 6. Circuit Breaker & Escalation (`src/harness/guards/circuit_breaker.py`)
 
-- **Hard ceiling:** max **`3`** autonomous repair attempts per milestone.
-- **Oscillation trip:** stop immediately if canonical state hash `(params, sorted(defect_classes), rounded_metrics)` repeats (`A → B → A`) or the exact same error signature repeats consecutively.
-- **Monotonic degradation trip:** stop immediately if **`2`** consecutive edits strictly worsen defect severity.
-- **Escalation action:** halt autonomous edits, roll back to the lowest-defect snapshot, open `3D Studio`, and present the user with a plain-language summary plus **`A / B`** design trade-off options.
+Halt autonomous repair immediately when `CircuitBreaker` trips:
+- `3` autonomous repair attempts per milestone,
+- canonical state-hash oscillation (`A → B → A`) or repeated identical error signature, or
+- `2` consecutive edits that worsen defect severity.
 
-## Verification Checklist
+On trip: stop edits, roll back to the lowest-defect snapshot, call `open_studio`, and escalate to the user with plain-language `A / B` trade-offs.
 
-- [ ] `critic-reviewer` inspected all 4 PNG sheets in a clean read-only context with zero builder excuses.
-- [ ] Zero unresolved `FAIL` or `OCCLUDED` VQA items before logging `PASS`.
-- [ ] `iterations/vNNN/review.json` persisted cleanly via `log_critic_review` (or Circuit Breaker escalated cleanly).
+## Done when
+
+- **Pass branch:** `fresh-context` `critic-reviewer` confirmed `## Original User Request` completeness and every `falsifiable` VQA check (`PASS`, zero `OCCLUDED`/`FAIL`), pulled exact digests via `get_iteration_evidence`, and persisted `PASS` via `log_critic_review`.
+- **Revise / OCCLUDED branch:** `CONCERNS` or `FAIL` is persisted in `review.json` with concrete `defect_classes` and exact `extra_slices` coordinates or parameter fixes for `cad-worker`.
+- **Circuit Breaker trip branch:** Autonomous loop halted, lowest-defect snapshot restored, `3D Studio` opened, and `A / B` escalation options presented to the user.

@@ -443,6 +443,7 @@ export interface OverhangSummary {
   high_risk_area_mm2: number;
   warn_triangle_ratio: number;
   high_risk_triangle_ratio: number;
+  high_risk_regions_cad_mm: Vec3[];
 }
 
 export interface PlateObjectInfo {
@@ -671,6 +672,16 @@ export interface SlicerWarning {
   is_hard_fail: boolean;
 }
 
+export interface SolidStabilitySummary {
+  solid_index: number;
+  bed_contact_area_mm2: number;
+  height_mm: number;
+  support_radius_mm: number;
+  aspect_ratio: number | null;
+  com_inside_support_hull: boolean;
+  auto_brim_recommended: boolean;
+}
+
 export interface StabilitySummary {
   bed_contact_area_mm2: number;
   com_cad_mm: Vec3;
@@ -678,6 +689,7 @@ export interface StabilitySummary {
   min_hull_radius_mm: number;
   height_to_radius_ratio: number | null;
   auto_brim_recommended: boolean;
+  per_solid: SolidStabilitySummary[];
 }
 
 export interface StagedAmsDryTicket {
@@ -731,6 +743,7 @@ export interface StudioArtifacts {
   model_3mf_url: string | null;
   plate_gcode_3mf_url: string | null;
   renders: StudioRenderLink[];
+  view_assets: StudioViewAsset[];
 }
 
 export interface StudioProjectSummary {
@@ -767,6 +780,15 @@ export interface StudioStatePayload {
   calibration: CalibrationProfile | null;
   bambu_studio_available: boolean;
   studio_mode: "phase0_offline" | "phase1_lan";
+}
+
+export interface StudioViewAsset {
+  id: string;
+  label: string;
+  kind: "default" | "assembly" | "plate";
+  glb_url: string | null;
+  stl_url: string | null;
+  model_3mf_url: string | null;
 }
 
 export interface VqaCheckItem {

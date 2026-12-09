@@ -11,7 +11,13 @@ export type * from "./contracts.generated";
 /** Backward-compatible alias for the canonical Pydantic ``StudioProjectSummary`` contract. */
 export type ProjectSummary = StudioProjectSummary;
 
-export type FilamentPresetId = "pla_yellow" | "pla_white" | "pla_red" | "petg_cf_black";
+export type BuiltinFilamentPresetId =
+  | "pla_yellow"
+  | "pla_white"
+  | "pla_red"
+  | "petg_cf_black";
+
+export type FilamentPresetId = BuiltinFilamentPresetId | (string & {});
 
 export type ScalePropId = "none" | "coin_eur1" | "credit_card" | "aa_battery";
 

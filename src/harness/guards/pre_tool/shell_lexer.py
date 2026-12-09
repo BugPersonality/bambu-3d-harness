@@ -1028,14 +1028,28 @@ def extract_inline_script_text(
     return "\n".join(collected)
 
 
+_MAX_SCRIPT_PATH_CANDIDATE_BYTES: Final[int] = 1024
+
+
+def _is_plausible_script_path_candidate(value: str) -> bool:
+    """Return True iff ``value`` is a single-line string <= 1024 UTF-8 bytes."""
+    if not value or "\n" in value or "\r" in value:
+        return False
+    return len(value.encode("utf-8", errors="surrogatepass")) <= _MAX_SCRIPT_PATH_CANDIDATE_BYTES
+
+
 def extract_script_path_candidates(script_text: str) -> list[str]:
-    """Extract quoted string literals and path-like tokens from inline script code."""
+    """Extract quoted string literals and path-like tokens from inline script code.
+
+    Skips non-path strings containing newlines or exceeding 1024 UTF-8 bytes to avoid
+    spurious ``ENAMETOOLONG`` probes on embedded multiline text or data blobs.
+    """
     candidates: list[str] = []
     seen: set[str] = set()
 
     for match in _QUOTED_LITERAL_RE.finditer(script_text):
         lit = match.group(0)[1:-1]
-        if lit and lit not in seen:
+        if _is_plausible_script_path_candidate(lit) and lit not in seen:
             seen.add(lit)
             candidates.append(lit)
 
@@ -1045,7 +1059,7 @@ def extract_script_path_candidates(script_text: str) -> list[str]:
         script_text,
     ):
         val = raw_match.group(0)
-        if val not in seen:
+        if _is_plausible_script_path_candidate(val) and val not in seen:
             seen.add(val)
             candidates.append(val)
 

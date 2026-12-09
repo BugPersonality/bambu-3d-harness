@@ -3,16 +3,19 @@
 CLI entry point: ``python -m harness.validators.instruction_qa [--repo-root PATH] [--json]``
 
 Enforces:
-- ``AGENTS.md <= 100`` lines (no YAML frontmatter, zero direct ``references/`` links)
+- ``AGENTS.md <= 100`` lines (no YAML frontmatter, zero direct ``references/`` links,
+  portable kebab-case skill routing without hardcoded ``.agents/skills/`` paths)
 - ``CLAUDE.md`` strictly ``@AGENTS.md`` (1 line)
 - Workshop markdown budgets (``maker.md <= 60L``, ``printer-profile.md <= 120L``)
-- All 7 modular skills (``SKILL.md < 300L``, valid YAML frontmatter, zero orphan ``references/``)
-- All 4 canonical roles (``.agents/roles/*.toml``)
+- All 7 modular skills (``SKILL.md < 300L``, valid YAML frontmatter, concise descriptions
+  ``<= 180`` chars, top-of-file ``references/`` pointers, zero orphan references)
+- All 4 canonical roles (``.agents/roles/*.toml``) with least-privilege MCP allowlists,
+  fresh-context read-only ``critic-reviewer``, and zero human-only ``app_*`` tools
 - Valid Antigravity ``plugin/plugin.json`` (strictly 10 allowed top-level keys, zero unknowns),
   ``plugin/hooks.json``, ``plugin/mcp_config.json``, ``.mcp.json``, and ``.codex/config.toml``
 - Byte-exact parity across ``.agents/``, ``.claude/``, and ``plugin/``
-- Context-scoped numeric/threshold consistency against ``workshop/printer-calibration.json`` and
-  ``src/harness/config.py``.
+- Single-source calibration sanity, non-negotiable safety guardrails, and non-contradiction
+  validation against ``workshop/printer-calibration.json`` and ``src/harness/config.py``.
 """
 
 from __future__ import annotations
@@ -100,7 +103,18 @@ ALLOWED_LOGO_SUFFIXES: Final[frozenset[str]] = frozenset(
 )
 
 AGENTS_MD_MAX_BYTES: Final[int] = 24_000
+SKILL_DESC_MAX_CHARS: Final[int] = 180
+SKILL_REF_POINTER_MAX_BODY_LINE: Final[int] = 15
 PLUGIN_NAME: Final[str] = "3d-harness"
+
+_MCP_TOOL_PREFIX: Final[str] = f"mcp__{ROOT_MCP_SERVER_KEY}__"
+_HUMAN_ONLY_TOOL_MARKERS: Final[tuple[str, ...]] = (
+    "app_start_print",
+    "app_start_ams_drying",
+    "app_resume_print",
+    "app_stop_print",
+    "app_skip_objects",
+)
 
 _FRONTMATTER_RE: Final[re.Pattern[str]] = re.compile(
     r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL
@@ -109,10 +123,13 @@ _MD_REF_LINK_RE: Final[re.Pattern[str]] = re.compile(
     r"\[[^\]]*\]\((?:\./)?(references/[^)#\s]+)\)"
 )
 _ANY_REF_PATH_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|[\s(`\"'/])references/[^\s)`\"']+")
+_HARDCODED_SKILL_PATH_RE: Final[re.Pattern[str]] = re.compile(
+    r"\.agents/skills/[a-z0-9-]+/SKILL\.md"
+)
 _ENV_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\$\{([^}]+)\}")
 _ALLOWED_PLUGIN_PLACEHOLDERS: Final[frozenset[str]] = frozenset({"PLUGIN_ROOT", "PLUGIN_DATA"})
 
-# Context-scoping line patterns for calibration prose verification
+# Context-scoping line patterns for calibration SSOT & non-contradiction verification
 _DRYING_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:dry|drying|pla-melt|interlock)", re.IGNORECASE
 )
@@ -129,6 +146,9 @@ _WALL_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:wall|thin-wall|perimeter)", re.IGNORECASE
 )
 _OVERHANG_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"\boverhangs?\b", re.IGNORECASE)
+_CHAMFER_OR_TEARDROP_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:chamfer|bevel|teardrop)", re.IGNORECASE
+)
 _FLUSH_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"(?:flush|purge)", re.IGNORECASE)
 _INFILL_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"\binfill\b", re.IGNORECASE)
 _ELEPHANT_FOOT_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
@@ -139,6 +159,43 @@ _CLEARANCE_LINE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _HUNYUAN_BAN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:forbidden|never|prohibited|ban|no\s+hunyuan3d|zero\s+hunyuan3d)", re.IGNORECASE
+)
+
+# Value extractors for non-contradiction checks (fire ONLY when prose explicitly cites a number)
+_TRIPLE_MM_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*[×x]\s*"
+    r"([0-9]+(?:\.[0-9]+)?)\s*[×x]\s*([0-9]+(?:\.[0-9]+)?)\s*mm(?![0-9])"
+)
+_PAIR_MM_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*[×x]\s*([0-9]+(?:\.[0-9]+)?)\s*mm(?![0-9])"
+)
+_ELEPHANT_FOOT_VAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:elefant_foot_compensation_mm\s*(?:=|==)\s*([0-9]+(?:\.[0-9]+)?)|"
+    r"elephant[- ]foot[^;.\n]*?(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*mm)",
+    re.IGNORECASE,
+)
+_FLUSH_PCT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*%"
+)
+_FIT_NAMED_VAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(press|snug|sliding)\s*(?:=|:|\s)\s*([0-9]+(?:\.[0-9]+)?)(?:\s*mm)?\b",
+    re.IGNORECASE,
+)
+_FIT_TRIPLE_VAL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*/\s*"
+    r"([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\s*mm(?![0-9])"
+)
+_WALL_FAIL_RE: Final[re.Pattern[str]] = re.compile(
+    r"<\s*([0-9]+(?:\.[0-9]+)?)\s*mm\s*(?:hard[- ]?)?fail", re.IGNORECASE
+)
+_WALL_WARN_RE: Final[re.Pattern[str]] = re.compile(
+    r"<\s*([0-9]+(?:\.[0-9]+)?)\s*mm\s*warn", re.IGNORECASE
+)
+_WALL_TARGET_MM_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:≥|>=|target\s*(?:≥|>=)?)\s*([0-9]+(?:\.[0-9]+)?)\s*mm", re.IGNORECASE
+)
+_ANGLE_DEG_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<![A-Za-z0-9_.-])([0-9]+(?:\.[0-9]+)?)\s*(?:°(?![CFcf]\b)|deg\b)", re.IGNORECASE
 )
 
 
@@ -367,33 +424,181 @@ def _lines_matching(text: str, pattern: re.Pattern[str]) -> str:
     return "\n".join(line for line in text.splitlines() if pattern.search(line))
 
 
-def _material_clearance_clauses(text: str, mat_id: str) -> str:
-    """Return clearance clauses scoped strictly to ``mat_id`` (no elephant-foot/bed lines)."""
-    clauses: list[str] = []
-    for line in text.splitlines():
-        if not _CLEARANCE_LINE_RE.search(line):
-            continue
-        for seg in line.split(";"):
-            if _ELEPHANT_FOOT_CONTEXT_RE.search(seg):
-                continue
-            seg_l = seg.lower()
-            is_pla = mat_id == "pla_basic" and re.search(r"\bpla\b", seg_l) and "petg" not in seg_l
-            is_cf = mat_id == "petg_cf" and re.search(r"petg[-_ ]?cf\b", seg_l)
-            if is_pla or is_cf:
-                clauses.append(seg)
-    return "\n".join(clauses)
+def _is_pla_clause(clause: str) -> bool:
+    low = clause.lower()
+    return bool(re.search(r"\bpla\b", low)) and "petg" not in low
 
 
-def _elephant_foot_clauses(text: str) -> str:
-    """Return only clauses/lines explicitly referencing elephant-foot compensation."""
-    clauses: list[str] = []
+def _is_petg_cf_clause(clause: str) -> bool:
+    return bool(re.search(r"petg[-_ ]?cf\b", clause.lower()))
+
+
+def _close(a: float, b: float, tol: float = 1e-3) -> bool:
+    return abs(a - b) <= tol
+
+
+def _check_prose_non_contradiction(
+    label: str,
+    text: str,
+    cal: CalibrationProfile,
+    errors: list[str],
+) -> None:
+    """Reject stale/contradictory calibration numbers IF written in prose (SSOT-preserving)."""
+    if not text:
+        return
+
+    nonzero_hole_re = re.compile(r"xy_hole_compensation_mm\s*(?:=|==)\s*(?!0(?:\.0)?\b)[0-9.]+")
+    if nonzero_hole_re.search(text):
+        errors.append(f"{label} contradicts xy_hole_compensation_mm = 0.0")
+
+    bx, by, bz = cal.build_volume_mm
+    sx, sy, sz = cal.safe_ams_envelope_mm
+    cx, cy = cal.cutter_exclusion_zone_mm
+    ef_mm = cal.elefant_foot_compensation_mm
+    flush_pct = round(cal.ams_flush_warn_ratio * 100.0)
+
     for line in text.splitlines():
-        if not _ELEPHANT_FOOT_CONTEXT_RE.search(line):
-            continue
-        for seg in line.split(";"):
-            if _ELEPHANT_FOOT_CONTEXT_RE.search(seg):
-                clauses.append(seg)
-    return "\n".join(clauses)
+        if _BUILD_VOLUME_CONTEXT_RE.search(line):
+            for m in _TRIPLE_MM_RE.finditer(line):
+                vals = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+                if not (_close(vals[0], bx) and _close(vals[1], by) and _close(vals[2], bz)):
+                    errors.append(
+                        f"{label} build volume {m.group(0)!r} contradicts "
+                        f"workshop/printer-calibration.json "
+                        f"({_format_num(bx)} × {_format_num(by)} × {_format_num(bz)} mm)"
+                    )
+
+        if _SAFE_AMS_CONTEXT_RE.search(line):
+            for m in _TRIPLE_MM_RE.finditer(line):
+                vals = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+                if not (_close(vals[0], sx) and _close(vals[1], sy) and _close(vals[2], sz)):
+                    errors.append(
+                        f"{label} safe AMS envelope {m.group(0)!r} contradicts "
+                        f"workshop/printer-calibration.json "
+                        f"({_format_num(sx)} × {_format_num(sy)} × {_format_num(sz)} mm)"
+                    )
+
+        if _CUTTER_CONTEXT_RE.search(line):
+            for m in _PAIR_MM_RE.finditer(line):
+                vals2 = (float(m.group(1)), float(m.group(2)))
+                if not (_close(vals2[0], cx) and _close(vals2[1], cy)):
+                    errors.append(
+                        f"{label} cutter exclusion zone {m.group(0)!r} contradicts "
+                        f"workshop/printer-calibration.json "
+                        f"({_format_num(cx)} × {_format_num(cy)} mm)"
+                    )
+
+        if _ELEPHANT_FOOT_CONTEXT_RE.search(line):
+            for seg in line.split(";"):
+                if not _ELEPHANT_FOOT_CONTEXT_RE.search(seg):
+                    continue
+                for m in _ELEPHANT_FOOT_VAL_RE.finditer(seg):
+                    raw_val = m.group(1) or m.group(2)
+                    if raw_val and not _close(float(raw_val), ef_mm):
+                        errors.append(
+                            f"{label} elephant-foot compensation ({raw_val} mm) contradicts "
+                            f"workshop/printer-calibration.json ({ef_mm:.2f} mm)"
+                        )
+
+        if _FLUSH_CONTEXT_RE.search(line):
+            for m in _FLUSH_PCT_RE.finditer(line):
+                cited_pct = float(m.group(1))
+                if not _close(cited_pct, float(flush_pct), tol=0.5):
+                    errors.append(
+                        f"{label} AMS flush ratio ({_format_num(cited_pct)}%) contradicts "
+                        f"workshop/printer-calibration.json ({flush_pct}%)"
+                    )
+
+        if _CLEARANCE_LINE_RE.search(line):
+            for seg in line.split(";"):
+                if _ELEPHANT_FOOT_CONTEXT_RE.search(seg):
+                    continue
+                mat_id = (
+                    "pla_basic"
+                    if _is_pla_clause(seg)
+                    else ("petg_cf" if _is_petg_cf_clause(seg) else None)
+                )
+                if mat_id is None or mat_id not in cal.materials:
+                    continue
+                clearances = cal.materials[mat_id].clearances
+                expected_by_fit = {
+                    "press": clearances.press_mm,
+                    "snug": clearances.snug_mm,
+                    "sliding": clearances.sliding_mm,
+                }
+                for m in _FIT_NAMED_VAL_RE.finditer(seg):
+                    fit_name = m.group(1).lower()
+                    cited = float(m.group(2))
+                    exp = expected_by_fit[fit_name]
+                    if not _close(cited, exp):
+                        errors.append(
+                            f"{label} {mat_id} {fit_name} clearance ({cited:.2f} mm) contradicts "
+                            f"workshop/printer-calibration.json ({exp:.2f} mm)"
+                        )
+                for m in _FIT_TRIPLE_VAL_RE.finditer(seg):
+                    tri = (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+                    exp_tri = (clearances.press_mm, clearances.snug_mm, clearances.sliding_mm)
+                    if not all(_close(a, b) for a, b in zip(tri, exp_tri, strict=True)):
+                        errors.append(
+                            f"{label} {mat_id} clearance triple {m.group(0)!r} contradicts "
+                            f"workshop/printer-calibration.json "
+                            f"({exp_tri[0]:.2f} / {exp_tri[1]:.2f} / {exp_tri[2]:.2f} mm)"
+                        )
+
+        if _WALL_CONTEXT_RE.search(line):
+            for m in _WALL_FAIL_RE.finditer(line):
+                cited = float(m.group(1))
+                if not _close(cited, WALL_HARD_FAIL_MM):
+                    errors.append(
+                        f"{label} thin-wall hard-fail ({cited:g} mm) contradicts "
+                        f"config WALL_HARD_FAIL_MM ({WALL_HARD_FAIL_MM:g} mm)"
+                    )
+            for m in _WALL_WARN_RE.finditer(line):
+                cited = float(m.group(1))
+                if not _close(cited, WALL_WARN_MM):
+                    errors.append(
+                        f"{label} thin-wall warn ({cited:g} mm) contradicts "
+                        f"config WALL_WARN_MM ({WALL_WARN_MM:g} mm)"
+                    )
+            for seg in line.split(";"):
+                mat_id = (
+                    "pla_basic"
+                    if _is_pla_clause(seg)
+                    else ("petg_cf" if _is_petg_cf_clause(seg) else None)
+                )
+                if mat_id is None or mat_id not in cal.materials:
+                    continue
+                exp_wall = cal.materials[mat_id].min_wall_target_mm
+                for m in _WALL_TARGET_MM_RE.finditer(seg):
+                    cited = float(m.group(1))
+                    if not _close(cited, exp_wall):
+                        errors.append(
+                            f"{label} {mat_id} wall target ({cited:g} mm) contradicts "
+                            f"workshop/printer-calibration.json ({exp_wall:g} mm)"
+                        )
+
+        if _OVERHANG_CONTEXT_RE.search(line):
+            for seg in line.split(";"):
+                if _CHAMFER_OR_TEARDROP_RE.search(seg):
+                    continue
+                mat_id = (
+                    "pla_basic"
+                    if _is_pla_clause(seg)
+                    else ("petg_cf" if _is_petg_cf_clause(seg) else None)
+                )
+                if mat_id is None or mat_id not in cal.materials:
+                    continue
+                mat = cal.materials[mat_id]
+                allowed_angles = (mat.overhang_safe_deg, mat.overhang_warn_max_deg)
+                for m in _ANGLE_DEG_RE.finditer(seg):
+                    cited = float(m.group(1))
+                    if not any(_close(cited, a, tol=0.1) for a in allowed_angles):
+                        errors.append(
+                            f"{label} {mat_id} overhang angle ({cited:g}°) contradicts "
+                            f"workshop/printer-calibration.json "
+                            f"({_format_num(mat.overhang_safe_deg)}° / "
+                            f"{_format_num(mat.overhang_warn_max_deg)}°)"
+                        )
 
 
 # ---------------------------------------------------------------------------
@@ -478,8 +683,10 @@ def _validate_calibration_consistency(
     agents_text: str,
     skill_texts: dict[str, str],
     errors: list[str],
+    *,
+    reference_texts: dict[str, str] | None = None,
 ) -> None:
-    """Verify instruction prose matches ``workshop/printer-calibration.json`` (context-scoped)."""
+    """Validate calibration SSOT sanity, single-owner safety guardrails, and non-contradiction."""
     cal_path = get_calibration_path(repo_root)
     if not cal_path.is_file():
         errors.append(f"Missing calibration profile: {cal_path}")
@@ -490,20 +697,49 @@ def _validate_calibration_consistency(
         errors.append(f"Invalid workshop/printer-calibration.json: {exc}")
         return
 
+    # 1. Calibration JSON sanity invariants
     if cal.xy_hole_compensation_mm != 0.0:
         errors.append(
             "workshop/printer-calibration.json xy_hole_compensation_mm must be 0.0 "
             f"(got {cal.xy_hole_compensation_mm})"
         )
+    if cal.ams_pla_max_dry_temp_c > 50.0:
+        errors.append(
+            "workshop/printer-calibration.json ams_pla_max_dry_temp_c must be <= 50.0 °C "
+            f"(got {cal.ams_pla_max_dry_temp_c})"
+        )
+    for axis, safe_v, vol_v in zip(
+        ("X", "Y", "Z"), cal.safe_ams_envelope_mm, cal.build_volume_mm, strict=True
+    ):
+        if safe_v > vol_v:
+            errors.append(
+                f"workshop/printer-calibration.json safe_ams_envelope_mm[{axis}] ({safe_v}) "
+                f"exceeds build_volume_mm[{axis}] ({vol_v})"
+            )
 
     dfam_text = skill_texts.get("dfam-bambu-p2s", "")
     cad_text = skill_texts.get("parametric-cad-build123d", "")
     organic_text = skill_texts.get("organic-and-hybrid-3d", "")
     retro_text = skill_texts.get("print-postmortem-retro", "")
 
-    # 1. xy_hole_compensation_mm == 0.0 consistency across AGENTS.md, dfam, cad, retro
+    # 2. Single-owner safety guardrails & SSOT pointer presence
+    for label, txt in (("AGENTS.md", agents_text), ("dfam-bambu-p2s/SKILL.md", dfam_text)):
+        if not txt:
+            continue
+        if "printer-calibration.json" not in txt:
+            errors.append(
+                f"{label} must point to workshop/printer-calibration.json as numeric SSOT"
+            )
+        dry_lines = _lines_matching(txt, _DRYING_CONTEXT_RE)
+        if not _contains_token_number(
+            dry_lines, cal.ams_pla_max_dry_temp_c, suffix_pattern=r"\s*°C"
+        ):
+            errors.append(
+                f"{label} missing PLA drying interlock limit "
+                f"({_format_num(cal.ams_pla_max_dry_temp_c)} °C)"
+            )
+
     zero_hole_re = re.compile(r"xy_hole_compensation_mm\s*(?:=|==)\s*0(?:\.0)?\b")
-    nonzero_hole_re = re.compile(r"xy_hole_compensation_mm\s*(?:=|==)\s*(?!0(?:\.0)?\b)[0-9.]+")
     for label, txt in (
         ("AGENTS.md", agents_text),
         ("dfam-bambu-p2s/SKILL.md", dfam_text),
@@ -512,120 +748,14 @@ def _validate_calibration_consistency(
     ):
         if txt and not zero_hole_re.search(txt):
             errors.append(f"{label} must explicitly state xy_hole_compensation_mm = 0.0")
-        if txt and nonzero_hole_re.search(txt):
-            errors.append(f"{label} contradicts xy_hole_compensation_mm = 0.0")
 
-    # 2. Scoped core numeric thresholds in AGENTS.md and dfam-bambu-p2s/SKILL.md
-    dry_temp = cal.ams_pla_max_dry_temp_c
-    plate_x = cal.build_volume_mm[0]
-    safe_x, safe_y, safe_z = cal.safe_ams_envelope_mm
-    cutter_x, cutter_y = cal.cutter_exclusion_zone_mm
-    flush_pct = round(cal.ams_flush_warn_ratio * 100.0)
-    ef_mm = cal.elefant_foot_compensation_mm
-
-    safe_ams_re = re.compile(
-        rf"(?<![A-Za-z0-9_.-]){re.escape(_format_num(safe_x))}\s*[×x]\s*"
-        rf"{re.escape(_format_num(safe_y))}\s*[×x]\s*"
-        rf"{re.escape(_format_num(safe_z))}\s*mm(?![0-9])"
-    )
-
-    for label, txt in (("AGENTS.md", agents_text), ("dfam-bambu-p2s/SKILL.md", dfam_text)):
-        if not txt:
-            continue
-        dry_lines = _lines_matching(txt, _DRYING_CONTEXT_RE)
-        if not _contains_token_number(dry_lines, dry_temp, suffix_pattern=r"\s*°C"):
+    if dfam_text:
+        infill_lines = _lines_matching(dfam_text, _INFILL_CONTEXT_RE)
+        if cal.default_infill_pattern.lower() not in infill_lines.lower():
             errors.append(
-                f"{label} missing PLA drying interlock limit ({_format_num(dry_temp)} °C)"
+                f"dfam-bambu-p2s/SKILL.md must specify {cal.default_infill_pattern} infill default"
             )
 
-        vol_lines = _lines_matching(txt, _BUILD_VOLUME_CONTEXT_RE)
-        if not _contains_token_number(
-            vol_lines, plate_x, suffix_pattern=r"\s*(?:[×x]|\^3|³|mm)"
-        ):
-            errors.append(f"{label} missing P2S build volume dimension ({_format_num(plate_x)} mm)")
-
-        safe_ams_lines = _lines_matching(txt, _SAFE_AMS_CONTEXT_RE)
-        if not safe_ams_re.search(safe_ams_lines):
-            errors.append(
-                f"{label} missing safe AMS envelope "
-                f"({_format_num(safe_x)} × {_format_num(safe_y)} × {_format_num(safe_z)} mm)"
-            )
-
-        cutter_lines = _lines_matching(txt, _CUTTER_CONTEXT_RE)
-        cutter_re = re.compile(
-            rf"(?<![A-Za-z0-9_.-]){re.escape(_format_num(cutter_x))}\s*[×x]\s*"
-            rf"{re.escape(_format_num(cutter_y))}\s*mm(?![0-9])"
-        )
-        if not cutter_re.search(cutter_lines):
-            errors.append(
-                f"{label} missing cutter exclusion zone "
-                f"({_format_num(cutter_x)} × {_format_num(cutter_y)} mm)"
-            )
-
-        ef_clauses = _elephant_foot_clauses(txt)
-        if not _contains_token_number(ef_clauses, ef_mm, suffix_pattern=r"\s*mm"):
-            errors.append(
-                f"{label} missing elephant-foot compensation ({ef_mm:.2f} mm)"
-            )
-
-        wall_lines = _lines_matching(txt, _WALL_CONTEXT_RE)
-        if not _contains_token_number(wall_lines, WALL_HARD_FAIL_MM, suffix_pattern=r"\s*mm"):
-            errors.append(f"{label} missing thin-wall hard-fail threshold ({WALL_HARD_FAIL_MM} mm)")
-        if not _contains_token_number(wall_lines, WALL_WARN_MM, suffix_pattern=r"\s*mm"):
-            errors.append(f"{label} missing thin-wall warn threshold ({WALL_WARN_MM} mm)")
-
-        overhang_lines = _lines_matching(txt, _OVERHANG_CONTEXT_RE)
-        for mat_id in ("pla_basic", "petg_cf"):
-            mat = cal.materials.get(mat_id)
-            if mat is None:
-                continue
-            if not _contains_token_number(
-                wall_lines, mat.min_wall_target_mm, suffix_pattern=r"\s*mm"
-            ):
-                errors.append(
-                    f"{label} missing calibrated {mat_id} wall target "
-                    f"({_format_num(mat.min_wall_target_mm)} mm)"
-                )
-            if not _contains_token_number(
-                overhang_lines, mat.overhang_safe_deg, suffix_pattern=r"\s*(?:°|deg)"
-            ):
-                errors.append(
-                    f"{label} missing calibrated {mat_id} safe overhang angle "
-                    f"({_format_num(mat.overhang_safe_deg)}°)"
-                )
-            if not _contains_token_number(
-                overhang_lines, mat.overhang_warn_max_deg, suffix_pattern=r"\s*(?:°|deg)"
-            ):
-                errors.append(
-                    f"{label} missing calibrated {mat_id} max warn overhang angle "
-                    f"({_format_num(mat.overhang_warn_max_deg)}°)"
-                )
-
-        flush_lines = _lines_matching(txt, _FLUSH_CONTEXT_RE)
-        if not _contains_token_number(flush_lines, float(flush_pct), suffix_pattern=r"\s*%"):
-            errors.append(f"{label} missing AMS flush warning ratio ({flush_pct}%)")
-
-        infill_lines = _lines_matching(txt, _INFILL_CONTEXT_RE)
-        if "gyroid" not in infill_lines.lower():
-            errors.append(f"{label} must specify Gyroid infill default")
-
-        # Per-material clearances scoped strictly to clearance clauses for each material
-        for mat_id in ("pla_basic", "petg_cf"):
-            mat = cal.materials.get(mat_id)
-            if mat is None:
-                continue
-            mat_clauses = _material_clearance_clauses(txt, mat_id)
-            for fit_label, val in (
-                ("press", mat.clearances.press_mm),
-                ("snug", mat.clearances.snug_mm),
-                ("sliding", mat.clearances.sliding_mm),
-            ):
-                if not _contains_token_number(mat_clauses, val):
-                    errors.append(
-                        f"{label} missing calibrated {mat_id} {fit_label} clearance ({val:.2f} mm)"
-                    )
-
-    # 3. Organic skill EU legal rule (same-line ban check) & scoped flush warn consistency
     if organic_text:
         has_hunyuan_ban = any(
             "hunyuan3d" in line.lower() and _HUNYUAN_BAN_RE.search(line)
@@ -633,19 +763,23 @@ def _validate_calibration_consistency(
         )
         if not has_hunyuan_ban:
             errors.append("organic-and-hybrid-3d/SKILL.md must explicitly forbid Hunyuan3D in EU")
-        org_flush_lines = _lines_matching(organic_text, _FLUSH_CONTEXT_RE)
-        if not _contains_token_number(org_flush_lines, float(flush_pct), suffix_pattern=r"\s*%"):
-            errors.append(
-                f"organic-and-hybrid-3d/SKILL.md missing AMS flush warning threshold ({flush_pct}%)"
-            )
 
-    # 4. Zero agent self-approval rule in AGENTS.md
     if agents_text:
         for app_tool in ("app_start_print", "app_start_ams_drying"):
             if app_tool not in agents_text:
                 errors.append(
                     f"AGENTS.md must explicitly document human-only boundary for {app_tool}"
                 )
+
+    # 3. Non-contradiction check across AGENTS.md, all skills, and all references
+    prose_docs: list[tuple[str, str]] = [("AGENTS.md", agents_text)]
+    for sname, stext in sorted(skill_texts.items()):
+        prose_docs.append((f"{sname}/SKILL.md", stext))
+    for rlabel, rtext in sorted((reference_texts or {}).items()):
+        prose_docs.append((rlabel, rtext))
+
+    for label, txt in prose_docs:
+        _check_prose_non_contradiction(label, txt, cal, errors)
 
 
 def _validate_root_docs(
@@ -682,6 +816,11 @@ def _validate_root_docs(
                 "AGENTS.md must not link directly into references/ directories "
                 "(progressive disclosure violation)"
             )
+        if _HARDCODED_SKILL_PATH_RE.search(agents_text):
+            errors.append(
+                "AGENTS.md must route skills by portable kebab-case name, "
+                "not hardcoded '.agents/skills/<name>/SKILL.md' paths"
+            )
         for skill_name in EXPECTED_SKILLS:
             if skill_name not in agents_text:
                 errors.append(f"AGENTS.md missing routing pointer for skill {skill_name!r}")
@@ -717,13 +856,14 @@ def _validate_skills(
     root: Path,
     errors: list[str],
     line_counts: dict[str, int],
-) -> dict[str, str]:
-    """Validate ``.agents/skills/<name>/SKILL.md`` budgets, frontmatter, and zero-orphan refs."""
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Validate ``.agents/skills/<name>/SKILL.md`` budgets, frontmatter, and reference pointers."""
     skills_dir = root / ".agents" / "skills"
     skill_texts: dict[str, str] = {}
+    reference_texts: dict[str, str] = {}
     if not skills_dir.is_dir():
         errors.append("Missing .agents/skills directory")
-        return skill_texts
+        return skill_texts, reference_texts
 
     found_skill_dirs = sorted(
         d.name for d in skills_dir.iterdir() if d.is_dir() and not d.name.startswith(".")
@@ -769,6 +909,13 @@ def _validate_skills(
                 errors.append(
                     f".agents/skills/{skill_name}/SKILL.md requires non-empty 'description'"
                 )
+            else:
+                norm_desc = " ".join(desc.split())
+                if len(norm_desc) > SKILL_DESC_MAX_CHARS:
+                    errors.append(
+                        f".agents/skills/{skill_name}/SKILL.md description exceeds "
+                        f"{SKILL_DESC_MAX_CHARS}-char budget ({len(norm_desc)} chars)"
+                    )
 
         for linked_rel in _MD_REF_LINK_RE.findall(body):
             target_ref = (sdir / linked_rel).resolve()
@@ -779,27 +926,53 @@ def _validate_skills(
 
         refs_dir = sdir / "references"
         if refs_dir.is_dir():
+            top_body = "\n".join(body.splitlines()[:SKILL_REF_POINTER_MAX_BODY_LINE])
             for ref_file in sorted(refs_dir.rglob("*")):
                 if not ref_file.is_file() or ref_file.name in _IGNORED_MIRROR_NAMES:
                     continue
                 rel_ref = ref_file.relative_to(sdir).as_posix()
+                reference_texts[f"{skill_name}/{rel_ref}"] = ref_file.read_text(encoding="utf-8")
                 if rel_ref not in body:
                     errors.append(
                         f"Orphan reference file not linked from "
                         f".agents/skills/{skill_name}/SKILL.md: {rel_ref}"
                     )
+                elif rel_ref not in top_body:
+                    errors.append(
+                        f".agents/skills/{skill_name}/SKILL.md must place reference pointer "
+                        f"{rel_ref!r} within the top {SKILL_REF_POINTER_MAX_BODY_LINE} body lines"
+                    )
 
-    return skill_texts
+    return skill_texts, reference_texts
 
 
 def _validate_roles(root: Path, errors: list[str]) -> None:
-    """Validate the 4 canonical roles and clean-context read-only policy on critic-reviewer."""
+    """Validate the 4 canonical roles, least-privilege MCP allowlists, and critic isolation."""
     roles, role_errors = load_canonical_roles(root)
     errors.extend(role_errors)
     role_map = {r.name: r for r in roles}
     for expected_role in EXPECTED_ROLES:
         if expected_role not in role_map:
             errors.append(f"Missing required canonical role: .agents/roles/{expected_role}.toml")
+
+    for role in roles:
+        if _HARDCODED_SKILL_PATH_RE.search(role.instructions):
+            errors.append(
+                f".agents/roles/{role.name}.toml must reference skills by portable kebab-case "
+                "name, not hardcoded '.agents/skills/<name>/SKILL.md' paths"
+            )
+        all_tools = (*role.claude_tools, *role.antigravity_tools)
+        for tool in all_tools:
+            if any(marker in tool for marker in _HUMAN_ONLY_TOOL_MARKERS):
+                errors.append(
+                    f".agents/roles/{role.name}.toml must not allow human-only tool {tool!r}"
+                )
+        if not any(t.startswith(_MCP_TOOL_PREFIX) for t in role.claude_tools):
+            errors.append(
+                f".agents/roles/{role.name}.toml claude_tools must include least-privilege "
+                f"{_MCP_TOOL_PREFIX}* entries"
+            )
+
     critic = role_map.get("critic-reviewer")
     if critic is not None:
         if critic.access != "read-only":
@@ -808,6 +981,13 @@ def _validate_roles(root: Path, errors: list[str]) -> None:
             errors.append("critic-reviewer role must have fork_turns = 'none' (clean context)")
         if critic.antigravity_command_policy != "off":
             errors.append("critic-reviewer role must have antigravity_command_policy = 'off'")
+        for req_mcp in (
+            f"{_MCP_TOOL_PREFIX}get_iteration_evidence",
+            f"{_MCP_TOOL_PREFIX}log_critic_review",
+        ):
+            if req_mcp not in critic.claude_tools:
+                errors.append(f"critic-reviewer claude_tools missing required {req_mcp!r}")
+
     for ro_role in ("research-scout", "design-architect", "critic-reviewer"):
         role_obj = role_map.get(ro_role)
         if role_obj is not None and role_obj.access != "read-only":
@@ -822,7 +1002,7 @@ def run_instruction_qa(repo_root: Path | None = None) -> InstructionQAReport:
     line_counts: dict[str, int] = {}
 
     agents_text = _validate_root_docs(root, errors, line_counts)
-    skill_texts = _validate_skills(root, errors, line_counts)
+    skill_texts, reference_texts = _validate_skills(root, errors, line_counts)
     _validate_roles(root, errors)
     _validate_plugin_files(root, errors)
 
@@ -834,7 +1014,9 @@ def run_instruction_qa(repo_root: Path | None = None) -> InstructionQAReport:
                 f"Adapter parity drift: {drift} (run `make sync-adapters` to synchronize)"
             )
 
-    _validate_calibration_consistency(root, agents_text, skill_texts, errors)
+    _validate_calibration_consistency(
+        root, agents_text, skill_texts, errors, reference_texts=reference_texts
+    )
 
     return InstructionQAReport(
         ok=len(errors) == 0,
@@ -891,6 +1073,8 @@ __all__ = [
     "PLUGIN_MCP_SERVER_KEY",
     "PLUGIN_NAME",
     "ROOT_MCP_SERVER_KEY",
+    "SKILL_DESC_MAX_CHARS",
+    "SKILL_REF_POINTER_MAX_BODY_LINE",
     "CodexConfigSchema",
     "HookHandlerSchema",
     "HookMatcherGroupSchema",

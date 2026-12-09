@@ -16,7 +16,7 @@ import {
   normalThreeToCad,
   threeToCadMm,
 } from "../../lib/coords";
-import { FILAMENT_PRESETS, getCarbonFiberRoughnessTexture } from "../../lib/materials";
+import { getCarbonFiberRoughnessTexture, resolveFilamentPreset } from "../../lib/materials";
 import { buildBrepFaceHighlightGeometry } from "../../lib/modelLoader";
 import { createOverhangShaderMaterial } from "./OverhangMaterial";
 import { SectionCap } from "./SectionCap";
@@ -65,7 +65,10 @@ export function ModelMesh({
   interactive = true,
 }: ModelMeshProps) {
   const meshRef = useRef<THREE.Mesh>(null);
-  const preset = FILAMENT_PRESETS[filamentPreset];
+  const preset = useMemo(
+    () => resolveFilamentPreset(filamentPreset, calibration),
+    [filamentPreset, calibration]
+  );
 
   const clippingPlanes = useMemo(
     () => (clippingPlane ? [clippingPlane] : []),

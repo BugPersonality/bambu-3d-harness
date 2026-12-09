@@ -16,7 +16,6 @@ import type {
   ScalePropId,
   SectionAxis,
 } from "../../types/studio";
-import { FILAMENT_PRESET_LIST } from "../../lib/materials";
 import { useStudio } from "../../state/StudioContext";
 
 export function ViewportToolbar() {
@@ -24,6 +23,10 @@ export function ViewportToolbar() {
     model,
     hasPrevIteration,
     hasGcode,
+    viewAssets,
+    activeViewAsset,
+    filamentPresets,
+    activeFilamentSpec,
     viewport,
     dispatch,
     exportUsdz,
@@ -36,7 +39,6 @@ export function ViewportToolbar() {
     scaleProp,
     showOverhang,
     showEdges,
-    filamentPreset,
     section,
     caliper,
     pinMode,
@@ -176,6 +178,36 @@ export function ViewportToolbar() {
           </button>
         </div>
 
+        {/* Multi-Plate / Assembly View Switcher (hidden on uncluttered single-plate iterations) */}
+        {viewMode === "inspect" && viewAssets.length > 1 && (
+          <div
+            role="group"
+            aria-label="Assembly and plate views"
+            data-testid="view-asset-switcher"
+            className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1"
+          >
+            {viewAssets.map((asset) => {
+              const isActive = activeViewAsset?.id === asset.id;
+              return (
+                <button
+                  key={asset.id}
+                  type="button"
+                  aria-pressed={isActive}
+                  data-testid={`view-asset-${asset.id}`}
+                  onClick={() => dispatch({ type: "SET_VIEW_ASSET", assetId: asset.id })}
+                  className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
+                    isActive
+                      ? "bg-emerald-500/25 text-emerald-200"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {asset.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Plate Toggle */}
         <button
           type="button"
@@ -212,7 +244,7 @@ export function ViewportToolbar() {
         {viewMode !== "gcode" && (
           <select
             aria-label="Filament spool preview"
-            value={filamentPreset}
+            value={activeFilamentSpec.id}
             onChange={(e) =>
               dispatch({
                 type: "SET_FILAMENT_PRESET",
@@ -221,7 +253,7 @@ export function ViewportToolbar() {
             }
             className="rounded-lg bg-slate-900 border border-slate-700/80 px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-sky-500"
           >
-            {FILAMENT_PRESET_LIST.map((p) => (
+            {filamentPresets.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.shortLabel}
               </option>

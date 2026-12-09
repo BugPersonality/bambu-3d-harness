@@ -11,6 +11,7 @@ read environment variables at import time) so unit tests can directly exercise
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import runpy
@@ -241,6 +242,49 @@ def _is_mesh_candidate(val: Any) -> bool:
     return False
 
 
+def _invoke_builder_fn(fn: Callable[..., Any], *, material: str) -> Any:
+    """Invoke a CAD builder function, passing ``material`` only if accepted by its signature.
+
+    Uses :func:`inspect.signature` instead of swallowing ``TypeError`` so genuine
+    ``TypeError`` bugs inside user CAD scripts propagate with full tracebacks.
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn()
+
+    params = sig.parameters
+    accepts_material = (
+        "material" in params
+        and params["material"].kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if accepts_material:
+        return fn(material=material)
+    return fn()
+
+
+def _artifact_fingerprints(iter_dir: Path) -> dict[str, tuple[int, int, int]]:
+    """Capture ``(mtime_ns, size, inode)`` for CAD output files before running user code."""
+    from harness.config import IterationFiles
+
+    fps: dict[str, tuple[int, int, int]] = {}
+    for fname in (
+        IterationFiles.MODEL_3MF,
+        IterationFiles.PREVIEW_GLB,
+        IterationFiles.MODEL_STEP,
+        IterationFiles.MODEL_STL,
+    ):
+        cand = iter_dir / fname
+        if cand.is_file() and not cand.is_symlink():
+            st = cand.stat()
+            fps[fname] = (st.st_mtime_ns, st.st_size, st.st_ino)
+    return fps
+
+
 def run_worker() -> int:
     """Execute ``HARNESS_MODEL_PY`` inside the runtime sandbox and export CAD/mesh artifacts."""
     global _ALLOWED_ROOTS
@@ -278,22 +322,33 @@ def run_worker() -> int:
     os.open = _guarded_os_open
     sys.addaudithook(_cad_audit_hook)
 
+    before_fps = _artifact_fingerprints(iter_dir)
     ns = runpy.run_path(str(model_py), run_name="__main__")
+    after_fps = _artifact_fingerprints(iter_dir)
 
-    has_3mf = (iter_dir / IterationFiles.MODEL_3MF).is_file()
-    has_glb = (iter_dir / IterationFiles.PREVIEW_GLB).is_file()
-    has_step = (iter_dir / IterationFiles.MODEL_STEP).is_file()
-    has_stl = (iter_dir / IterationFiles.MODEL_STL).is_file()
+    def _freshly_written(fname: str) -> bool:
+        return fname in after_fps and after_fps[fname] != before_fps.get(fname)
 
-    if not (has_3mf and has_glb and (has_step or has_stl)):
+    self_exported_freshly = (
+        _freshly_written(IterationFiles.MODEL_3MF)
+        and _freshly_written(IterationFiles.PREVIEW_GLB)
+        and (
+            _freshly_written(IterationFiles.MODEL_STEP)
+            or _freshly_written(IterationFiles.MODEL_STL)
+        )
+    )
+
+    if not self_exported_freshly:
         candidate: Any = None
         for fn_name in ("build_part", "build", "create_part"):
             fn = ns.get(fn_name)
             if callable(fn):
-                try:
-                    candidate = fn(material=material)
-                except TypeError:
-                    candidate = fn()
+                candidate = _invoke_builder_fn(fn, material=material)
+                if candidate is None:
+                    raise RuntimeError(
+                        f"{fn_name}() returned None; expected a build123d shape or "
+                        "manifold3d.Manifold / trimesh.Trimesh"
+                    )
                 break
         if candidate is None:
             for var_name in ("PART", "RESULT", "MODEL", "part", "result", "model"):
@@ -360,6 +415,7 @@ __all__ = [
     "_MUTATING_FS_EVENTS",
     "_WRITE_FLAGS",
     "_cad_audit_hook",
+    "_invoke_builder_fn",
     "_path_is_allowed_write",
     "make_cad_audit_hook",
     "run_worker",

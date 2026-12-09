@@ -20,6 +20,7 @@ import io
 import json
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +50,8 @@ def run_topopt_job(
     mode: Literal["preview", "solve"],
     repo_root: Path | None = None,
     export_iteration_artifacts: bool = False,
+    keep_in_mesh_paths: Sequence[Path] = (),
+    keep_out_mesh_paths: Sequence[Path] = (),
     non_design_step_path: Path | None = None,
 ) -> TopOptReport:
     """Execute ``preview`` or ``solve`` topology optimization and persist canonical artifacts."""
@@ -116,7 +119,7 @@ def run_topopt_job(
     # 3. Full solve mode: SIMP + Langelaar + SA-AMG + postprocess
     import numpy as np
 
-    from harness.topopt.postprocess import postprocess_topopt_result
+    from harness.topopt.postprocess import load_mesh_or_step_trimesh, postprocess_topopt_result
     from harness.topopt.solver import solve_topology_optimization
 
     solver_out = solve_topology_optimization(spec, profile=cal_profile)
@@ -140,12 +143,17 @@ def run_topopt_job(
     artifacts[TOPOPT_DENSITY_NPZ] = TOPOPT_DENSITY_NPZ
     digests[TOPOPT_DENSITY_NPZ] = sha256_file(npz_path)
 
+    keep_in_loaded = [load_mesh_or_step_trimesh(p) for p in keep_in_mesh_paths]
+    keep_out_loaded = [load_mesh_or_step_trimesh(p) for p in keep_out_mesh_paths]
+
     # Extract watertight mesh & optional full iteration artifacts
     post_res = postprocess_topopt_result(
         solver_out.xi,
         spec,
         grid,
         out_dir,
+        keep_in_meshes=keep_in_loaded,
+        keep_out_meshes=keep_out_loaded,
         seat_on_bed=True,
         export_iteration_artifacts=export_iteration_artifacts,
         profile=cal_profile,
@@ -165,6 +173,11 @@ def run_topopt_job(
         if me.non_design_step_path is not None and me.non_design_step_sha256 is not None:
             artifacts[me.non_design_step_path.name] = me.non_design_step_path.name
             digests[me.non_design_step_path.name] = me.non_design_step_sha256
+    elif non_design_step_path is not None:
+        nd_step_file = out_dir / "non_design.step"
+        if nd_step_file.is_file():
+            artifacts[nd_step_file.name] = nd_step_file.name
+            digests[nd_step_file.name] = sha256_file(nd_step_file)
 
     elapsed_total = round(time.perf_counter() - t_total_start, 3)
     final_metrics = solver_out.metrics.model_copy(
@@ -213,6 +226,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=("preview", "solve"), required=True)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--export-iteration-artifacts", action="store_true", default=False)
+    parser.add_argument(
+        "--keep-in-mesh",
+        action="append",
+        type=Path,
+        default=[],
+        help="Mesh/STEP file to boolean-union with the organic TopOpt solid (repeatable).",
+    )
+    parser.add_argument(
+        "--keep-out-mesh",
+        action="append",
+        type=Path,
+        default=[],
+        help="Mesh/STEP file to boolean-subtract from the organic TopOpt solid (repeatable).",
+    )
     parser.add_argument("--non-design-step", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -225,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
             mode=args.mode,
             repo_root=args.repo_root.resolve() if args.repo_root is not None else None,
             export_iteration_artifacts=bool(args.export_iteration_artifacts),
+            keep_in_mesh_paths=[p.resolve() for p in args.keep_in_mesh],
+            keep_out_mesh_paths=[p.resolve() for p in args.keep_out_mesh],
             non_design_step_path=(
                 args.non_design_step.resolve() if args.non_design_step is not None else None
             ),

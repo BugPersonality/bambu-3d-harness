@@ -8,16 +8,18 @@ Executes preview/solve jobs inside the bounded isolated subprocess
 
 from __future__ import annotations
 
+import copy
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Final, Literal
 
 from mcp import types
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from harness.asset_server import AssetSecurityError
 from harness.cad_lib.profiles import load_calibration_profile
@@ -60,6 +62,81 @@ _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
     IterationFiles.PREVIEW_GLB,
     "non_design.step",
 )
+TOPOPT_MAX_TIMEOUT_S: Final[int] = 600
+TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 300
+
+
+def _resolve_topopt_input_file(
+    raw_path: str,
+    *,
+    proj_dir: Path,
+    repo_root: Path,
+    iter_dir: Path | None = None,
+) -> Path:
+    """Resolve an input mesh/STEP file safely within ``repo_root`` (fail-closed)."""
+    cleaned = raw_path.strip()
+    if not cleaned:
+        raise ValueError("Input mesh/STEP path must not be empty")
+    cand_in = Path(cleaned)
+    root_resolved = repo_root.resolve()
+
+    if cand_in.is_absolute():
+        candidates = [cand_in]
+    else:
+        candidates = []
+        if iter_dir is not None:
+            candidates.append(iter_dir / cand_in)
+        candidates.append(proj_dir / cand_in)
+        candidates.append(root_resolved / cand_in)
+
+    for cand in candidates:
+        resolved = cand.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"TopOpt input path {raw_path!r} escapes repository root {root_resolved}"
+            )
+        if resolved.is_file():
+            return resolved
+
+    # Validate containment of the primary candidate before reporting missing file
+    primary = candidates[0].resolve()
+    if not primary.is_relative_to(root_resolved):
+        raise ValueError(
+            f"TopOpt input path {raw_path!r} escapes repository root {root_resolved}"
+        )
+    raise FileNotFoundError(f"TopOpt input mesh/STEP file not found: {raw_path!r}")
+
+
+def _resolve_spec_mesh_regions(
+    spec_payload: dict[str, Any],
+    *,
+    proj_dir: Path,
+    repo_root: Path,
+    iter_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve any relative ``MeshRegion.mesh_path`` values inside ``spec_payload`` safely."""
+    resolved_payload = copy.deepcopy(spec_payload)
+    for list_key in ("fixed_regions", "load_cases", "passive_solid", "passive_void"):
+        entries = resolved_payload.get(list_key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            region = entry.get("region")
+            if (
+                isinstance(region, dict)
+                and region.get("kind") == "mesh"
+                and isinstance(region.get("mesh_path"), str)
+            ):
+                resolved_file = _resolve_topopt_input_file(
+                    region["mesh_path"],
+                    proj_dir=proj_dir,
+                    repo_root=repo_root,
+                    iter_dir=iter_dir,
+                )
+                region["mesh_path"] = str(resolved_file)
+    return resolved_payload
 
 
 def _rollback_fresh_iteration(proj_dir: Path, ver: str, iter_dir: Path) -> None:
@@ -105,10 +182,13 @@ def _run_topopt_worker_subprocess(
     out_dir: Path,
     mode: Literal["preview", "solve"],
     export_iteration_artifacts: bool,
+    keep_in_mesh_paths: Sequence[Path] = (),
+    keep_out_mesh_paths: Sequence[Path] = (),
+    non_design_step_path: Path | None = None,
     timeout_s: int,
 ) -> tuple[bool, int, str, str, bool, str | None, dict[str, Any]]:
     """Run ``python -B -m harness.topopt.worker`` in an isolated subprocess."""
-    clamped_timeout = max(10, min(int(timeout_s), 300))
+    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
     env = dict(os.environ)
     src_dir = get_harness_package_src_dir()
     pythonpath_parts = [str(src_dir)]
@@ -135,6 +215,12 @@ def _run_topopt_worker_subprocess(
     ]
     if export_iteration_artifacts:
         cmd.append("--export-iteration-artifacts")
+    for mesh_path in keep_in_mesh_paths:
+        cmd.extend(["--keep-in-mesh", str(mesh_path)])
+    for mesh_path in keep_out_mesh_paths:
+        cmd.extend(["--keep-out-mesh", str(mesh_path)])
+    if non_design_step_path is not None:
+        cmd.extend(["--non-design-step", str(non_design_step_path)])
 
     try:
         proc = subprocess.run(
@@ -170,17 +256,34 @@ def handle_run_topology_optimization(
     project_id: str,
     spec: dict[str, Any],
     mode: Literal["preview", "solve"] = "preview",
+    preview_approved: bool = False,
     iteration: str | None = None,
     material: str | None = None,
     summary: str = "",
     export_iteration_artifacts: bool = False,
-    timeout_s: int = 180,
+    keep_in_meshes: list[str] | None = None,
+    keep_out_meshes: list[str] | None = None,
+    non_design_step_path: str | None = None,
+    timeout_s: int = TOPOPT_DEFAULT_TIMEOUT_S,
 ) -> types.CallToolResult:
-    """Validate spec, enforce lock_guard, and run TopOpt preview or solve in ``iterations/vNNN``."""
+    """Validate spec, enforce Stage 1 preview gate & lock_guard, and run TopOpt in ``vNNN``."""
     if mode not in {"preview", "solve"}:
         return error_result(
             f"Invalid mode {mode!r}; expected 'preview' or 'solve'.",
             error_code="invalid_mode",
+        )
+    if mode == "solve" and not preview_approved:
+        return error_result(
+            "Stage 1 BC preview confirmation required before running mode='solve'. "
+            "Run run_topology_optimization(..., mode='preview') first to generate bc_preview.png, "
+            "open 3D Studio so the user visually confirms supports, loads, keep-in/keep-out "
+            "regions, and build direction, then re-run with mode='solve' and "
+            "preview_approved=True.",
+            error_code="preview_approval_required",
+            details={
+                "required_stage": "preview",
+                "required_flag": "preview_approved=True",
+            },
         )
     if not isinstance(spec, dict):
         return error_result(
@@ -193,8 +296,56 @@ def handle_run_topology_optimization(
     except (AssetSecurityError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="project_not_found")
 
-    # Step 1: Validate TopOptSpec & grid strictly BEFORE allocating any iteration
-    spec_payload = dict(spec)
+    existing_iter_dir: Path | None = None
+    if iteration is not None and iteration.strip():
+        try:
+            cand_iter = get_iteration_dir(proj_dir, iteration.strip())
+            if cand_iter.is_dir():
+                existing_iter_dir = cand_iter
+        except ProjectError:
+            existing_iter_dir = None
+
+    # Step 1: Resolve hybrid mesh/STEP paths & validate TopOptSpec strictly BEFORE allocation
+    resolved_keep_in: list[Path] = []
+    resolved_keep_out: list[Path] = []
+    resolved_nd_step: Path | None = None
+    try:
+        spec_payload = _resolve_spec_mesh_regions(
+            dict(spec),
+            proj_dir=proj_dir,
+            repo_root=server.repo_root,
+            iter_dir=existing_iter_dir,
+        )
+        for p_str in keep_in_meshes or ():
+            resolved_keep_in.append(
+                _resolve_topopt_input_file(
+                    p_str,
+                    proj_dir=proj_dir,
+                    repo_root=server.repo_root,
+                    iter_dir=existing_iter_dir,
+                )
+            )
+        for p_str in keep_out_meshes or ():
+            resolved_keep_out.append(
+                _resolve_topopt_input_file(
+                    p_str,
+                    proj_dir=proj_dir,
+                    repo_root=server.repo_root,
+                    iter_dir=existing_iter_dir,
+                )
+            )
+        if non_design_step_path is not None and non_design_step_path.strip():
+            resolved_nd_step = _resolve_topopt_input_file(
+                non_design_step_path,
+                proj_dir=proj_dir,
+                repo_root=server.repo_root,
+                iter_dir=existing_iter_dir,
+            )
+    except FileNotFoundError as exc:
+        return error_result(str(exc), error_code="topopt_input_not_found")
+    except ValueError as exc:
+        return error_result(str(exc), error_code="invalid_topopt_input_path")
+
     if material is not None and material.strip():
         spec_payload["material_id"] = material.strip()
 
@@ -220,6 +371,8 @@ def handle_run_topology_optimization(
         target_outputs.extend(_TOPOPT_SOLVE_OUTPUTS)
         if export_iteration_artifacts:
             target_outputs.extend(_TOPOPT_EXPORT_OUTPUTS)
+        elif resolved_nd_step is not None:
+            target_outputs.append("non_design.step")
 
     # Step 2: Check LOCKED status or allocate fresh unlocked iteration
     allocated_fresh = False
@@ -262,7 +415,7 @@ def handle_run_topology_optimization(
         return error_result(str(exc), error_code="topopt_prepare_failed")
 
     # Step 3: Execute isolated worker into temporary staging dir (keeps proj_dir responsive)
-    clamped_timeout = max(10, min(int(timeout_s), 300))
+    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
     staged_files: dict[str, bytes] = {}
     parsed_report: TopOptReport | None = None
 
@@ -277,6 +430,9 @@ def handle_run_topology_optimization(
             out_dir=stage_dir,
             mode=mode,
             export_iteration_artifacts=export_iteration_artifacts,
+            keep_in_mesh_paths=resolved_keep_in,
+            keep_out_mesh_paths=resolved_keep_out,
+            non_design_step_path=resolved_nd_step,
             timeout_s=clamped_timeout,
         )
 
@@ -443,7 +599,8 @@ def handle_run_topology_optimization(
             f"Generated TopOpt BC preview for {proj_dir.name}/{ver} "
             f"({parsed_report.grid.nx}x{parsed_report.grid.ny}x{parsed_report.grid.nz} voxels, "
             f"est. solve ~{parsed_report.estimated_solve_s:.1f} s). "
-            "Open 3D Studio to confirm supports and loads before running mode='solve'."
+            "Open 3D Studio to confirm supports and loads before running mode='solve' "
+            "with preview_approved=True."
         )
     else:
         m = parsed_report.metrics
@@ -469,35 +626,94 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
         name="run_topology_optimization",
         title="Run 3D Topology Optimization",
         description=(
-            "Run FDM-aware 3D topology optimization (Track C optional sub-flow) in an unlocked "
-            "iteration. Use mode='preview' first to generate bc_preview.png for user confirmation "
-            "of supports/loads before running mode='solve'."
+            "Run FDM-aware 3D topology optimization (Track C sub-flow) in an unlocked iteration. "
+            "Stage 1 (mode='preview') renders bc_preview.png for user confirmation in 3D Studio. "
+            "Stage 2 (mode='solve') requires preview_approved=True and optionally boolean-merges "
+            "CAD keep_in_meshes / keep_out_meshes and archives non_design_step_path."
         ),
     )
     def run_topology_optimization(
-        project_id: str,
-        spec: dict[str, Any],
-        mode: Literal["preview", "solve"] = "preview",
-        iteration: str | None = None,
-        material: str | None = None,
-        summary: str = "",
-        export_iteration_artifacts: bool = False,
-        timeout_s: int = 180,
+        project_id: Annotated[str, Field(description="Project slug (YYYY-MM-DD-<slug>).")],
+        spec: Annotated[
+            dict[str, Any],
+            Field(
+                description=(
+                    "TopOptSpec JSON object (domain_mm, fixed_regions, load_cases, optional "
+                    "passive_solid/passive_void with box/cylinder/mesh regions, symmetry_x/y)."
+                )
+            ),
+        ],
+        mode: Annotated[
+            Literal["preview", "solve"],
+            Field(description="Stage 1 'preview' (bc_preview.png) or Stage 2 'solve' (full FEM)."),
+        ] = "preview",
+        preview_approved: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Mechanical Stage 1 gate: must be True when mode='solve' after the user "
+                    "visually confirms bc_preview.png in 3D Studio."
+                )
+            ),
+        ] = False,
+        iteration: Annotated[
+            str | None,
+            Field(description="Existing unlocked vNNN to update, or omit to allocate next vNNN."),
+        ] = None,
+        material: Annotated[
+            str | None,
+            Field(description="Optional material override ('pla_basic' or 'petg_cf')."),
+        ] = None,
+        summary: Annotated[str, Field(description="Short iteration summary.")] = "",
+        export_iteration_artifacts: Annotated[
+            bool,
+            Field(description="Also export canonical model.stl, model.3mf, and preview.glb."),
+        ] = False,
+        keep_in_meshes: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional project/repo mesh or STEP paths to boolean-union onto organic STL."
+                )
+            ),
+        ] = None,
+        keep_out_meshes: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional project/repo mesh or STEP paths to boolean-subtract from organic STL."
+                )
+            ),
+        ] = None,
+        non_design_step_path: Annotated[
+            str | None,
+            Field(description="Optional archival build123d STEP file copied to non_design.step."),
+        ] = None,
+        timeout_s: Annotated[
+            int,
+            Field(description="Worker timeout in seconds (clamped to 10..600 s)."),
+        ] = TOPOPT_DEFAULT_TIMEOUT_S,
     ) -> types.CallToolResult:
         return handle_run_topology_optimization(
             mcp,
             project_id=project_id,
             spec=spec,
             mode=mode,
+            preview_approved=preview_approved,
             iteration=iteration,
             material=material,
             summary=summary,
             export_iteration_artifacts=export_iteration_artifacts,
+            keep_in_meshes=keep_in_meshes,
+            keep_out_meshes=keep_out_meshes,
+            non_design_step_path=non_design_step_path,
             timeout_s=timeout_s,
         )
 
 
 __all__ = [
+    "TOPOPT_DEFAULT_TIMEOUT_S",
+    "TOPOPT_MAX_TIMEOUT_S",
     "handle_run_topology_optimization",
     "register_topopt_tools",
     "tool_run_topology_optimization",

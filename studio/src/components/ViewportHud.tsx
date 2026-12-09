@@ -1,6 +1,5 @@
 import { AlertTriangle } from "lucide-react";
 import { resolveOverhangThresholdsDeg } from "../lib/coords";
-import { FILAMENT_PRESETS } from "../lib/materials";
 import { useStudio } from "../state/StudioContext";
 
 /**
@@ -8,15 +7,14 @@ import { useStudio } from "../state/StudioContext";
  * rendered over the primary 3D inspect viewport.
  */
 export function ViewportHud() {
-  const { payload, model, modelError, viewport } = useStudio();
-  const { viewMode, hoveredFace, selectedFace, showOverhang, filamentPreset } = viewport;
+  const { payload, model, modelError, activeFilamentSpec, viewport } = useStudio();
+  const { viewMode, hoveredFace, selectedFace, showOverhang } = viewport;
 
   if (viewMode !== "inspect") return null;
 
   const activeFaceInfo = selectedFace ?? hoveredFace;
-  const activePresetSpec = FILAMENT_PRESETS[filamentPreset];
   const overhangDeg = resolveOverhangThresholdsDeg(
-    activePresetSpec.materialId,
+    activeFilamentSpec.materialId,
     payload?.calibration
   );
 

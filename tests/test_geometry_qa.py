@@ -1,0 +1,500 @@
+"""Tests for Tier 1 deterministic geometry & FDM QA (Suites 2-6 + overhang/repair/perf)."""
+
+from __future__ import annotations
+
+import math
+import time
+from pathlib import Path
+
+import build123d as bd
+import numpy as np
+import pytest
+import trimesh
+from PIL import Image
+
+from harness.cad_lib import (
+    build_p2s_calibration_coupon,
+    cantilever_snap_fit,
+    export_iteration_artifacts,
+)
+from harness.contracts import GeometryQAReport, Severity
+from harness.validators import run_geometry_qa
+
+
+def _export_stl(shape: bd.Shape, path: Path) -> Path:
+    bd.export_stl(shape, str(path), tolerance=0.015, angular_tolerance=0.05)
+    return path
+
+
+def test_clean_box_passes_with_zero_corner_false_positives(tmp_path: Path) -> None:
+    """Plain 40x40x20 mm solid box passes with status='pass' and zero corner false positives."""
+    box = bd.Box(40.0, 40.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res = export_iteration_artifacts(box, tmp_path, material="pla_basic")
+    qa = run_geometry_qa(res.threemf_path, step_path=res.step_path, material="pla_basic")
+
+    assert qa.ok is True
+    assert qa.status == "pass"
+    assert qa.brep_valid is True
+    assert qa.is_manifold is True
+    assert qa.is_watertight is True
+    assert qa.walls is not None
+    assert qa.walls.hard_fail_count == 0
+    assert qa.walls.warn_count == 0
+    assert qa.walls.below_target_count == 0
+    assert qa.floating_islands == []
+    assert qa.overhangs is not None
+    assert qa.overhangs.max_overhang_angle_deg == pytest.approx(0.0, abs=0.1)
+    assert qa.stability is not None
+    assert qa.stability.com_inside_support_hull is True
+    assert qa.stability.auto_brim_recommended is False
+
+
+def test_thin_wall_0_3mm_hard_fails_and_0_6mm_warns(tmp_path: Path) -> None:
+    """Suite 2: 0.3 mm wall fails (< 0.45 mm), 0.6 mm wall warns (< 0.84 mm)."""
+    with bd.BuildPart() as bp_fail:
+        bd.Box(25.0, 25.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Box(0.30, 12.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_fail = _export_stl(bp_fail.part, tmp_path / "thin_03.stl")
+    qa_fail = run_geometry_qa(stl_fail, material="pla_basic", render_footprint=False)
+
+    assert qa_fail.ok is False
+    assert qa_fail.status == "fail"
+    assert qa_fail.walls is not None
+    assert qa_fail.walls.hard_fail_count > 0
+    assert qa_fail.walls.min_detected_mm is not None
+    assert qa_fail.walls.min_detected_mm < 0.45
+    assert any(
+        f.code == "THIN_WALL_HARD_FAIL" and f.severity is Severity.FAIL for f in qa_fail.findings
+    )
+
+    with bd.BuildPart() as bp_warn:
+        bd.Box(25.0, 25.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Box(0.60, 12.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_warn = _export_stl(bp_warn.part, tmp_path / "thin_06.stl")
+    qa_warn = run_geometry_qa(stl_warn, material="pla_basic", render_footprint=False)
+
+    assert qa_warn.ok is True
+    assert qa_warn.status == "warn"
+    assert qa_warn.walls is not None
+    assert qa_warn.walls.hard_fail_count == 0
+    assert qa_warn.walls.warn_count > 0
+    assert qa_warn.walls.min_detected_mm is not None
+    assert 0.45 <= qa_warn.walls.min_detected_mm <= 0.84
+
+    # Nit 8: Standalone Ø 0.30 mm pin (area=0.0707 mm^2 < 0.10) still triggers hard fail
+    with bd.BuildPart() as bp_pin:
+        bd.Box(20.0, 20.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Cylinder(
+                radius=0.15, height=5.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+            )
+    qa_pin = run_geometry_qa(
+        _export_stl(bp_pin.part, tmp_path / "pin_03.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert qa_pin.ok is False
+    assert qa_pin.walls is not None and qa_pin.walls.hard_fail_count > 0
+
+    # Nit 11: 1.0 mm wall in PLA (between 0.84 warn and 1.2 target) emits INFO advisory, stays pass
+    with bd.BuildPart() as bp_target:
+        bd.Box(25.0, 25.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Box(1.0, 12.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    qa_target = run_geometry_qa(
+        _export_stl(bp_target.part, tmp_path / "wall_10.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert qa_target.ok is True
+    assert qa_target.status == "pass"
+    assert any(
+        f.code == "THIN_WALL_BELOW_TARGET" and f.severity is Severity.INFO
+        for f in qa_target.findings
+    )
+
+
+def test_floating_island_exact_xyz_detection(tmp_path: Path) -> None:
+    """Suite 3: Floating cube and downward-hanging inverted-L hook report exact (x, y, z)."""
+    # 3A: Base plate + floating cube starting at (14, -6, 10)
+    base = bd.Box(40.0, 40.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    floater = bd.Pos(14.0, -6.0, 10.0) * bd.Box(
+        8.0, 8.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    comp = bd.Compound(children=[base, floater])
+    stl_float = _export_stl(comp, tmp_path / "floating_cube.stl")
+    qa_float = run_geometry_qa(stl_float, material="pla_basic", render_footprint=False)
+
+    assert qa_float.ok is False
+    assert qa_float.status == "fail"
+    assert len(qa_float.floating_islands) == 1
+    island = qa_float.floating_islands[0]
+    assert island.centroid_cad_mm[0] == pytest.approx(14.0, abs=0.5)
+    assert island.centroid_cad_mm[1] == pytest.approx(-6.0, abs=0.5)
+    assert island.layer_z_mm == pytest.approx(10.0, abs=0.5)
+    assert any(f.code == "FLOATING_ISLAND" for f in qa_float.findings)
+
+    # 3B: Single connected inverted-Г hook with downward-hanging tip at (18, 0, 8)
+    with bd.BuildPart() as bp_hook:
+        # Wide stable base + vertical stem + top arm + downward hanging prong at X=18, Z=8..16
+        bd.Box(30.0, 20.0, 3.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((-6.0, 0.0, 3.0)):
+            bd.Box(8.0, 8.0, 17.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((6.0, 0.0, 16.0)):
+            bd.Box(32.0, 8.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((18.0, 0.0, 8.0)):
+            bd.Box(6.0, 8.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_hook = _export_stl(bp_hook.part, tmp_path / "inverted_g_hook.stl")
+    qa_hook = run_geometry_qa(stl_hook, material="pla_basic", render_footprint=False)
+
+    assert qa_hook.ok is False
+    assert qa_hook.status == "fail"
+    assert len(qa_hook.floating_islands) >= 1
+    hook_island = qa_hook.floating_islands[0]
+    assert hook_island.centroid_cad_mm[0] == pytest.approx(18.0, abs=0.6)
+    assert hook_island.centroid_cad_mm[1] == pytest.approx(0.0, abs=0.6)
+    assert hook_island.layer_z_mm == pytest.approx(8.0, abs=0.5)
+
+
+def test_cantilever_and_bridge_span_detection(tmp_path: Path) -> None:
+    """Detects unsupported horizontal cantilevers (> 3 mm) and bridge spans (> 25 mm)."""
+    # Pure inverted-Г cantilever extending 16 mm past vertical stem
+    with bd.BuildPart() as bp_cant:
+        bd.Box(40.0, 24.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((-10.0, 0.0, 4.0)):
+            bd.Box(10.0, 12.0, 12.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 12.0)):
+            bd.Box(30.0, 12.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_cant = _export_stl(bp_cant.part, tmp_path / "cantilever.stl")
+    qa_cant = run_geometry_qa(stl_cant, material="pla_basic", render_footprint=False)
+    assert qa_cant.max_cantilever_mm >= 14.0
+    assert any(f.code == "CANTILEVER_WARN" for f in qa_cant.findings)
+    assert qa_cant.overhangs is not None
+    assert qa_cant.overhangs.max_overhang_angle_deg == pytest.approx(90.0, abs=0.5)
+
+    # Two pillars 30 mm apart connected by a flat bridge roof at Z = 10..14
+    with bd.BuildPart() as bp_bridge:
+        with bd.Locations((-19.0, 0.0, 0.0)):
+            bd.Box(8.0, 16.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((19.0, 0.0, 0.0)):
+            bd.Box(8.0, 16.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 10.0)):
+            bd.Box(46.0, 16.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_bridge = _export_stl(bp_bridge.part, tmp_path / "bridge_30mm.stl")
+    qa_bridge = run_geometry_qa(stl_bridge, material="pla_basic", render_footprint=False)
+    assert qa_bridge.max_bridge_span_mm == pytest.approx(30.0, abs=2.0)
+    assert any(f.code == "BRIDGE_SPAN_WARN" for f in qa_bridge.findings)
+
+    # Warning 5: Hollow 50x50x15 mm box (5 mm walls, 40x40 mm enclosed flat roof cavity at Z=10)
+    with bd.BuildPart() as bp_hollow:
+        bd.Box(50.0, 50.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 0.0)):
+            bd.Box(
+                40.0,
+                40.0,
+                10.0,
+                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                mode=bd.Mode.SUBTRACT,
+            )
+    stl_hollow = _export_stl(bp_hollow.part, tmp_path / "hollow_roof.stl")
+    qa_hollow = run_geometry_qa(stl_hollow, material="pla_basic", render_footprint=False)
+    assert qa_hollow.max_bridge_span_mm == pytest.approx(40.0, abs=1.5)
+    assert any(f.code == "BRIDGE_SPAN_WARN" for f in qa_hollow.findings)
+
+
+def test_unstable_part_com_outside_support_hull_fails_without_inf_nan(tmp_path: Path) -> None:
+    """Suite 4: CoM outside bed hull fails with ``height_to_radius_ratio=None`` (no inf/nan)."""
+    # Narrow 6x10 mm foot at X=-25.. -19, heavy 50x20x20 mm top mass shifted to X=+15
+    with bd.BuildPart() as bp:
+        with bd.Locations((-22.0, 0.0, 0.0)):
+            bd.Box(6.0, 10.0, 12.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((5.0, 0.0, 12.0)):
+            bd.Box(60.0, 20.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    stl_tip = _export_stl(bp.part, tmp_path / "tipping.stl")
+    qa = run_geometry_qa(stl_tip, material="pla_basic", render_footprint=True)
+
+    assert qa.ok is False
+    assert qa.status == "fail"
+    assert qa.stability is not None
+    assert qa.stability.com_inside_support_hull is False
+    assert qa.stability.height_to_radius_ratio is None
+    assert qa.stability.auto_brim_recommended is True
+    assert any(f.code == "COM_OUTSIDE_SUPPORT_HULL" for f in qa.findings)
+
+    # Also test tall narrow stable pillar -> auto-brim recommended (A_0 < 400 mm^2 and H/r > 4)
+    pillar = bd.Cylinder(
+        radius=5.0, height=50.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    stl_pillar = _export_stl(pillar, tmp_path / "tall_pillar.stl")
+    qa_pillar = run_geometry_qa(stl_pillar, material="pla_basic", render_footprint=False)
+    assert qa_pillar.ok is True
+    assert qa_pillar.stability is not None
+    assert qa_pillar.stability.com_inside_support_hull is True
+    assert qa_pillar.stability.auto_brim_recommended is True
+    assert qa_pillar.stability.height_to_radius_ratio is not None
+    assert qa_pillar.stability.height_to_radius_ratio > 4.0
+
+    # Completely floating part (Z_min = 10 mm, zero bed contact) -> no inf/nan!
+    floating_only = bd.Pos(0.0, 0.0, 10.0) * bd.Box(
+        20.0, 20.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    stl_float_only = _export_stl(floating_only, tmp_path / "floating_only.stl")
+    qa_fo = run_geometry_qa(stl_float_only, material="pla_basic", render_footprint=False)
+    assert qa_fo.ok is False
+    assert qa_fo.stability is not None
+    assert qa_fo.stability.bed_contact_area_mm2 == pytest.approx(0.0)
+    assert qa_fo.stability.min_hull_radius_mm == pytest.approx(0.0)
+    assert qa_fo.stability.height_to_radius_ratio is None
+    assert len(qa_fo.floating_islands) == 1
+    assert qa_fo.floating_islands[0].layer_z_mm == pytest.approx(10.0, abs=0.2)
+    # Warning 7: Mid-air bottom face at Z=10 must report 90-deg overhang (not masked by bed band)
+    assert qa_fo.overhangs is not None
+    assert qa_fo.overhangs.max_overhang_angle_deg == pytest.approx(90.0, abs=0.5)
+    assert qa_fo.overhangs.high_risk_area_mm2 == pytest.approx(400.0, abs=5.0)
+
+
+def test_p2s_build_volume_and_cutter_exclusion_zone(tmp_path: Path) -> None:
+    """Suite 5: Exceeding 256 mm and encroaching on front-left 18x28 mm cutter zone both FAIL."""
+    # 5A: Exceeds 256 mm build volume
+    oversized = bd.Box(262.0, 40.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    stl_big = _export_stl(oversized, tmp_path / "oversized.stl")
+    qa_big = run_geometry_qa(stl_big, material="pla_basic", render_footprint=False)
+
+    assert qa_big.ok is False
+    assert qa_big.status == "fail"
+    assert qa_big.exceeds_build_volume is True
+    assert any(f.code == "EXCEEDS_BUILD_VOLUME" for f in qa_big.findings)
+
+    # 5B: Exceeds 245 mm safe AMS envelope but fits within 256 mm and avoids front-left cutter
+    wide_safe = bd.Box(248.0, 60.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    stl_wide = _export_stl(wide_safe, tmp_path / "wide_248.stl")
+    qa_wide = run_geometry_qa(stl_wide, material="pla_basic", render_footprint=False)
+
+    assert qa_wide.exceeds_build_volume is False
+    assert qa_wide.exceeds_safe_ams_envelope is True
+    assert qa_wide.intersects_cutter_zone is False
+    assert any(f.code == "EXCEEDS_SAFE_AMS_ENVELOPE" for f in qa_wide.findings)
+
+    # 5C: Explicitly placed inside front-left 18x28 mm cutter exclusion zone (x=4..16, y=4..20)
+    cutter_hit = bd.Pos(10.0, 12.0, 0.0) * bd.Box(
+        12.0, 16.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    stl_cut = _export_stl(cutter_hit, tmp_path / "cutter_zone.stl")
+    qa_cut = run_geometry_qa(
+        stl_cut, material="pla_basic", plate_coordinates=True, render_footprint=False
+    )
+
+    assert qa_cut.ok is False
+    assert qa_cut.status == "fail"
+    assert qa_cut.intersects_cutter_zone is True
+    assert any(f.code == "CUTTER_EXCLUSION_ZONE" for f in qa_cut.findings)
+
+    # 5D: Centered 248x248 mm box maps to [4..252, 4..252] on plate -> hits cutter corner!
+    huge_sq = bd.Box(248.0, 248.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    stl_sq = _export_stl(huge_sq, tmp_path / "huge_248_sq.stl")
+    qa_sq = run_geometry_qa(stl_sq, material="pla_basic", render_footprint=False)
+    assert qa_sq.ok is False
+    assert qa_sq.exceeds_build_volume is False
+    assert qa_sq.intersects_cutter_zone is True
+
+    # Blocker 2A: First-quadrant [0..20, 0..20] CAD box & cantilever_snap_fit() are bed-centered
+    q1_box = bd.Box(20.0, 20.0, 10.0, align=(bd.Align.MIN, bd.Align.MIN, bd.Align.MIN))
+    qa_q1 = run_geometry_qa(
+        _export_stl(q1_box, tmp_path / "q1_box.stl"), material="pla_basic", render_footprint=False
+    )
+    assert qa_q1.ok is True
+    assert qa_q1.intersects_cutter_zone is False
+
+    snap_res = cantilever_snap_fit(material="pla_basic", orientation="xy")
+    qa_snap = run_geometry_qa(
+        _export_stl(snap_res.part, tmp_path / "snap_fit.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert qa_snap.intersects_cutter_zone is False
+
+    # Blocker 2B: Negative-X off-plate coords with plate_coordinates=True do not hit [0..18, 0..28]
+    neg_x_box = bd.Pos(-15.0, 12.0, 0.0) * bd.Box(
+        10.0, 10.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_neg_x = run_geometry_qa(
+        _export_stl(neg_x_box, tmp_path / "neg_x.stl"),
+        material="pla_basic",
+        plate_coordinates=True,
+        render_footprint=False,
+    )
+    assert qa_neg_x.intersects_cutter_zone is False
+
+
+def test_monolithic_pla_and_petg_cf_mixing_hard_fails(tmp_path: Path) -> None:
+    """Suite 6: Monolithic mixing of PLA Basic and PETG-CF is a CRITICAL hard-fail."""
+    part = bd.Box(30.0, 30.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res = export_iteration_artifacts(part, tmp_path, material="pla_basic")
+
+    qa = run_geometry_qa(
+        res.threemf_path,
+        step_path=res.step_path,
+        material="pla_basic",
+        part_materials=["pla_basic", "petg_cf"],
+        render_footprint=False,
+    )
+
+    assert qa.ok is False
+    assert qa.status == "fail"
+    assert qa.mixed_incompatible_materials is True
+    assert any(
+        f.code == "MIXED_INCOMPATIBLE_MATERIALS" and f.severity is Severity.CRITICAL
+        for f in qa.findings
+    )
+
+
+def test_overhang_angle_sign_on_known_60deg_and_45deg_chamfers(tmp_path: Path) -> None:
+    """Verify exact overhang sign (n_z = -sin(theta)) on 60 deg & 45 deg chamfers and bed band."""
+    # 60-degree overhang from vertical (n_z = -sin(60) = -0.866)
+    dx_60 = 6.0 * math.tan(math.radians(60.0))
+    with bd.BuildPart() as bp60:
+        with bd.BuildSketch(bd.Plane.XZ):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 4.0),
+                    (10.0 + dx_60, 10.0),
+                    (-15.0, 10.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0, both=True)
+
+    stl_60 = _export_stl(bp60.part, tmp_path / "overhang_60.stl")
+    qa_60 = run_geometry_qa(stl_60, material="pla_basic", render_footprint=False)
+    assert qa_60.overhangs is not None
+    assert qa_60.overhangs.max_overhang_angle_deg == pytest.approx(60.0, abs=0.5)
+    assert qa_60.overhangs.high_risk_area_mm2 > 200.0
+    assert any(f.code == "OVERHANG_HIGH_RISK" for f in qa_60.findings)
+
+    # 45-degree chamfer from vertical: SAFE for PLA (<=45 deg), WARN for PETG-CF (safe <=40 deg)
+    with bd.BuildPart() as bp45:
+        with bd.BuildSketch(bd.Plane.XZ):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 4.0),
+                    (16.0, 10.0),
+                    (-15.0, 10.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0, both=True)
+
+    stl_45 = _export_stl(bp45.part, tmp_path / "overhang_45.stl")
+    qa_45_pla = run_geometry_qa(stl_45, material="pla_basic", render_footprint=False)
+    qa_45_cf = run_geometry_qa(stl_45, material="petg_cf", render_footprint=False)
+
+    assert qa_45_pla.overhangs is not None
+    assert qa_45_pla.overhangs.max_overhang_angle_deg == pytest.approx(45.0, abs=0.5)
+    assert qa_45_pla.overhangs.warn_area_mm2 == pytest.approx(0.0, abs=0.1)
+    assert qa_45_pla.overhangs.high_risk_area_mm2 == pytest.approx(0.0, abs=0.1)
+
+    assert qa_45_cf.overhangs is not None
+    assert qa_45_cf.overhangs.safe_angle_deg == pytest.approx(40.0)
+    assert qa_45_cf.overhangs.warn_area_mm2 > 100.0
+    assert qa_45_cf.overhangs.high_risk_area_mm2 == pytest.approx(0.0, abs=0.1)
+
+
+def test_mesh_repair_cascade_and_fast_footprint_png(tmp_path: Path) -> None:
+    """Repair cascade fixes inverted normals and renders ``sheet4_footprint.png`` in < 200 ms."""
+    # Create an inverted-winding box STL
+    box_tm = trimesh.creation.box(extents=(30.0, 30.0, 15.0))
+    box_tm.apply_translation([0.0, 0.0, 7.5])
+    box_tm.faces = np.fliplr(box_tm.faces)  # invert normals -> negative volume!
+    inverted_stl = tmp_path / "inverted.stl"
+    box_tm.export(str(inverted_stl))
+
+    out_png = tmp_path / "renders" / "sheet4_footprint.png"
+    qa = run_geometry_qa(
+        inverted_stl,
+        material="pla_basic",
+        render_footprint=True,
+        footprint_out_path=out_png,
+    )
+    assert qa.is_manifold is True
+    assert qa.is_watertight is True
+    assert len(qa.repairs_applied) >= 1
+    assert out_png.is_file()
+    assert Image.open(out_png).size == (900, 900)
+
+    # Benchmark footprint rendering alone (< 200 ms)
+    from shapely.geometry import box as shapely_box
+
+    from harness.validators.geometry_qa import render_footprint_map
+
+    foot = shapely_box(-15.0, -15.0, 15.0, 15.0)
+    assert qa.stability is not None and qa.walls is not None and qa.overhangs is not None
+    t0 = time.perf_counter()
+    render_footprint_map(
+        tmp_path / "bench_footprint.png",
+        footprint_geom=foot,
+        hull_geom=foot,
+        envelope_geom=foot,
+        stability=qa.stability,
+        walls=qa.walls,
+        overhangs=qa.overhangs,
+        floating_islands=[],
+        bbox_mm=qa.bbox_mm,
+        status=qa.status,
+        is_manifold=True,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 200.0
+
+
+def test_open_non_watertight_shell_and_multisolid_stl_without_networkx(tmp_path: Path) -> None:
+    """Blocker 1: Open shell fails cleanly (no networkx crash), pinhole fills, STL solid_count=2."""
+    # 1A: Open box shell missing entire top face (2 triangles -> 4-edge open boundary)
+    box_tm = trimesh.creation.box(extents=(20.0, 20.0, 10.0))
+    box_tm.apply_translation([0.0, 0.0, 5.0])
+    keep_mask = box_tm.face_normals[:, 2] < 0.9
+    open_shell = trimesh.Trimesh(
+        vertices=box_tm.vertices, faces=box_tm.faces[keep_mask], process=False
+    )
+    open_stl = tmp_path / "open_shell.stl"
+    open_shell.export(str(open_stl))
+
+    qa_open = run_geometry_qa(open_stl, material="pla_basic", render_footprint=False)
+    assert qa_open.ok is False
+    assert qa_open.status == "fail"
+    assert qa_open.is_manifold is False
+    assert qa_open.is_watertight is False
+    assert any(f.code == "NON_MANIFOLD_MESH" for f in qa_open.findings)
+    # Must serialize/deserialize cleanly with zero NaN/inf
+    roundtrip = GeometryQAReport.model_validate_json(qa_open.model_dump_json())
+    assert roundtrip.ok is False
+
+    # 1B: Single-triangle pinhole gets sealed cleanly by pure-Python pinhole filler
+    pinhole_mesh = trimesh.Trimesh(
+        vertices=box_tm.vertices, faces=box_tm.faces[1:], process=False
+    )
+    pinhole_stl = tmp_path / "pinhole.stl"
+    pinhole_mesh.export(str(pinhole_stl))
+    qa_pinhole = run_geometry_qa(pinhole_stl, material="pla_basic", render_footprint=False)
+    assert qa_pinhole.is_manifold is True
+    assert qa_pinhole.is_watertight is True
+    assert any(r in qa_pinhole.repairs_applied for r in ("pinhole_fill", "trimesh_fill_holes"))
+
+    # 1C: Multi-solid STL without STEP accurately counts solid_count == 2
+    coupon = build_p2s_calibration_coupon("pla_basic", include_pin=True, engrave_labels=False)
+    coupon_stl = _export_stl(coupon, tmp_path / "two_solids.stl")
+    qa_two = run_geometry_qa(
+        coupon_stl, step_path=None, material="pla_basic", render_footprint=False
+    )
+    assert qa_two.solid_count == 2

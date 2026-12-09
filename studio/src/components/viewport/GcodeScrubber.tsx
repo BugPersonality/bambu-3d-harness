@@ -1,14 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { init as initGCodePreview, type WebGLPreview } from "gcode-preview";
 import { Layers, Route, AlertCircle } from "lucide-react";
+import type { CalibrationProfile } from "../../types/studio";
 import { extractGcodeFromArchive, type ExtractedGcodePlate } from "../../lib/gcodeLoader";
-import { formatDuration } from "../../lib/coords";
+import { formatDuration, resolveBuildVolumeMm } from "../../lib/coords";
 
 interface GcodeScrubberProps {
   gcodeBuffer: ArrayBuffer | null;
   loading: boolean;
   error: string | null;
   darkViewport: boolean;
+  calibration?: Partial<CalibrationProfile> | null;
 }
 
 export function GcodeScrubber({
@@ -16,9 +18,11 @@ export function GcodeScrubber({
   loading,
   error,
   darkViewport,
+  calibration = null,
 }: GcodeScrubberProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const previewRef = useRef<WebGLPreview | null>(null);
+  const [volX, volY, volZ] = resolveBuildVolumeMm(calibration);
 
   const [parsed, setParsed] = useState<ExtractedGcodePlate | null>(null);
   const [parseError, setParseError] = useState<string | null>(null);
@@ -49,44 +53,65 @@ export function GcodeScrubber({
     const canvas = canvasRef.current;
     if (!canvas || !parsed) return;
 
-    const preview = initGCodePreview({
-      canvas,
-      buildVolume: { x: 256, y: 256, z: 256 },
-      backgroundColor: darkViewport ? "#0F1117" : "#F4F5F7",
-      extrusionColor: parsed.filamentColors,
-      travelColor: "#38BDF8",
-      renderExtrusion: true,
-      renderTravel,
-      renderTubes: false,
-      disableGradient: false,
-      initialCameraPosition: [180, 210, 240],
-    });
-    previewRef.current = preview;
+    let preview: WebGLPreview | null = null;
+    try {
+      preview = initGCodePreview({
+        canvas,
+        buildVolume: { x: volX, y: volY, z: volZ },
+        backgroundColor: darkViewport ? "#0F1117" : "#F4F5F7",
+        extrusionColor: parsed.filamentColors,
+        travelColor: "#38BDF8",
+        renderExtrusion: true,
+        renderTravel,
+        renderTubes: false,
+        disableGradient: false,
+        initialCameraPosition: [180, 210, 240],
+      });
+      previewRef.current = preview;
 
-    preview.processGCode(parsed.gcode);
-    const layerTotal = Math.max(1, preview.layers.length - 1);
-    setTotalLayers(layerTotal);
-    setStartLayer(1);
-    setEndLayer(layerTotal);
+      preview.processGCode(parsed.gcode);
+      const layerTotal = Math.max(1, preview.layers.length - 1);
+      setTotalLayers(layerTotal);
+      setStartLayer(1);
+      setEndLayer(layerTotal);
+    } catch (err) {
+      if (preview) {
+        try {
+          preview.dispose();
+        } catch {
+          // ignore cleanup failure after init error
+        }
+      }
+      previewRef.current = null;
+      setParseError(
+        err instanceof Error ? err.message : "Failed to initialize G-code 3D preview"
+      );
+      return;
+    }
 
-    const onResize = () => preview.resize();
+    const activePreview = preview;
+    const onResize = () => activePreview.resize();
     window.addEventListener("resize", onResize);
 
     return () => {
       window.removeEventListener("resize", onResize);
-      preview.dispose();
+      activePreview.dispose();
       previewRef.current = null;
     };
-  }, [parsed, darkViewport]);
+  }, [parsed, darkViewport, volX, volY, volZ]);
 
   // Re-render on layer range or travel toggle change
   useEffect(() => {
     const preview = previewRef.current;
     if (!preview || !parsed) return;
-    preview.startLayer = Math.max(1, Math.min(startLayer, endLayer));
-    preview.endLayer = Math.max(preview.startLayer, Math.min(endLayer, totalLayers));
-    preview.renderTravel = renderTravel;
-    preview.render();
+    try {
+      preview.startLayer = Math.max(1, Math.min(startLayer, endLayer));
+      preview.endLayer = Math.max(preview.startLayer, Math.min(endLayer, totalLayers));
+      preview.renderTravel = renderTravel;
+      preview.render();
+    } catch (err) {
+      setParseError(err instanceof Error ? err.message : "Failed to render G-code layer preview");
+    }
   }, [startLayer, endLayer, renderTravel, totalLayers, parsed]);
 
   if (loading) {

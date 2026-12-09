@@ -138,3 +138,35 @@ def test_lock_guard_pre_tool_evaluator_and_corrupt_state_fail_closed(
     res_corrupt = check_path_lock(v2 / IterationFiles.MODEL_PY)
     assert res_corrupt.allowed is False and res_corrupt.locked is True
     assert "Corrupt" in res_corrupt.reason
+
+
+def test_lock_guard_blocks_deleting_ancestor_above_projects_dir(
+    tmp_path: Path,
+    locked_project_fixture: tuple[Path, Path, Path],
+) -> None:
+    proj_dir, _v1, _v2 = locked_project_fixture
+    projects_root = proj_dir.parent
+
+    # Deleting projects/ or the repo root above it MUST be denied when a descendant has LOCKED items
+    res_projects = check_path_lock(projects_root, for_delete=True)
+    assert res_projects.allowed is False and res_projects.locked is True
+    assert "LOCKED" in res_projects.reason
+
+    res_repo = check_path_lock(tmp_path, for_delete=True)
+    assert res_repo.allowed is False and res_repo.locked is True
+
+    # Deleting an unrelated workspace with only unlocked projects is allowed
+    unlocked_root = tmp_path / "unlocked_ws"
+    u_proj = create_project(
+        slug="unlocked-only",
+        goal="No locks here",
+        projects_dir=unlocked_root / "projects",
+        date_str="2026-12-09",
+    )
+    next_iteration(u_proj, summary="unlocked v1", repo_root=unlocked_root)
+    assert check_path_lock(unlocked_root / "projects", for_delete=True).allowed is True
+
+    # Corrupt state.json inside a descendant project fails closed on parent deletion
+    (u_proj / ProjectFiles.STATE).write_text("{broken", encoding="utf-8")
+    res_corrupt_desc = check_path_lock(unlocked_root / "projects", for_delete=True)
+    assert res_corrupt_desc.allowed is False and res_corrupt_desc.locked is True

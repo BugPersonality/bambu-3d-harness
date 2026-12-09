@@ -56,9 +56,6 @@ from harness.memory.design_compile import compile_design_log, verify_design_acti
 
 _SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$")
 _VERSION_RE: Final[re.Pattern[str]] = VERSION_RE
-_flock_directory = flock_directory
-_atomic_write_text = atomic_write_text
-_append_jsonl_flocked = append_jsonl_flocked
 
 
 class ProjectError(ValueError):
@@ -159,10 +156,7 @@ def _assert_lock_immutability(existing: ProjectState, state: ProjectState) -> No
                 f"Cannot remove existing lock on {old_lock.kind} {old_lock.target!r}; "
                 "locks are immutable (allocate a new iteration via next_iteration())."
             )
-        if (
-            candidate.rel_path != old_lock.rel_path
-            or candidate.artifact_sha256 != old_lock.artifact_sha256
-        ):
+        if candidate != old_lock:
             raise ProjectError(
                 f"Cannot modify existing lock metadata on {old_lock.kind} {old_lock.target!r}."
             )
@@ -173,6 +167,11 @@ def _assert_lock_immutability(existing: ProjectState, state: ProjectState) -> No
             new_ref = new_iters_by_ver.get(old_ref.version)
             if new_ref is None or not new_ref.is_locked:
                 raise ProjectError(f"Cannot unlock or delete locked iteration {old_ref.version!r}.")
+            if new_ref != old_ref:
+                raise ProjectError(
+                    f"Cannot modify locked iteration {old_ref.version!r}; "
+                    "allocate a new iteration via next_iteration()."
+                )
 
 
 def save_project_state(project_dir: Path, state: ProjectState) -> ProjectState:
@@ -263,14 +262,14 @@ def create_project(
         f"## Constraints & Notes\n\n"
         f"- Bambu Lab P2S Combo (0.4 mm hardened steel nozzle, Textured PEI, AMS 2 Pro).\n"
     )
-    _atomic_write_text(project_dir / ProjectFiles.BRIEF, brief_content)
+    atomic_write_text(project_dir / ProjectFiles.BRIEF, brief_content)
 
     design_log_content = (
         f"# Design Log — {project_title}\n\n"
         "> Append-only user steers and locked constraints. Format entries as `## [DL-01] Title` "
         "with optional `Category:`, `Date:`, and `Supersedes: DL-NN` lines.\n"
     )
-    _atomic_write_text(project_dir / ProjectFiles.DESIGN_LOG, design_log_content)
+    atomic_write_text(project_dir / ProjectFiles.DESIGN_LOG, design_log_content)
     compile_result = compile_design_log(project_dir, write=True, update_state=False)
 
     (project_dir / ProjectFiles.DECISIONS).touch()
@@ -286,7 +285,7 @@ def create_project(
         phase=ProjectPhase.INTAKE,
         design_active_source_hash=compile_result.source_hash,
     )
-    _atomic_write_text(
+    atomic_write_text(
         project_dir / ProjectFiles.STATE, initial_state.model_dump_json(indent=2) + "\n"
     )
 
@@ -329,7 +328,7 @@ def next_iteration(
     if cal_path.is_file():
         cal_hash = sha256_file(cal_path)
 
-    with _flock_directory(project_dir):
+    with flock_directory(project_dir):
         state = load_project_state(project_dir)
 
         max_num = 0
@@ -361,7 +360,7 @@ def next_iteration(
             parameters=dict(parameters) if parameters else {},
             notes=summary,
         )
-        _atomic_write_text(
+        atomic_write_text(
             iter_dir / IterationFiles.PARAMS_JSON,
             params_obj.model_dump_json(indent=2) + "\n",
         )
@@ -379,7 +378,7 @@ def next_iteration(
                 "updated_at": utc_now(),
             }
         )
-        _atomic_write_text(
+        atomic_write_text(
             project_dir / ProjectFiles.STATE,
             updated_state.model_dump_json(indent=2) + "\n",
         )
@@ -421,19 +420,10 @@ def lock_iteration(
     rel_path = f"{ProjectFiles.ITERATIONS_DIR}/{version}"
 
     artifact_hash: str | None = None
-    for candidate_name in (
-        IterationFiles.MODEL_3MF,
-        IterationFiles.MODEL_STEP,
-        IterationFiles.MODEL_PY,
-        IterationFiles.PARAMS_JSON,
-    ):
-        candidate = iter_dir / candidate_name
-        if candidate.is_file():
-            artifact_hash = sha256_file(candidate)
-            break
-
     newly_locked = False
-    with _flock_directory(project_dir):
+    with flock_directory(project_dir):
+        if not iter_dir.is_dir():
+            raise FileNotFoundError(f"Iteration directory does not exist: {iter_dir}")
         state = load_project_state(project_dir)
         ref_index = next(
             (idx for idx, ref in enumerate(state.iterations) if ref.version == version), None
@@ -451,6 +441,17 @@ def lock_iteration(
         )
         if existing_lock is not None:
             return existing_lock
+
+        for candidate_name in (
+            IterationFiles.MODEL_3MF,
+            IterationFiles.MODEL_STEP,
+            IterationFiles.MODEL_PY,
+            IterationFiles.PARAMS_JSON,
+        ):
+            candidate = iter_dir / candidate_name
+            if candidate.is_file():
+                artifact_hash = sha256_file(candidate)
+                break
 
         now = utc_now()
         lock_item = LockedItem(
@@ -474,7 +475,7 @@ def lock_iteration(
                 "updated_at": now,
             }
         )
-        _atomic_write_text(
+        atomic_write_text(
             project_dir / ProjectFiles.STATE,
             updated_state.model_dump_json(indent=2) + "\n",
         )
@@ -508,11 +509,11 @@ def set_project_phase(
 ) -> ProjectState:
     """Update ``state.phase`` atomically and record a ``phase_changed`` ledger event."""
     new_phase = ProjectPhase(phase)
-    with _flock_directory(project_dir):
+    with flock_directory(project_dir):
         state = load_project_state(project_dir)
         old_phase = state.phase
         updated = state.model_copy(update={"phase": new_phase, "updated_at": utc_now()})
-        _atomic_write_text(
+        atomic_write_text(
             project_dir / ProjectFiles.STATE,
             updated.model_dump_json(indent=2) + "\n",
         )
@@ -542,7 +543,7 @@ def append_decision(
     """Append a ``DecisionCard`` to ``decisions.jsonl`` serialized via ``fcntl.flock``."""
     validated = card if isinstance(card, DecisionCard) else DecisionCard.model_validate(card)
     decisions_path = project_dir / ProjectFiles.DECISIONS
-    _append_jsonl_flocked(decisions_path, validated.model_dump_json())
+    append_jsonl_flocked(decisions_path, validated.model_dump_json())
 
     if record_ledger and (project_dir / ProjectFiles.STATE).is_file():
         state = load_project_state(project_dir)
@@ -568,7 +569,7 @@ def append_ledger(
     """Append a ``LedgerEntry`` to ``ledger.jsonl`` serialized via ``fcntl.flock``."""
     validated = entry if isinstance(entry, LedgerEntry) else LedgerEntry.model_validate(entry)
     ledger_path = project_dir / ProjectFiles.LEDGER
-    _append_jsonl_flocked(ledger_path, validated.model_dump_json())
+    append_jsonl_flocked(ledger_path, validated.model_dump_json())
     return validated
 
 

@@ -56,6 +56,17 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
                     "iteration": "v001",
                     "verdict": "PASS",
                     "summary": "All 4 diagnostic sheets verified clean",
+                    "blind_read_description": (
+                        "PLA Basic P2S calibration coupon resting flat on the bed with clean bores."
+                    ),
+                    "vqa_checks": [
+                        {
+                            "question": "Are all 4 sheets free of overhangs and thin-wall defects?",
+                            "expected": "0 hard-fail findings and clean bed contact",
+                            "observed": "Verified clean across sheets 1-4.",
+                            "status": "PASS",
+                        }
+                    ],
                     "evidence": evidence,
                 },
             )

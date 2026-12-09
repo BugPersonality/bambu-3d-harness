@@ -93,6 +93,90 @@ FORBIDDEN_CAD_METHOD_CALLS: Final[frozenset[str]] = frozenset(
         "posix_spawnp",
     }
 )
+FORBIDDEN_CAD_IMPORTED_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "asyncio",
+        "bdb",
+        "builtins",
+        "code",
+        "codecs",
+        "codeop",
+        "concurrent",
+        "ctypes",
+        "ctypeslib",
+        "fcntl",
+        "ftplib",
+        "gc",
+        "glob",
+        "http",
+        "httpx",
+        "imaplib",
+        "importlib",
+        "inspect",
+        "io",
+        "keyring",
+        "linecache",
+        "marshal",
+        "multiprocessing",
+        "nt",
+        "ntpath",
+        "open",
+        "os",
+        "paho",
+        "pdb",
+        "pickle",
+        "pkgutil",
+        "poplib",
+        "posix",
+        "posixpath",
+        "pty",
+        "requests",
+        "resource",
+        "runpy",
+        "shelve",
+        "shutil",
+        "signal",
+        "site",
+        "smtplib",
+        "socket",
+        "sqlite3",
+        "ssl",
+        "subprocess",
+        "sys",
+        "sysconfig",
+        "telnetlib",
+        "tempfile",
+        "threading",
+        "urllib",
+        "webbrowser",
+        "websockets",
+        "xmlrpc",
+        "zipimport",
+    }
+)
+FORBIDDEN_CAD_MODULE_ATTRS: Final[frozenset[str]] = frozenset(
+    {
+        "builtins",
+        "ctypes",
+        "ctypeslib",
+        "importlib",
+        "nt",
+        "os",
+        "posix",
+        "shutil",
+        "socket",
+        "subprocess",
+        "sys",
+    }
+)
+_DISALLOWED_CAD_SUBMODULES: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("numpy", "ctypeslib"),
+        ("numpy", "f2py"),
+        ("numpy", "testing"),
+        ("scipy", "io"),
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -116,6 +200,8 @@ def is_allowed_cad_module(module_name: str) -> bool:
     root = parts[0]
     if root == "harness":
         return len(parts) >= 2 and parts[1] in ALLOWED_HARNESS_CAD_SUBMODULES
+    if len(parts) >= 2 and (root, parts[1]) in _DISALLOWED_CAD_SUBMODULES:
+        return False
     return root in ALLOWED_CAD_IMPORT_ROOTS
 
 
@@ -158,12 +244,32 @@ def validate_cad_script_ast(source_code: str) -> str | None:
                     "Network, hardware printer, keyring, subprocess, and filesystem-destruction "
                     "modules are prohibited inside build_cad_iteration."
                 )
+            else:
+                for alias in node.names:
+                    imported = alias.name
+                    if (
+                        imported in FORBIDDEN_CAD_IMPORTED_NAMES
+                        or imported in FORBIDDEN_CAD_CALL_NAMES
+                        or imported in FORBIDDEN_CAD_DUNDER_ATTRS
+                        or imported in FORBIDDEN_CAD_METHOD_CALLS
+                        or (imported.startswith("_") and mod != "__future__")
+                    ):
+                        return (
+                            f"Forbidden import 'from {mod} import {imported}' in CAD script "
+                            "(unsafe re-exported module/symbol blocked fail-closed)."
+                        )
+                    if imported == "*" and mod not in {"build123d", "math"}:
+                        return (
+                            f"Forbidden wildcard import 'from {mod} import *' in CAD script."
+                        )
         elif isinstance(node, ast.Name):
             if node.id in {"__import__", "__builtins__"}:
                 return f"Forbidden builtin reference {node.id!r} in CAD script."
         elif isinstance(node, ast.Attribute):
             if node.attr in FORBIDDEN_CAD_DUNDER_ATTRS:
                 return f"Forbidden reflection attribute {node.attr!r} in CAD script."
+            if node.attr in FORBIDDEN_CAD_MODULE_ATTRS:
+                return f"Forbidden module attribute access '.{node.attr}' in CAD script."
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CAD_CALL_NAMES:
                 return f"Forbidden call {node.func.id}() in CAD script."
@@ -343,19 +449,15 @@ def run_cad_subprocess(
     )
 
 
-# Backwards-compatible internal aliases
-_is_allowed_cad_module = is_allowed_cad_module
-_validate_cad_script_ast = validate_cad_script_ast
-
 __all__ = [
     "ALLOWED_CAD_IMPORT_ROOTS",
     "ALLOWED_HARNESS_CAD_SUBMODULES",
     "FORBIDDEN_CAD_CALL_NAMES",
     "FORBIDDEN_CAD_DUNDER_ATTRS",
+    "FORBIDDEN_CAD_IMPORTED_NAMES",
     "FORBIDDEN_CAD_METHOD_CALLS",
+    "FORBIDDEN_CAD_MODULE_ATTRS",
     "CadSubprocessResult",
-    "_is_allowed_cad_module",
-    "_validate_cad_script_ast",
     "get_harness_package_src_dir",
     "is_allowed_cad_module",
     "parse_runner_meta",

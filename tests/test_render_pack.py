@@ -12,7 +12,12 @@ from PIL import Image
 from harness.cad_lib.coupons import build_p2s_calibration_coupon
 from harness.cad_lib.export import export_iteration_artifacts
 from harness.config import IterationFiles
-from harness.contracts import CriticReviewRecord, ReviewEvidenceHashes, ReviewVerdict
+from harness.contracts import (
+    CriticReviewRecord,
+    ReviewEvidenceHashes,
+    ReviewVerdict,
+    VqaCheckItem,
+)
 from harness.guards.lock_guard import LockViolationError
 from harness.guards.review_guard import log_review
 from harness.project import create_project, lock_iteration, next_iteration, sha256_file
@@ -104,6 +109,15 @@ def test_render_pack_on_m1_calibration_coupon_and_review_guard_integration(tmp_p
         blind_read_description=(
             "Rounded 78x46 mm calibration plate with 8 holes, 3 ribs, and 6 mm gauge pin."
         ),
+        vqa_checks=[
+            VqaCheckItem(
+                question="Are the 8 holes, 3 ribs, and 6 mm gauge pin crisp and seated?",
+                expected="8 holes, 3 ribs, and seated 6 mm pin matching calibration spec",
+                observed="Verified across sheet1-sheet4 diagnostic views with clean bed contact",
+                status="PASS",
+                evidence_sheet="sheet2_ortho_dims.png",
+            )
+        ],
         evidence=ReviewEvidenceHashes(
             model_sha256=sha256_file(model_3mf),
             qa_geometry_sha256=sha256_file(qa_path),

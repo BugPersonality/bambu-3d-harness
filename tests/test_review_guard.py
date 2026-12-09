@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,21 @@ from harness.config import IterationFiles
 from harness.contracts import (
     CriticReviewRecord,
     GeometryQAReport,
+    ProjectPhase,
     ReviewEvidenceHashes,
     ReviewVerdict,
     SlicerQAReport,
     VqaCheckItem,
 )
 from harness.guards import LockViolationError, ReviewGuardError, log_review
-from harness.project import create_project, lock_iteration, next_iteration, sha256_file
+from harness.project import (
+    create_project,
+    load_project_state,
+    lock_iteration,
+    next_iteration,
+    set_project_phase,
+    sha256_file,
+)
 from tests.factories import populate_valid_iteration, write_real_png
 
 
@@ -26,6 +35,9 @@ def _make_valid_pass_record(art: dict[str, Any]) -> CriticReviewRecord:
         iteration="v001",
         verdict=ReviewVerdict.PASS,
         summary="All checks verified.",
+        blind_read_description=(
+            "40x30x20 mm rectangular bracket resting flat on Z=0 with clean 1.6 mm walls."
+        ),
         vqa_checks=[
             VqaCheckItem(
                 question="Are walls >= 1.2 mm?",
@@ -198,10 +210,17 @@ def test_review_guard_accepts_full_proof_and_blocks_locked_overwrite(
 ) -> None:
     proj_dir, v1, _art, valid_pass = review_iteration
 
-    # Case I: Full valid proof -> PASS succeeds!
+    # Case I: Full valid proof -> PASS succeeds and advances state.phase to REVIEW!
+    set_project_phase(proj_dir, ProjectPhase.QA)
     saved = log_review(proj_dir, valid_pass, slicer_available=True)
     assert saved.verdict is ReviewVerdict.PASS
     assert (v1 / IterationFiles.REVIEW_JSON).is_file()
+    assert load_project_state(proj_dir).phase is ProjectPhase.REVIEW
+
+    # Does NOT regress phase when already at PREFLIGHT/PRINT
+    set_project_phase(proj_dir, ProjectPhase.PREFLIGHT)
+    log_review(proj_dir, valid_pass, slicer_available=True)
+    assert load_project_state(proj_dir).phase is ProjectPhase.PREFLIGHT
 
     # Case J: Cannot overwrite review inside a LOCKED iteration
     lock_iteration(proj_dir, "v001", reason="Approved")
@@ -210,3 +229,90 @@ def test_review_guard_accepts_full_proof_and_blocks_locked_overwrite(
             proj_dir,
             CriticReviewRecord(iteration="v001", verdict=ReviewVerdict.FAIL, summary="Overwrite"),
         )
+
+
+def test_review_guard_rejects_empty_vqa_empty_blind_read_and_bogus_slicer_unavailable(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+) -> None:
+    proj_dir, v1, art, valid_pass = review_iteration
+
+    # 1. Empty blind_read_description on PASS -> REJECT
+    no_blind = valid_pass.model_copy(update={"blind_read_description": "   "})
+    with pytest.raises(ReviewGuardError, match="blind_read_description"):
+        log_review(proj_dir, no_blind, slicer_available=True)
+
+    # 2. Empty vqa_checks on PASS -> REJECT
+    no_vqa = valid_pass.model_copy(update={"vqa_checks": []})
+    with pytest.raises(ReviewGuardError, match="empty vqa_checks"):
+        log_review(proj_dir, no_vqa, slicer_available=True)
+
+    # 3. On-disk slicer_unavailable with bogus qa_slice_sha256 or mismatched model_sha256 -> REJECT
+    slice_path = v1 / IterationFiles.QA_SLICE
+    unavail = SlicerQAReport(ok=False, status="slicer_unavailable", model_sha256="a" * 64)
+    slice_path.write_text(unavail.model_dump_json(indent=2), encoding="utf-8")
+    bogus_unavail_pass = valid_pass.model_copy(
+        update={
+            "slicer_unavailable_acknowledged": True,
+            "evidence": valid_pass.evidence.model_copy(
+                update={"qa_slice_sha256": "f" * 64, "plate_sha256": None}
+            ),
+        }
+    )
+    with pytest.raises(ReviewGuardError, match=r"SHA-256 mismatch|Model SHA-256 mismatch"):
+        log_review(proj_dir, bogus_unavail_pass, slicer_available=False)
+
+    # 4. Matching on-disk slicer_unavailable with matching hashes -> PASS succeeds
+    good_unavail = SlicerQAReport(
+        ok=False, status="slicer_unavailable", model_sha256=art["model_sha"]
+    )
+    slice_path.write_text(good_unavail.model_dump_json(indent=2), encoding="utf-8")
+    good_unavail_pass = valid_pass.model_copy(
+        update={
+            "slicer_unavailable_acknowledged": True,
+            "evidence": valid_pass.evidence.model_copy(
+                update={"qa_slice_sha256": sha256_file(slice_path), "plate_sha256": None}
+            ),
+        }
+    )
+    saved_unavail = log_review(proj_dir, good_unavail_pass, slicer_available=False)
+    assert saved_unavail.verdict is ReviewVerdict.PASS
+
+    # 5. Missing qa-slice.json with claimed qa_slice_sha256 -> REJECT
+    slice_path.unlink()
+    with pytest.raises(ReviewGuardError, match="qa_slice_sha256"):
+        log_review(proj_dir, good_unavail_pass, slicer_available=False)
+
+
+def test_review_guard_concurrent_log_review_and_lock_iteration_serialized(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+) -> None:
+    """Concurrent log_review + lock_iteration serialize cleanly under flock_directory."""
+    proj_dir, v1, _art, valid_pass = review_iteration
+
+    def _do_review() -> str:
+        try:
+            log_review(proj_dir, valid_pass, slicer_available=True)
+            return "reviewed"
+        except LockViolationError:
+            return "locked_out"
+
+    def _do_lock() -> str:
+        lock_iteration(proj_dir, "v001", reason="concurrent lock")
+        return "locked"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_rev = pool.submit(_do_review)
+        f_lock = pool.submit(_do_lock)
+        rev_outcome = f_rev.result(timeout=15)
+        lock_outcome = f_lock.result(timeout=15)
+
+    assert lock_outcome == "locked"
+    assert rev_outcome in {"reviewed", "locked_out"}
+    state = load_project_state(proj_dir)
+    v1_ref = next(r for r in state.iterations if r.version == "v001")
+    assert v1_ref.is_locked is True
+    if rev_outcome == "reviewed":
+        assert (v1 / IterationFiles.REVIEW_JSON).is_file()
+        assert v1_ref.review_verdict is ReviewVerdict.PASS
+    else:
+        assert not (v1 / IterationFiles.REVIEW_JSON).is_file()

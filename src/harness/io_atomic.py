@@ -114,7 +114,13 @@ def validate_png_bytes(data: bytes) -> tuple[int, int]:
         with Image.open(io.BytesIO(data)) as img_load:
             img_load.load()
         return int(width), int(height)
-    except (OSError, UnidentifiedImageError, ValueError, SyntaxError) as exc:
+    except (
+        OSError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
         raise ValueError(f"Corrupt or non-PNG payload: {exc}") from None
 
 

@@ -1,8 +1,12 @@
 import * as THREE from "three";
-import { BED_FOOTPRINT_Y_MAX_MM } from "../../lib/coords";
+import type { CalibrationProfile } from "../../types/studio";
+import { BED_FOOTPRINT_Y_MAX_MM, resolveOverhangThresholdsDeg } from "../../lib/coords";
 
 export interface OverhangMaterialParams {
   materialId: "pla_basic" | "petg_cf";
+  calibration?: Partial<CalibrationProfile> | null;
+  safeDeg?: number;
+  warnMaxDeg?: number;
   baseColorHex?: string;
   bedBandMm?: number;
   clippingPlanes?: THREE.Plane[];
@@ -75,9 +79,15 @@ void main() {
 `;
 
 export function createOverhangShaderMaterial(params: OverhangMaterialParams): THREE.ShaderMaterial {
-  const isPetgCf = params.materialId === "petg_cf";
-  const safeDeg = isPetgCf ? 40.0 : 45.0;
-  const warnMaxDeg = isPetgCf ? 50.0 : 55.0;
+  const resolved = resolveOverhangThresholdsDeg(params.materialId, params.calibration);
+  const safeDeg =
+    typeof params.safeDeg === "number" && Number.isFinite(params.safeDeg)
+      ? params.safeDeg
+      : resolved.safeDeg;
+  const warnMaxDeg =
+    typeof params.warnMaxDeg === "number" && Number.isFinite(params.warnMaxDeg)
+      ? params.warnMaxDeg
+      : resolved.warnMaxDeg;
 
   return new THREE.ShaderMaterial({
     vertexShader: VERTEX_SHADER,

@@ -29,9 +29,14 @@ from harness.contracts import (
     WallThicknessSummary,
 )
 from harness.mesh.slicing import (
+    build_manifold_safe,
     iter_polygons,
     morphological_thin_overlay,
     slice_plane_to_shapely,
+)
+from harness.validators.geometry_checks import (
+    OVERHANG_HIGH_RISK_MIN_AREA_MM2,
+    OVERHANG_WARN_MIN_AREA_MM2,
 )
 
 # Dark engineering studio color palette
@@ -104,6 +109,28 @@ def draw_shapely_geometry(
                     draw.line(hole, fill=outline, width=max(1, outline_width - 1))
 
 
+def _choose_grid_step(span: float, *, small_step: float = 5.0, max_lines: int = 200) -> float:
+    """Choose a clean millimeter grid pitch bounded to at most ``max_lines`` lines."""
+    if not math.isfinite(span) or span <= 0.0:
+        return small_step
+    if span <= 80.0 and small_step <= 5.0:
+        step = small_step
+    elif span <= 180.0:
+        step = 10.0
+    else:
+        step = 20.0
+    if span / step <= max_lines:
+        return step
+    raw_step = span / max_lines
+    exp = math.floor(math.log10(raw_step))
+    base = 10.0**exp
+    for mult in (1.0, 2.0, 5.0, 10.0):
+        candidate = mult * base
+        if candidate >= raw_step:
+            return candidate
+    return raw_step
+
+
 def draw_mm_grid(
     draw: ImageDraw.ImageDraw,
     to_px: Callable[[float, float], tuple[float, float]],
@@ -115,30 +142,50 @@ def draw_mm_grid(
     grid_step: float,
     color: Color,
     clip_box: tuple[float, float, float, float] | None = None,
+    max_lines_per_axis: int = 200,
 ) -> None:
     """Draw a millimeter reference grid over ``[u_min..u_max] x [v_min..v_max]``."""
-    gx = math.floor(u_min / grid_step) * grid_step
-    gx_end = math.ceil(u_max / grid_step) * grid_step
-    gy = math.floor(v_min / grid_step) * grid_step
-    gy_end = math.ceil(v_max / grid_step) * grid_step
+    if not (
+        math.isfinite(u_min)
+        and math.isfinite(u_max)
+        and math.isfinite(v_min)
+        and math.isfinite(v_max)
+        and math.isfinite(grid_step)
+        and grid_step > 0.0
+    ):
+        return
 
-    while gx <= gx_end + 1e-6:
-        p0 = to_px(gx, v_min)
-        p1 = to_px(gx, v_max)
+    lo_u, hi_u = (u_min, u_max) if u_min <= u_max else (u_max, u_min)
+    lo_v, hi_v = (v_min, v_max) if v_min <= v_max else (v_max, v_min)
+    span = max(hi_u - lo_u, hi_v - lo_v)
+    effective_step = grid_step
+    if span > 0.0 and (span / effective_step) > max_lines_per_axis:
+        effective_step = _choose_grid_step(
+            span, small_step=grid_step, max_lines=max_lines_per_axis
+        )
+
+    iu_start = math.floor(lo_u / effective_step)
+    iu_end = math.ceil(hi_u / effective_step)
+    iv_start = math.floor(lo_v / effective_step)
+    iv_end = math.ceil(hi_v / effective_step)
+
+    for iu in range(iu_start, iu_end + 1):
+        gx = iu * effective_step
+        p0 = to_px(gx, lo_v)
+        p1 = to_px(gx, hi_v)
         if clip_box is None:
             draw.line([p0, p1], fill=color, width=1)
         elif clip_box[0] <= p0[0] <= clip_box[2]:
             draw.line([p0[0], clip_box[1], p0[0], clip_box[3]], fill=color, width=1)
-        gx += grid_step
 
-    while gy <= gy_end + 1e-6:
-        p0 = to_px(u_min, gy)
-        p1 = to_px(u_max, gy)
+    for iv in range(iv_start, iv_end + 1):
+        gy = iv * effective_step
+        p0 = to_px(lo_u, gy)
+        p1 = to_px(hi_u, gy)
         if clip_box is None:
             draw.line([p0, p1], fill=color, width=1)
         elif clip_box[1] <= p0[1] <= clip_box[3]:
             draw.line([clip_box[0], p0[1], clip_box[2], p0[1]], fill=color, width=1)
-        gy += grid_step
 
 
 def draw_header(
@@ -333,11 +380,7 @@ def render_2d_section_panel(
             -(v - v_mid) * scale + height * 0.5,
         )
 
-    grid_step = (
-        5.0
-        if max(span_u, span_v) <= 80.0
-        else (10.0 if max(span_u, span_v) <= 180.0 else 20.0)
-    )
+    grid_step = _choose_grid_step(max(span_u, span_v), small_step=5.0, max_lines=200)
     draw_mm_grid(
         draw,
         to_px,
@@ -466,13 +509,13 @@ def render_bed_footprint_panel(
         cx1, cy0 = plate_to_px(cx, cy)
         draw.rectangle([cx0, cy0, cx1, cy1], fill=(120, 32, 36), outline=ACCENT_RED, width=2)
 
-    # XY projection footprint + bed contact slice (only mark bed contact when z_min <= 0.15 mm)
+    # XY projection footprint + bed contact slice (only mark bed contact when |z_min| <= 0.15 mm)
     z_min = float(bmin[2])
     z_span = max(float(bmax[2] - z_min), 0.1)
     low_geom = slice_plane_to_shapely(
         mesh, manifold, axis="z", value=z_min + min(0.10, max(0.02, z_span * 0.2))
     )
-    foot_geom = low_geom if z_min <= BED_FOOTPRINT_Z_MAX_MM else Polygon()
+    foot_geom = low_geom if abs(z_min) <= BED_FOOTPRINT_Z_MAX_MM else Polygon()
     mid_geom = slice_plane_to_shapely(mesh, manifold, axis="z", value=z_min + z_span * 0.5)
     env_geom = shapely.unary_union([g for g in (low_geom, mid_geom) if not g.is_empty])
 
@@ -502,7 +545,12 @@ def render_bed_footprint_panel(
         com_x, com_y, _ = qa_report.stability.com_cad_mm
         com_ok = qa_report.stability.com_inside_support_hull
     else:
-        com_pt = mesh.center_mass if mesh.is_watertight else mesh.centroid
+        com_pt = np.asarray(
+            mesh.center_mass if mesh.is_watertight else mesh.centroid,
+            dtype=np.float64,
+        )
+        if com_pt.shape != (3,) or not np.all(np.isfinite(com_pt)):
+            com_pt = np.asarray(mesh.vertices, dtype=np.float64).mean(axis=0)
         com_x, com_y = float(com_pt[0]), float(com_pt[1])
         com_ok = True
 
@@ -604,8 +652,12 @@ def render_qa_metrics_panel(
             oh = qa_report.overhangs
             oh_col = (
                 ACCENT_RED
-                if oh.high_risk_area_mm2 > 0.5
-                else (ACCENT_AMBER if oh.warn_area_mm2 > 0.5 else ACCENT_EMERALD)
+                if oh.high_risk_area_mm2 > OVERHANG_HIGH_RISK_MIN_AREA_MM2
+                else (
+                    ACCENT_AMBER
+                    if oh.warn_area_mm2 > OVERHANG_WARN_MIN_AREA_MM2
+                    else ACCENT_EMERALD
+                )
             )
             rows.append(
                 (
@@ -685,6 +737,8 @@ def render_scale_and_specs_panel(
     scale_px_per_mm: float,
     material: str,
     profile: CalibrationProfile | None = None,
+    volume_cm3: float | None = None,
+    manifold: manifold3d.Manifold | None = None,
     width: int,
     height: int,
 ) -> Image.Image:
@@ -701,7 +755,19 @@ def render_scale_and_specs_panel(
 
     bmin, bmax = mesh.bounds[0], mesh.bounds[1]
     ext = bmax - bmin
-    vol_cm3 = abs(float(mesh.volume)) / 1000.0 if mesh.is_watertight else 0.0
+    if volume_cm3 is not None and math.isfinite(volume_cm3) and volume_cm3 >= 0.0:
+        vol_cm3 = float(volume_cm3)
+    elif manifold is not None:
+        vol_cm3 = max(0.0, float(manifold.volume())) / 1000.0
+    elif mesh.is_watertight:
+        vol_cm3 = abs(float(mesh.volume)) / 1000.0
+    else:
+        repaired_manifold = build_manifold_safe(mesh)
+        vol_cm3 = (
+            max(0.0, float(repaired_manifold.volume())) / 1000.0
+            if repaired_manifold is not None
+            else 0.0
+        )
 
     candidates = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0]
     bar_mm = candidates[0]
@@ -743,8 +809,8 @@ def render_scale_and_specs_panel(
     draw.text((20, y), "COORDINATE BOUNDS (CAD Z-UP, MM)", fill=TEXT_PRIMARY, font=font_hd)
     y += 26
 
-    fit_vol = ext[0] <= bx and ext[1] <= by and ext[2] <= bz
-    fit_ams = ext[0] <= sx and ext[1] <= sy and ext[2] <= sz
+    fit_vol = ext[0] <= bx + 1e-4 and ext[1] <= by + 1e-4 and ext[2] <= bz + 1e-4
+    fit_ams = ext[0] <= sx + 1e-4 and ext[1] <= sy + 1e-4 and ext[2] <= sz + 1e-4
     vol_lbl = f"{bx:g}³" if (bx == by == bz) else f"{bx:g}×{by:g}×{bz:g}"
 
     spec_rows = [
@@ -821,7 +887,7 @@ def render_footprint_map(
         py = header_h + margin + (plot_size / 2.0) - (y_mm - cy) * scale
         return (px, py)
 
-    grid_step = 10.0 if span <= 160.0 else 20.0
+    grid_step = _choose_grid_step(span, small_step=10.0, max_lines=200)
     draw_mm_grid(
         draw,
         _to_px,

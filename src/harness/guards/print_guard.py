@@ -23,11 +23,9 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 
+from harness.cad_lib.profiles import load_calibration_profile
 from harness.config import (
-    AMS_FLUSH_WARN_RATIO,
     AMS_PLA_DRYING_MAX_TEMP_C,
-    DEFAULT_PLATE_TYPE,
-    NOZZLE_DIAMETER_MM,
     PETG_CF_DRYING_HOURS_MIN,
     PRINT_ID_RE,
     ROOM_AREA_M2,
@@ -37,6 +35,7 @@ from harness.config import (
 )
 from harness.contracts import (
     AmsTrayInfo,
+    CalibrationProfile,
     CriticReviewRecord,
     LedgerEntry,
     MaterialId,
@@ -172,12 +171,15 @@ def stage_print_job(
     *,
     require_tier3_pass: bool = True,
     actor: str = "harness",
+    profile: CalibrationProfile | None = None,
+    repo_root: Path | None = None,
 ) -> StagedPrintTicket:
     """Verify Tier 1/2/3 artifacts, hash ``plate.gcode.3mf``, and write ``prints/pNNN/staged.json``.
 
     Stage-only: never transmits files or sends print commands to the printer.
     """
     resolved_project = project_dir.resolve()
+    cal = profile if profile is not None else load_calibration_profile(repo_root=repo_root)
     state = load_project_state(resolved_project)
     iter_dir = get_iteration_dir(resolved_project, iteration).resolve()
     if not iter_dir.is_dir():
@@ -270,23 +272,64 @@ def stage_print_job(
     elif require_tier3_pass:
         reasons.append(f"Missing Tier 3 {IterationFiles.REVIEW_JSON} in {iteration}")
 
-    # 5. Material metadata & advisories
+    # 5. Material metadata & advisories (never allow caller material_info to suppress PETG-CF)
+    geom_materials: list[str] = []
+    if geom_report is not None:
+        if geom_report.part_materials:
+            geom_materials = [str(m) for m in geom_report.part_materials if str(m).strip()]
+        elif geom_report.material:
+            geom_materials = [str(geom_report.material)]
+
+    slice_materials: list[str] = []
+    if slice_report is not None:
+        slice_materials = [
+            str(u.material) for u in slice_report.filament_usage if str(u.material).strip()
+        ]
+
+    caller_materials: list[str] = []
     raw_materials = info.get("material_ids")
     if isinstance(raw_materials, list) and raw_materials:
-        material_ids = [str(m) for m in raw_materials]
+        caller_materials = [str(m) for m in raw_materials if str(m).strip()]
     elif info.get("material"):
-        material_ids = [str(info["material"])]
-    elif geom_report is not None and geom_report.part_materials:
-        material_ids = list(geom_report.part_materials)
+        caller_materials = [str(info["material"])]
+
+    if caller_materials:
+        material_ids = list(caller_materials)
+    elif geom_materials:
+        material_ids = list(geom_materials)
+    elif slice_materials:
+        material_ids = list(slice_materials)
     else:
         material_ids = [str(MaterialId.PLA_BASIC)]
 
-    expected_nozzle = float(info.get("expected_nozzle_mm", NOZZLE_DIAMETER_MM))
-    expected_plate = str(info.get("expected_plate_type", DEFAULT_PLATE_TYPE))
+    has_petg_cf = (
+        _contains_petg_cf(material_ids)
+        or _contains_petg_cf(geom_materials)
+        or _contains_petg_cf(slice_materials)
+    )
+    if has_petg_cf and not _contains_petg_cf(material_ids):
+        material_ids.append(str(MaterialId.PETG_CF))
+
+    raw_nozzle = info.get("expected_nozzle_mm", cal.nozzle_diameter_mm)
+    try:
+        if isinstance(raw_nozzle, bool):
+            raise ValueError("expected_nozzle_mm must be a positive finite number")
+        expected_nozzle = float(raw_nozzle)
+    except (TypeError, ValueError):
+        expected_nozzle = float("nan")
+    if not math.isfinite(expected_nozzle) or expected_nozzle <= 0.0:
+        reasons.append(f"Invalid expected_nozzle_mm ({raw_nozzle!r}); must be > 0 and finite")
+
+    expected_plate = str(info.get("expected_plate_type", cal.plate_type))
 
     if not info.get("separate_parts", False):
-        reasons.extend(_check_incompatible_materials(material_ids))
-    if _contains_petg_cf(material_ids) and expected_nozzle <= 0.25:
+        incompat_reasons: list[str] = []
+        for source_mats in (caller_materials, geom_materials, slice_materials):
+            for msg in _check_incompatible_materials(source_mats):
+                if msg not in incompat_reasons:
+                    incompat_reasons.append(msg)
+        reasons.extend(incompat_reasons)
+    if has_petg_cf and math.isfinite(expected_nozzle) and expected_nozzle <= 0.25:
         reasons.append("PETG-CF is prohibited on <= 0.2 mm nozzles (guaranteed fiber clog)")
 
     if reasons:
@@ -316,12 +359,13 @@ def stage_print_job(
     else:
         required_slots = sorted({u.slot for u in slice_report.filament_usage})
 
-    if slice_report.flush_ratio > AMS_FLUSH_WARN_RATIO or slice_report.flush_warning:
+    flush_warn_ratio = cal.ams_flush_warn_ratio
+    if slice_report.flush_ratio > flush_warn_ratio or slice_report.flush_warning:
         warnings.append(
             f"High AMS flush waste ({slice_report.flush_ratio * 100:.1f}% > "
-            f"{AMS_FLUSH_WARN_RATIO * 100:.0f}%): consider split-by-color parts or Z-band swaps."
+            f"{flush_warn_ratio * 100:.0f}%): consider split-by-color parts or Z-band swaps."
         )
-    if _contains_petg_cf(material_ids):
+    if has_petg_cf:
         if slice_report.estimated_time_s > 6 * 3600 and expected_nozzle <= 0.45:
             warnings.append(
                 "Long PETG-CF print (>6 h) on 0.4 mm hardened steel nozzle: monitor for CF clog; "
@@ -479,8 +523,13 @@ def verify_print_execution(
             + ", ".join(f"{a.code} ({a.message or a.module})" for a in blocking_hms)
         )
 
-    # 4. Nozzle diameter & build plate verification (reject NaN/inf fail-closed)
-    if (
+    # 4. Nozzle diameter & build plate verification (reject None/NaN/inf fail-closed)
+    if telemetry.nozzle_diameter_mm is None:
+        reasons.append(
+            "Printer telemetry did not report installed nozzle_diameter_mm "
+            f"(expected {staged_ticket.expected_nozzle_mm} mm)"
+        )
+    elif (
         not math.isfinite(telemetry.nozzle_diameter_mm)
         or not math.isfinite(staged_ticket.expected_nozzle_mm)
         or abs(telemetry.nozzle_diameter_mm - staged_ticket.expected_nozzle_mm) > 0.01
@@ -504,7 +553,9 @@ def verify_print_execution(
 
     # 5. Required AMS slots presence check (fail-closed even if ams_trays is empty)
     if staged_ticket.required_ams_slots:
-        tray_by_slot = {tray.slot: tray for tray in telemetry.ams_trays}
+        ams0_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == 0]
+        scoped_trays = ams0_trays if ams0_trays else list(telemetry.ams_trays)
+        tray_by_slot = {tray.slot: tray for tray in scoped_trays}
         for req_slot in staged_ticket.required_ams_slots:
             tray = tray_by_slot.get(req_slot)
             if tray is None or not tray.present:
@@ -549,21 +600,41 @@ def validate_ams_drying(
     has_external_24v_adapter: bool,
     printer_state: PrinterRunState | str,
     rotate_tray: bool = False,
+    *,
+    ams_id: int = 0,
+    profile: CalibrationProfile | None = None,
+    repo_root: Path | None = None,
 ) -> SafetyGateResult:
     """Hard hardware safety interlock for Bambu Lab AMS 2 Pro active filament drying.
 
     HARD BLOCK conditions:
-    1. ``temp_c > 48.0 °C`` AND ANY of:
-       - any loaded tray contains PLA / PLA+ / TPU (``tray.is_pla_or_tpu()``)
-       - any loaded tray has unknown/unidentified material (``tray.is_unknown_material()``)
+    1. ``temp_c > 48.0 °C`` (or stricter calibration cap) AND ANY of:
+       - any loaded tray in the target ``ams_id`` contains PLA / PLA+ / TPU / PVA / BVOH
+       - any loaded tray in the target ``ams_id`` has unknown/unidentified material
+       - target ``ams_id`` has no tray telemetry while other AMS units are reported
        - ``human_pla_removed_confirmed is not True``
     2. Printer is actively printing (``RUNNING``/``PREPARE``/``PAUSE``) AND
        ``not has_external_24v_adapter`` (P2S Combo ships without the 24V/4A adapter!)
     3. ``rotate_tray is True`` while printer is actively printing
-    4. Printer is ``OFFLINE`` or ``UNKNOWN``, or temperature/duration is out of bounds
+    4. Printer is ``OFFLINE`` or ``UNKNOWN``, or temperature/duration/``ams_id`` is out of bounds
     """
+    cal = profile if profile is not None else load_calibration_profile(repo_root=repo_root)
+    pla_max_temp_c = min(cal.ams_pla_max_dry_temp_c, AMS_PLA_DRYING_MAX_TEMP_C)
+    petg_cal = cal.materials.get(str(MaterialId.PETG_CF))
+    petg_min_hours = (
+        petg_cal.recommended_drying_hours
+        if petg_cal is not None and petg_cal.recommended_drying_hours is not None
+        else PETG_CF_DRYING_HOURS_MIN
+    )
+
     reasons: list[str] = []
     warnings: list[str] = []
+
+    ams_id_valid = isinstance(ams_id, int) and not isinstance(ams_id, bool) and ams_id >= 0
+    if not ams_id_valid:
+        reasons.append(
+            f"HARD BLOCK: Invalid ams_id {ams_id!r}; expected non-negative integer >= 0"
+        )
 
     temp_finite = (
         isinstance(temp_c, (int, float))
@@ -592,35 +663,49 @@ def validate_ams_drying(
         state = PrinterRunState.UNKNOWN
         reasons.append(f"HARD BLOCK: Unrecognized printer state {printer_state!r} (fail-closed)")
 
-    # 1. Shared-chamber PLA/TPU/PVA/unknown spool-melt interlock (> 48 °C)
-    if temp_finite and temp_c > AMS_PLA_DRYING_MAX_TEMP_C:
+    scoped_trays = [t for t in trays if t.ams_id == ams_id] if ams_id_valid else []
+    reported_ams_ids = sorted({t.ams_id for t in trays})
+
+    # 1. Shared-chamber PLA/TPU/PVA/BVOH/unknown spool-melt interlock (> 48 °C)
+    if temp_finite and temp_c > pla_max_temp_c:
         temp_label = f"{temp_c:g}"
         if not trays:
             warnings.append(
-                "No AMS tray telemetry provided for >48 °C drying; relying strictly on "
-                "physical human confirmation that all PLA/TPU spools were removed."
+                f"No AMS tray telemetry provided for >{pla_max_temp_c:g} °C drying; relying "
+                "strictly on physical human confirmation that all PLA/TPU spools were removed."
             )
-        for tray in trays:
+        elif ams_id_valid and not scoped_trays:
+            reasons.append(
+                f"HARD BLOCK: No tray telemetry reported for target AMS unit {ams_id} "
+                f"(reported AMS units: {reported_ams_ids}); refusing > {pla_max_temp_c:g} °C "
+                f"drying without verified slot state for AMS {ams_id}."
+            )
+        for tray in scoped_trays:
             if tray.is_low_temp_meltable():
                 mat_label = tray.tray_sub_brands or tray.material_type or "PLA/TPU"
                 reasons.append(
-                    f"HARD BLOCK: Slot {tray.slot} contains low-temp material ({mat_label}); "
-                    f"drying at {temp_label} °C (> {AMS_PLA_DRYING_MAX_TEMP_C:g} °C) will "
-                    "soften/melt PLA/TPU spools (57 °C Vicat) inside the shared AMS 2 Pro chamber."
+                    f"HARD BLOCK: Slot {tray.slot} (AMS {tray.ams_id}) contains low-temp "
+                    f"material ({mat_label}); drying at {temp_label} °C (> {pla_max_temp_c:g} °C) "
+                    "will soften/melt PLA/TPU spools (57 °C Vicat) inside the shared AMS 2 Pro."
                 )
             elif tray.is_unknown_material():
                 reasons.append(
-                    f"HARD BLOCK: Slot {tray.slot} holds a spool with unknown material "
-                    f"(unidentified/generic); refusing > {AMS_PLA_DRYING_MAX_TEMP_C:g} °C "
+                    f"HARD BLOCK: Slot {tray.slot} (AMS {tray.ams_id}) holds a spool with "
+                    f"unknown material (unidentified/generic); refusing > {pla_max_temp_c:g} °C "
                     "drying because non-RFID PLA/TPU could melt inside the shared AMS 2 Pro."
                 )
 
         if human_pla_removed_confirmed is not True:
             reasons.append(
-                f"HARD BLOCK: Drying at {temp_label} °C (> {AMS_PLA_DRYING_MAX_TEMP_C:g} °C) "
+                f"HARD BLOCK: Drying at {temp_label} °C (> {pla_max_temp_c:g} °C) "
                 "requires explicit human confirmation (human_pla_removed_confirmed=True) that "
                 "ALL PLA/TPU spools have been physically removed from the AMS 2 Pro."
             )
+    elif trays and ams_id_valid and not scoped_trays:
+        warnings.append(
+            f"No tray telemetry reported for AMS unit {ams_id} "
+            f"(reported AMS units: {reported_ams_ids})."
+        )
 
     # 2. Power budget & printer run-state interlocks
     if state in {PrinterRunState.OFFLINE, PrinterRunState.UNKNOWN}:
@@ -648,9 +733,9 @@ def validate_ams_drying(
             warnings.append(
                 "Bambu P2S / AMS 2 Pro firmware typically clamps minimum drying temp to 45 °C."
             )
-        if dur_finite and temp_c >= 60.0 and duration_h < PETG_CF_DRYING_HOURS_MIN:
+        if dur_finite and temp_c >= 60.0 and duration_h < petg_min_hours:
             warnings.append(
-                f"Bambu PETG-CF drying typically requires >= {PETG_CF_DRYING_HOURS_MIN:.0f} h "
+                f"Bambu PETG-CF drying typically requires >= {petg_min_hours:.0f} h "
                 "(10–12 h if room ambient < 24 °C)."
             )
 
@@ -669,18 +754,43 @@ def stage_ams_dry(
     ams_id: int = 0,
     project_id: str | None = None,
     rotate_tray: bool = False,
-    has_external_24v_adapter: bool = False,
+    has_external_24v_adapter: bool | None = None,
     ticket_id: str | None = None,
+    profile: CalibrationProfile | None = None,
+    repo_root: Path | None = None,
 ) -> StagedAmsDryTicket:
     """Create a validated stage-only ``StagedAmsDryTicket`` for 3D Studio human confirmation."""
-    requires_removal = temp_c > AMS_PLA_DRYING_MAX_TEMP_C
+    if (
+        isinstance(temp_c, bool)
+        or not isinstance(temp_c, (int, float))
+        or not math.isfinite(temp_c)
+    ):
+        raise ValueError(f"Drying temperature must be a finite number; got {temp_c!r}")
+    if (
+        isinstance(duration_h, bool)
+        or not isinstance(duration_h, (int, float))
+        or not math.isfinite(duration_h)
+    ):
+        raise ValueError(f"Drying duration must be a finite number; got {duration_h!r}")
+    if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
+        raise ValueError(f"ams_id must be a non-negative integer; got {ams_id!r}")
+
+    cal = profile if profile is not None else load_calibration_profile(repo_root=repo_root)
+    pla_max_temp_c = min(cal.ams_pla_max_dry_temp_c, AMS_PLA_DRYING_MAX_TEMP_C)
+    effective_24v = (
+        cal.has_external_24v_adapter
+        if has_external_24v_adapter is None
+        else bool(has_external_24v_adapter)
+    )
+
+    requires_removal = temp_c > pla_max_temp_c
     warnings: list[str] = []
     if requires_removal:
         warnings.append(
-            f"Target {temp_c:.1f} °C exceeds {AMS_PLA_DRYING_MAX_TEMP_C:.0f} °C PLA safety cap: "
+            f"Target {temp_c:.1f} °C exceeds {pla_max_temp_c:.0f} °C PLA safety cap: "
             "physically remove ALL PLA/TPU spools into sealed desiccant bags before starting."
         )
-    if not has_external_24v_adapter:
+    if not effective_24v:
         warnings.append(
             "No external 24V/4A adapter configured: AMS 2 Pro drying runs only while P2S is IDLE."
         )
@@ -695,7 +805,7 @@ def stage_ams_dry(
         rotate_tray=rotate_tray,
         requires_pla_removal=requires_removal,
         human_pla_removed_confirmed=False,
-        has_external_24v_adapter=has_external_24v_adapter,
+        has_external_24v_adapter=effective_24v,
         warnings=warnings,
         status="staged",
     )

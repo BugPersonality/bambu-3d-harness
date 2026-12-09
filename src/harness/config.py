@@ -157,7 +157,6 @@ P2S_RTSPS_PORT: Final[int] = 322
 MCP_STUDIO_RESOURCE_URI: Final[str] = "ui://3d-harness/studio.html"
 MCP_APP_MIME_TYPE: Final[str] = "text/html;profile=mcp-app"
 STUDIO_BUNDLE_TARGET_MAX_BYTES: Final[int] = 8 * 1024 * 1024  # 8 MiB build target
-STUDIO_BUNDLE_MAX_BYTES: Final[int] = STUDIO_BUNDLE_TARGET_MAX_BYTES  # Backwards-compat alias
 STUDIO_HTML_HARD_CAP_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB Antigravity resource hard cap
 STUDIO_LOOPBACK_HOST: Final[str] = "127.0.0.1"
 STAGED_AMS_DRY_FILENAME: Final[str] = "staged_ams_dry.json"

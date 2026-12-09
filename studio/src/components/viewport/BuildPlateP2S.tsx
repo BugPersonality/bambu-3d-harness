@@ -1,10 +1,11 @@
 import { useEffect, useMemo } from "react";
 import * as THREE from "three";
 import { Html } from "@react-three/drei";
+import type { CalibrationProfile } from "../../types/studio";
 import {
-  P2S_BUILD_VOLUME_MM,
-  P2S_CUTTER_EXCLUSION_MM,
-  P2S_SAFE_AMS_ENVELOPE_MM,
+  resolveBuildVolumeMm,
+  resolveCutterExclusionMm,
+  resolveSafeAmsEnvelopeMm,
 } from "../../lib/coords";
 
 interface BuildPlateP2SProps {
@@ -12,6 +13,7 @@ interface BuildPlateP2SProps {
   darkViewport: boolean;
   outOfBounds: boolean;
   cutterWarning: boolean;
+  calibration?: Partial<CalibrationProfile> | null;
   showLabels?: boolean;
   htmlPortal?: React.RefObject<HTMLElement | null>;
 }
@@ -21,12 +23,13 @@ export function BuildPlateP2S({
   darkViewport,
   outOfBounds,
   cutterWarning,
+  calibration = null,
   showLabels = true,
   htmlPortal,
 }: BuildPlateP2SProps) {
-  const [sizeX, sizeY, sizeZ] = P2S_BUILD_VOLUME_MM;
-  const [amsX, amsY, amsZ] = P2S_SAFE_AMS_ENVELOPE_MM;
-  const [cutX, cutY] = P2S_CUTTER_EXCLUSION_MM;
+  const [sizeX, sizeY, sizeZ] = resolveBuildVolumeMm(calibration);
+  const [amsX, amsY, amsZ] = resolveSafeAmsEnvelopeMm(calibration);
+  const [cutX, cutY] = resolveCutterExclusionMm(calibration);
   const halfX = sizeX / 2;
   const halfZ = sizeY / 2;
 
@@ -182,7 +185,7 @@ export function BuildPlateP2S({
             style={{ pointerEvents: "none" }}
           >
             <div className="rounded bg-red-950/85 border border-red-500/40 px-1.5 py-0.5 text-[9px] font-mono text-red-200 whitespace-nowrap">
-              Cutter 18×28 mm
+              Cutter {cutX}×{cutY} mm
             </div>
           </Html>
           <Html
@@ -192,7 +195,7 @@ export function BuildPlateP2S({
             style={{ pointerEvents: "none" }}
           >
             <div className="text-[9px] font-mono uppercase tracking-widest text-slate-400/80 whitespace-nowrap select-none">
-              P2S Front · 256×256 mm PEI
+              P2S Front · {sizeX}×{sizeY} mm PEI
             </div>
           </Html>
         </>

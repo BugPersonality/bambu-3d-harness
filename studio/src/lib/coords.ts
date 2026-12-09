@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type {
   BRepFaceMeta,
+  CalibrationProfile,
   GeometryQAReport,
   GlbAssetExtras,
   LoadedModelData,
@@ -14,6 +15,83 @@ export const P2S_SAFE_AMS_ENVELOPE_MM: Vec3 = [245, 245, 250];
 export const P2S_CUTTER_EXCLUSION_MM: [number, number] = [18, 28];
 export const GLB_BBOX_TOLERANCE_MM = 0.5;
 export const BED_FOOTPRINT_Y_MAX_MM = 0.15;
+export const OVERHANG_HIGH_RISK_AREA_MM2 = 5.0;
+export const OVERHANG_WARN_AREA_MM2 = 25.0;
+export const DEFAULT_PLA_OVERHANG_ANGLES_DEG = { safeDeg: 45, warnMaxDeg: 55 } as const;
+export const DEFAULT_PETG_CF_OVERHANG_ANGLES_DEG = { safeDeg: 40, warnMaxDeg: 50 } as const;
+
+function isPositiveFiniteVec3(v: unknown): v is Vec3 {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    v.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
+  );
+}
+
+function isPositiveFiniteVec2(v: unknown): v is [number, number] {
+  return (
+    Array.isArray(v) &&
+    v.length === 2 &&
+    v.every((n) => typeof n === "number" && Number.isFinite(n) && n > 0)
+  );
+}
+
+/**
+ * Resolve build volume `[X, Y, Z]` mm from `CalibrationProfile`, falling back to P2S 256³ mm.
+ */
+export function resolveBuildVolumeMm(
+  calibration: Partial<CalibrationProfile> | null | undefined
+): Vec3 {
+  const raw = calibration?.build_volume_mm;
+  return isPositiveFiniteVec3(raw) ? [raw[0], raw[1], raw[2]] : [...P2S_BUILD_VOLUME_MM];
+}
+
+/**
+ * Resolve safe AMS envelope `[X, Y, Z]` mm from `CalibrationProfile`, falling back to 245×245×250 mm.
+ */
+export function resolveSafeAmsEnvelopeMm(
+  calibration: Partial<CalibrationProfile> | null | undefined
+): Vec3 {
+  const raw = calibration?.safe_ams_envelope_mm;
+  return isPositiveFiniteVec3(raw) ? [raw[0], raw[1], raw[2]] : [...P2S_SAFE_AMS_ENVELOPE_MM];
+}
+
+/**
+ * Resolve front-left cutter exclusion zone `[X, Y]` mm from `CalibrationProfile`, falling back to 18×28 mm.
+ */
+export function resolveCutterExclusionMm(
+  calibration: Partial<CalibrationProfile> | null | undefined
+): [number, number] {
+  const raw = calibration?.cutter_exclusion_zone_mm;
+  return isPositiveFiniteVec2(raw) ? [raw[0], raw[1]] : [...P2S_CUTTER_EXCLUSION_MM];
+}
+
+/**
+ * Resolve material overhang thresholds (`safeDeg`, `warnMaxDeg`) from `CalibrationProfile`,
+ * falling back to P2S defaults (PLA 45°/55°, PETG-CF 40°/50°).
+ */
+export function resolveOverhangThresholdsDeg(
+  materialId: string,
+  calibration: Partial<CalibrationProfile> | null | undefined
+): { safeDeg: number; warnMaxDeg: number } {
+  const mat = calibration?.materials?.[materialId];
+  const safe = mat?.overhang_safe_deg;
+  const warnMax = mat?.overhang_warn_max_deg;
+  if (
+    typeof safe === "number" &&
+    typeof warnMax === "number" &&
+    Number.isFinite(safe) &&
+    Number.isFinite(warnMax) &&
+    safe > 0 &&
+    warnMax > safe &&
+    warnMax <= 90
+  ) {
+    return { safeDeg: safe, warnMaxDeg: warnMax };
+  }
+  return materialId === "petg_cf"
+    ? { ...DEFAULT_PETG_CF_OVERHANG_ANGLES_DEG }
+    : { ...DEFAULT_PLA_OVERHANG_ANGLES_DEG };
+}
 
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
@@ -85,9 +163,19 @@ export function verifyBboxAgainstQa(
   qaGeometry: GeometryQAReport | null | undefined,
   extras: GlbAssetExtras | null
 ): string | null {
+  if (
+    !Array.isArray(renderedBboxCadMm) ||
+    renderedBboxCadMm.length !== 3 ||
+    !renderedBboxCadMm.every(Number.isFinite)
+  ) {
+    return `BBox mismatch vs QA: rendered bounding box contains non-finite values (${renderedBboxCadMm.join("×")} mm)`;
+  }
   const expected = qaGeometry?.bbox_mm ?? extras?.source_bbox_mm ?? null;
   if (!expected || expected.length !== 3) {
     return null;
+  }
+  if (!expected.every(Number.isFinite)) {
+    return `BBox mismatch vs QA: expected bounding box contains non-finite values (${expected.join("×")} mm)`;
   }
   const diffs = [
     Math.abs(renderedBboxCadMm[0] - expected[0]),
@@ -95,7 +183,7 @@ export function verifyBboxAgainstQa(
     Math.abs(renderedBboxCadMm[2] - expected[2]),
   ];
   const maxDiff = Math.max(...diffs);
-  if (maxDiff > GLB_BBOX_TOLERANCE_MM) {
+  if (!Number.isFinite(maxDiff) || maxDiff > GLB_BBOX_TOLERANCE_MM) {
     return (
       `BBox mismatch vs QA (max Δ=${maxDiff.toFixed(2)} mm > ±${GLB_BBOX_TOLERANCE_MM} mm): ` +
       `rendered ${renderedBboxCadMm.map((v) => v.toFixed(1)).join("×")} mm vs ` +

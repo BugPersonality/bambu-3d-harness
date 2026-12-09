@@ -2,6 +2,7 @@ import type {
   AmsTrayInfo,
   CalibrationProfile,
   PrinterTelemetrySnapshot,
+  StagedPrintTicket,
 } from "../types/studio";
 
 export const DEFAULT_AMS_PLA_MAX_TEMP_C = 48;
@@ -41,6 +42,16 @@ export interface AmsDryingInterlockInput {
   rotateTray: boolean;
   telemetry: PrinterTelemetrySnapshot | null | undefined;
   calibration: Partial<CalibrationProfile> | null | undefined;
+  amsId?: number | null;
+}
+
+export interface PrintNozzleStatus {
+  reportedMm: number | null;
+  expectedMm: number;
+  reportedLabel: string;
+  unknown: boolean;
+  mismatch: boolean;
+  blockedReason: string | null;
 }
 
 export interface AmsDryingInterlockResult {
@@ -120,15 +131,30 @@ export function isTrayPlaSensitiveOrUnknown(tray: {
 /**
  * Resolve the active AMS trays to inspect, preferring live telemetry and falling back
  * to the workshop calibration slot map when live tray telemetry is absent.
+ * When `amsId` is specified, trays carrying `ams_id` are scoped to that AMS unit, while
+ * any tray omitting `ams_id` is retained (fail-closed).
  */
 export function resolveTraysToCheck(
   telemetry: PrinterTelemetrySnapshot | null | undefined,
-  calibration: Partial<CalibrationProfile> | null | undefined
+  calibration: Partial<CalibrationProfile> | null | undefined,
+  amsId?: number | null
 ): AmsTrayInfo[] {
+  const targetAmsId =
+    typeof amsId === "number" && Number.isInteger(amsId) && amsId >= 0 ? amsId : null;
+
   if (telemetry && telemetry.ams_trays.length > 0) {
-    return telemetry.ams_trays;
+    if (targetAmsId === null) {
+      return telemetry.ams_trays;
+    }
+    return telemetry.ams_trays.filter((t) => {
+      const trayAmsId = (t as Partial<AmsTrayInfo>).ams_id;
+      return trayAmsId == null || trayAmsId === targetAmsId;
+    });
   }
   if (calibration?.ams_slots && calibration.ams_slots.length > 0) {
+    if (targetAmsId !== null && targetAmsId !== 0) {
+      return [];
+    }
     return calibration.ams_slots.map((s) => ({
       ams_id: 0,
       slot: s.slot,
@@ -149,11 +175,52 @@ export function resolveTraysToCheck(
 }
 
 /**
+ * Safely inspect `telemetry.nozzle_diameter_mm` (which may be `null` when unreported)
+ * against the staged ticket / calibration expectation without throwing.
+ */
+export function evaluatePrintNozzleStatus(
+  telemetry: PrinterTelemetrySnapshot | null | undefined,
+  stagedPrint: Pick<StagedPrintTicket, "expected_nozzle_mm"> | null | undefined,
+  calibration: Partial<CalibrationProfile> | null | undefined
+): PrintNozzleStatus {
+  const expectedRaw = stagedPrint?.expected_nozzle_mm ?? calibration?.nozzle_diameter_mm ?? 0.4;
+  const expectedMm =
+    typeof expectedRaw === "number" && Number.isFinite(expectedRaw) && expectedRaw > 0
+      ? expectedRaw
+      : 0.4;
+  const rawReported = telemetry?.nozzle_diameter_mm ?? null;
+  const reportedMm =
+    typeof rawReported === "number" && Number.isFinite(rawReported) && rawReported > 0
+      ? rawReported
+      : null;
+  const reportedLabel = reportedMm != null ? `${reportedMm.toFixed(1)} mm` : "Unknown";
+  const unknown = telemetry != null && reportedMm == null;
+  const mismatch =
+    telemetry != null && reportedMm != null && Math.abs(reportedMm - expectedMm) > 0.01;
+
+  let blockedReason: string | null = null;
+  if (unknown) {
+    blockedReason = `Nozzle diameter Unknown in printer telemetry (expected ${expectedMm.toFixed(1)} mm) — verify installed nozzle before starting print.`;
+  } else if (mismatch) {
+    blockedReason = `Nozzle diameter mismatch: printer reports ${reportedLabel} but plate expects ${expectedMm.toFixed(1)} mm.`;
+  }
+
+  return {
+    reportedMm,
+    expectedMm,
+    reportedLabel,
+    unknown,
+    mismatch,
+    blockedReason,
+  };
+}
+
+/**
  * Pure fail-closed UI interlock evaluator for AMS 2 Pro active drying.
  * Mirrors backend `validate_ams_drying`:
- * - Hard-blocks offline/unknown printer
+ * - Hard-blocks missing/offline/unknown printer telemetry
  * - Hard-blocks non-finite or out-of-bounds temperature (30–85 °C) and duration (1–24 h)
- * - Hard-blocks >48 °C (or calibration cap) if any PLA/TPU/PVA/BVOH/unknown tray is loaded
+ * - Hard-blocks >48 °C (or calibration cap) if any PLA/PLA+/TPU/PVA/BVOH/unknown tray is loaded
  * - Hard-blocks >48 °C unless human explicitly confirms physical PLA removal
  * - Hard-blocks drying during active print without external 24V/4A adapter
  * - Hard-blocks spool rotation during active print
@@ -161,16 +228,22 @@ export function resolveTraysToCheck(
 export function evaluateAmsDryingInterlock(
   input: AmsDryingInterlockInput
 ): AmsDryingInterlockResult {
-  const { tempC, durationH, plaRemovedConfirmed, rotateTray, telemetry, calibration } = input;
+  const { tempC, durationH, plaRemovedConfirmed, rotateTray, telemetry, calibration, amsId } = input;
   const plaMaxTempC = resolveAmsPlaMaxTempC(calibration);
-  const traysToCheck = resolveTraysToCheck(telemetry, calibration);
+  const traysToCheck = resolveTraysToCheck(telemetry, calibration, amsId);
   const blockingPlaTrays: BlockingAmsTray[] = traysToCheck
     .map((t) => ({ slot: t.slot, ...isTrayPlaSensitiveOrUnknown(t) }))
     .filter((t) => t.sensitive);
 
-  const tempValid = Number.isFinite(tempC);
-  const durationValid = Number.isFinite(durationH);
-  const requiresPlaRemoval = !tempValid || tempC > plaMaxTempC;
+  const tempFinite = typeof tempC === "number" && Number.isFinite(tempC);
+  const durationFinite = typeof durationH === "number" && Number.isFinite(durationH);
+  const tempValid =
+    tempFinite && tempC >= AMS_DRY_MIN_TEMP_C && tempC <= AMS_DRY_MAX_TEMP_C;
+  const durationValid =
+    durationFinite &&
+    durationH >= AMS_DRY_MIN_DURATION_H &&
+    durationH <= AMS_DRY_MAX_DURATION_H;
+  const requiresPlaRemoval = !tempFinite || tempC > plaMaxTempC;
   const hasExternal24v = Boolean(
     telemetry?.has_external_24v_adapter ?? calibration?.has_external_24v_adapter ?? false
   );
@@ -181,26 +254,25 @@ export function evaluateAmsDryingInterlock(
 
   let hardBlockedReason: string | null = null;
 
-  if (
-    telemetry?.online === false ||
-    telemetry?.state === "OFFLINE" ||
-    telemetry?.state === "UNKNOWN"
-  ) {
-    const stateLabel = telemetry?.online === false ? "OFFLINE" : (telemetry?.state ?? "OFFLINE");
-    hardBlockedReason = `HARD BLOCK: Printer is ${stateLabel} — reconnect P2S before starting AMS drying.`;
-  } else if (!tempValid || tempC < AMS_DRY_MIN_TEMP_C || tempC > AMS_DRY_MAX_TEMP_C) {
-    hardBlockedReason = `Temperature outside ${AMS_DRY_MIN_TEMP_C}–${AMS_DRY_MAX_TEMP_C} °C bounds`;
+  if (!telemetry) {
+    hardBlockedReason =
+      "HARD BLOCK: Printer telemetry unavailable — reconnect P2S before starting AMS drying.";
   } else if (
-    !durationValid ||
-    durationH <= 0 ||
-    durationH > AMS_DRY_MAX_DURATION_H
+    telemetry.online === false ||
+    telemetry.state === "OFFLINE" ||
+    telemetry.state === "UNKNOWN"
   ) {
+    const stateLabel = telemetry.online === false ? "OFFLINE" : telemetry.state;
+    hardBlockedReason = `HARD BLOCK: Printer is ${stateLabel} — reconnect P2S before starting AMS drying.`;
+  } else if (!tempValid) {
+    hardBlockedReason = `Temperature outside ${AMS_DRY_MIN_TEMP_C}–${AMS_DRY_MAX_TEMP_C} °C bounds`;
+  } else if (!durationValid) {
     hardBlockedReason = `Duration outside ${AMS_DRY_MIN_DURATION_H}–${AMS_DRY_MAX_DURATION_H} h bounds`;
   } else if (requiresPlaRemoval && blockingPlaTrays.length > 0) {
     const slots = blockingPlaTrays.map((t) => `Slot ${t.slot} (${t.label})`).join(", ");
-    hardBlockedReason = `HARD BLOCK (>${plaMaxTempC} °C): Remove PLA/TPU/unknown spools first — detected in ${slots}.`;
+    hardBlockedReason = `HARD BLOCK (>${plaMaxTempC} °C): Remove PLA / PLA+ / TPU / PVA / BVOH / unknown spools first — detected in ${slots}.`;
   } else if (requiresPlaRemoval && !plaRemovedConfirmed) {
-    hardBlockedReason = `HARD BLOCK (>${plaMaxTempC} °C): Explicit human confirmation of physical PLA removal required.`;
+    hardBlockedReason = `HARD BLOCK (>${plaMaxTempC} °C): Explicit human confirmation of physical PLA / PLA+ / TPU / PVA / BVOH / unknown spool removal required.`;
   } else if (printerActive && !hasExternal24v) {
     hardBlockedReason =
       "HARD BLOCK: P2S Combo requires external 24V/4A adapter to dry while printing.";

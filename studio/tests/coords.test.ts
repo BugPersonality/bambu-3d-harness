@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as THREE from "three";
+import { createOverhangShaderMaterial } from "../src/components/viewport/OverhangMaterial.ts";
 import {
   applySectionToPlane,
   cadToThreeMm,
@@ -10,7 +11,16 @@ import {
   formatDuration,
   formatMm,
   normalThreeToCad,
+  OVERHANG_HIGH_RISK_AREA_MM2,
+  OVERHANG_WARN_AREA_MM2,
+  P2S_BUILD_VOLUME_MM,
+  P2S_CUTTER_EXCLUSION_MM,
+  P2S_SAFE_AMS_ENVELOPE_MM,
+  resolveBuildVolumeMm,
+  resolveCutterExclusionMm,
   resolveModelTransform,
+  resolveOverhangThresholdsDeg,
+  resolveSafeAmsEnvelopeMm,
   threeToCadMm,
   verifyBboxAgainstQa,
 } from "../src/lib/coords.ts";
@@ -63,6 +73,65 @@ test("verifyBboxAgainstQa passes within ±0.5 mm and flags drift beyond toleranc
     null
   );
   assert.ok(verifyBboxAgainstQa([45, 30, 20], null, { source_bbox_mm: [40, 30, 20] }));
+
+  // Non-finite rendered or expected bbox values MUST return a mismatch warning (never silently pass)
+  assert.match(verifyBboxAgainstQa([Number.NaN, 30, 20], qa, null) ?? "", /non-finite/i);
+  assert.match(verifyBboxAgainstQa([Number.POSITIVE_INFINITY, 30, 20], null, null) ?? "", /non-finite/i);
+  assert.match(
+    verifyBboxAgainstQa([40, 30, 20], { ...qa, bbox_mm: [40, Number.NaN, 20] }, null) ?? "",
+    /non-finite/i
+  );
+  assert.match(
+    verifyBboxAgainstQa([40, 30, 20], null, { source_bbox_mm: [40, 30, Number.NEGATIVE_INFINITY] }) ?? "",
+    /non-finite/i
+  );
+});
+
+test("calibration resolvers read valid overrides and fall back safely to P2S defaults", () => {
+  assert.deepEqual(resolveBuildVolumeMm(null), P2S_BUILD_VOLUME_MM);
+  assert.deepEqual(resolveSafeAmsEnvelopeMm(null), P2S_SAFE_AMS_ENVELOPE_MM);
+  assert.deepEqual(resolveCutterExclusionMm(null), P2S_CUTTER_EXCLUSION_MM);
+  assert.deepEqual(resolveOverhangThresholdsDeg("pla_basic", null), { safeDeg: 45, warnMaxDeg: 55 });
+  assert.deepEqual(resolveOverhangThresholdsDeg("petg_cf", null), { safeDeg: 40, warnMaxDeg: 50 });
+
+  // Malformed/non-finite values fall back safely
+  assert.deepEqual(resolveBuildVolumeMm({ build_volume_mm: [Number.NaN, 256, 256] }), P2S_BUILD_VOLUME_MM);
+  assert.deepEqual(resolveSafeAmsEnvelopeMm({ safe_ams_envelope_mm: [-1, 200, 200] }), P2S_SAFE_AMS_ENVELOPE_MM);
+  assert.deepEqual(resolveCutterExclusionMm({ cutter_exclusion_zone_mm: [0, 28] }), P2S_CUTTER_EXCLUSION_MM);
+
+  // Valid custom overrides are respected
+  const customCal = {
+    build_volume_mm: [300, 300, 320] as [number, number, number],
+    safe_ams_envelope_mm: [280, 280, 300] as [number, number, number],
+    cutter_exclusion_zone_mm: [20, 30] as [number, number],
+    materials: {
+      pla_basic: { overhang_safe_deg: 42, overhang_warn_max_deg: 52 },
+      petg_cf: { overhang_safe_deg: 38, overhang_warn_max_deg: 48 },
+    },
+  };
+  assert.deepEqual(resolveBuildVolumeMm(customCal), [300, 300, 320]);
+  assert.deepEqual(resolveSafeAmsEnvelopeMm(customCal), [280, 280, 300]);
+  assert.deepEqual(resolveCutterExclusionMm(customCal), [20, 30]);
+  assert.deepEqual(resolveOverhangThresholdsDeg("pla_basic", customCal), { safeDeg: 42, warnMaxDeg: 52 });
+  assert.deepEqual(resolveOverhangThresholdsDeg("petg_cf", customCal), { safeDeg: 38, warnMaxDeg: 48 });
+
+  // Overhang area thresholds match backend geometry_checks.py
+  assert.equal(OVERHANG_HIGH_RISK_AREA_MM2, 5.0);
+  assert.equal(OVERHANG_WARN_AREA_MM2, 25.0);
+
+  // Overhang shader material reads calibration thresholds and falls back to defaults
+  const defaultPlaMat = createOverhangShaderMaterial({ materialId: "pla_basic" });
+  assert.equal(defaultPlaMat.uniforms.uSafeDeg.value, 45);
+  assert.equal(defaultPlaMat.uniforms.uWarnMaxDeg.value, 55);
+  defaultPlaMat.dispose();
+
+  const customPetgMat = createOverhangShaderMaterial({
+    materialId: "petg_cf",
+    calibration: customCal,
+  });
+  assert.equal(customPetgMat.uniforms.uSafeDeg.value, 38);
+  assert.equal(customPetgMat.uniforms.uWarnMaxDeg.value, 48);
+  customPetgMat.dispose();
 });
 
 test("findBrepFaceByTriangle resolves sorted and unsorted inclusive triangle ranges", () => {

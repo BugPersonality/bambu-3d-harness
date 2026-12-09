@@ -86,6 +86,8 @@ def rasterize_mesh_view(
     bg_rgb: tuple[int, int, int] = DEFAULT_BG_PANEL_RGB,
 ) -> RasterViewResult:
     """Exact per-pixel NumPy Z-buffer orthographic/isometric shaded rasterizer."""
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Raster dimensions must be positive, got ({width}, {height})")
     verts = np.asarray(vertices, dtype=np.float64)
     tris = np.asarray(triangles, dtype=np.int64)
     if len(verts) == 0 or len(tris) == 0:
@@ -99,6 +101,12 @@ def rasterize_mesh_view(
             axis_right_2d=(1.0, 0.0),
             axis_up_2d=(0.0, -1.0),
         )
+    if verts.ndim != 2 or verts.shape[1] != 3 or not np.all(np.isfinite(verts)):
+        raise ValueError("Rasterizer requires finite (N, 3) vertex coordinates")
+    if tris.ndim != 2 or tris.shape[1] != 3:
+        raise ValueError(f"Rasterizer requires (M, 3) triangle indices, got shape {tris.shape}")
+    if int(tris.min()) < 0 or int(tris.max()) >= len(verts):
+        raise ValueError("Rasterizer triangle indices out of vertex array bounds")
 
     bmin = verts.min(axis=0)
     bmax = verts.max(axis=0)
@@ -114,7 +122,11 @@ def rasterize_mesh_view(
     span_u = max(u_max - u_min, 1e-3)
     span_v = max(v_max - v_min, 1e-3)
 
-    if fixed_scale_px_per_mm is not None and fixed_scale_px_per_mm > 0.0:
+    if (
+        fixed_scale_px_per_mm is not None
+        and math.isfinite(fixed_scale_px_per_mm)
+        and fixed_scale_px_per_mm > 0.0
+    ):
         scale = fixed_scale_px_per_mm
     else:
         avail_w = max(10.0, width * (1.0 - 2.0 * margin_ratio))

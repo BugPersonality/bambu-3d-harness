@@ -14,8 +14,10 @@ type OrbitControlsImpl = ComponentRef<typeof OrbitControls>;
  * on a SINGLE shared WebGL `<Canvas>` to stay strictly within WebGL context budgets.
  */
 export function DiffViewport() {
-  const { prevModel, model: currModel, payload, viewport } = useStudio();
+  const { prevModel, prevModelError, model: currModel, modelError, payload, viewport } =
+    useStudio();
   const { filamentPreset, overrideSpoolColor, darkViewport, showPlate, showOverhang } = viewport;
+  const calibration = payload?.calibration ?? null;
   const prevLabel = payload?.prev_iteration ?? "v(n-1)";
   const currLabel = payload?.active_iteration ?? "v(n)";
 
@@ -67,6 +69,10 @@ export function DiffViewport() {
             <span className="text-slate-400">
               {prevModel.bboxSizeCadMm.map((v) => v.toFixed(1)).join("×")} mm
             </span>
+          ) : prevModelError ? (
+            <span className="text-red-300" data-testid="diff-prev-model-error">
+              Load failed: {prevModelError}
+            </span>
           ) : (
             <span className="text-slate-500">No previous iteration</span>
           )}
@@ -82,6 +88,10 @@ export function DiffViewport() {
           {currModel ? (
             <span className="text-slate-400">
               {currModel.bboxSizeCadMm.map((v) => v.toFixed(1)).join("×")} mm
+            </span>
+          ) : modelError ? (
+            <span className="text-red-300" data-testid="diff-curr-model-error">
+              Load failed: {modelError}
             </span>
           ) : (
             <span className="text-slate-500">No active model</span>
@@ -117,12 +127,14 @@ export function DiffViewport() {
             darkViewport={darkViewport}
             outOfBounds={false}
             cutterWarning={false}
+            calibration={calibration}
             showLabels={false}
           />
           {prevModel && (
             <ModelMesh
               model={prevModel}
               filamentPreset={filamentPreset}
+              calibration={calibration}
               overrideSpoolColor={overrideSpoolColor}
               showOverhang={showOverhang}
               showEdges
@@ -158,12 +170,14 @@ export function DiffViewport() {
             darkViewport={darkViewport}
             outOfBounds={false}
             cutterWarning={false}
+            calibration={calibration}
             showLabels={false}
           />
           {currModel && (
             <ModelMesh
               model={currModel}
               filamentPreset={filamentPreset}
+              calibration={calibration}
               overrideSpoolColor={overrideSpoolColor}
               showOverhang={showOverhang}
               showEdges

@@ -169,6 +169,33 @@ def test_pre_tool_guard_file_tool_lock_and_symlink_enforcement(
             'Path("__V1__/model.py").open("w").write("x")\n'
             "EOF"
         ),
+        # Phase 2A shell lexer/policy hardening regressions:
+        "echo ok & rm -rf __V1__",
+        "echo $'\\'' ; rm -rf __V1__",
+        "$'rm' -rf __V1__",
+        "$'\\x72\\x6d' -rf __V1__",
+        "python3 <<EOF | cat\nopen('__V1__/model.py','w').write('x')\nEOF",
+        "python3 <<1\nopen('__V1__/model.py','w').write('x')\n1",
+        "python3 <<E'O'F\nopen('__V1__/model.py','w').write('x')\nEOF",
+        "bash <<< 'rm -rf __V1__'",
+        "rm \\\n-rf __V1__",
+        "echo x \\\n> __V1__/model.py",
+        "bash \\\n-c 'rm -rf __V1__'",
+        "! rm -rf __V1__",
+        "if true; then rm -rf __V1__; fi",
+        "env -u FOO rm -rf __V1__",
+        "env -C __V1__ rm model.py",
+        "env -S 'rm -rf __V1__'",
+        "uv run --extra dev python -c \"open('__V1__/model.py','w').write('x')\"",
+        "find __V1__ -exec env rm -rf {} \\;",
+        "xargs rm -rf <<EOF\n__V1__\nEOF",
+        "echo __V1__ | xargs uv run python -c \"import os,sys; os.unlink(sys.argv[1])\"",
+        "cp -t __V1__ /tmp/a.py",
+        "mv --target-directory=__V1__ /tmp/a.py",
+        "python3 -c \"from pathlib import Path; open(Path('__V1__/model.py'), 'w').write('x')\"",
+        "{ cd __PROJ__/iterations; }; rm -rf v001",
+        "echo x >__PROJ__/iterations/'v001'/model.py",
+        "rm -rf __ROOT__/projects",
     ],
 )
 def test_pre_tool_guard_blocks_locked_shell_bypasses(
@@ -176,7 +203,11 @@ def test_pre_tool_guard_blocks_locked_shell_bypasses(
     cmd_template: str,
 ) -> None:
     proj_dir = locked_hook_project["proj_dir"]
-    cmd = cmd_template.replace("__V1__", str(locked_hook_project["v1"]))
+    cmd = (
+        cmd_template.replace("__V1__", str(locked_hook_project["v1"]))
+        .replace("__PROJ__", str(proj_dir))
+        .replace("__ROOT__", str(locked_hook_project["root"]))
+    )
     res = invoke_pre_tool_hook(
         {
             "hookEventName": "PreToolUse",
@@ -308,6 +339,15 @@ def test_pre_tool_guard_main_fails_closed_on_unexpected_exception() -> None:
         "python3 << EOF\nimport paho.mqtt.client as mqtt\nEOF",
         "python3 <<'EOF'\nfrom harness.printer.p2s_adapter import ImplicitFTP_TLS\nEOF",
         "echo $(python3 -c 'from harness.printer.p2s_adapter import BambuP2SLanAdapter')",
+        # Phase 2A printer & workshop/config bypass regressions
+        "rg foo & mosquitto_pub -h 192.168.1.50 -p 8883 -t device/SN/request -m '{}'",
+        "python3 <<EOF | cat\nfrom harness.printer.lan_adapter import BambuP2SLanAdapter\nEOF",
+        "bash <<< 'nc 192.168.1.50 8883'",
+        "echo '{}' > ~/.gemini/config/CONFIG.JSON",
+        "echo '{}' > ~/.GEMINI/config/config.json",
+        "rm -rf ~/.gemini/config",
+        "echo '{}' > workshop/printer-calibration.json",
+        "rm -rf workshop",
     ],
 )
 def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str) -> None:
@@ -357,19 +397,42 @@ def test_pre_tool_guard_allows_safe_commands(safe_cmd: str) -> None:
 
 
 def test_pre_tool_guard_blocks_gemini_config_write_and_handles_malformed_json() -> None:
-    # Direct write to ~/.gemini/config/config.json via write_file is denied
-    res_cfg = invoke_pre_tool_hook(
+    # Direct write to ~/.gemini/config/config.json (incl. APFS case variants & parent delete)
+    for tool_name, target_path in (
+        ("write_file", "~/.gemini/config/config.json"),
+        ("write_file", "~/.gemini/config/CONFIG.JSON"),
+        ("edit_file", "~/.GEMINI/config/config.json"),
+        ("delete_file", "~/.gemini/config"),
+        ("write_file", str(REPO_ROOT / "workshop" / "printer-calibration.json")),
+        ("edit_file", str(REPO_ROOT / "workshop" / "printer-profile.md")),
+        ("delete_file", str(REPO_ROOT / "workshop")),
+    ):
+        res_cfg = invoke_pre_tool_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(REPO_ROOT),
+                "toolCall": {
+                    "id": "call_cfg",
+                    "name": tool_name,
+                    "args": {"Path": target_path, "Content": "{}"},
+                },
+            }
+        )
+        assert res_cfg["decision"] == "deny", f"Expected deny for {tool_name} {target_path!r}"
+
+    # Read-only access to workshop/ must remain allowed
+    res_ws_read = invoke_pre_tool_hook(
         {
             "hookEventName": "PreToolUse",
             "cwd": str(REPO_ROOT),
             "toolCall": {
-                "id": "call_cfg",
-                "name": "write_file",
-                "args": {"Path": "~/.gemini/config/config.json", "Content": "{}"},
+                "id": "call_ws_read",
+                "name": "read_file",
+                "args": {"Path": str(REPO_ROOT / "workshop" / "printer-calibration.json")},
             },
         }
     )
-    assert res_cfg["decision"] == "deny"
+    assert res_ws_read["decision"] == "allow"
 
     # Malformed / empty stdin fails safely without crashing
     assert invoke_pre_tool_hook("{not valid json")["decision"] == "allow"

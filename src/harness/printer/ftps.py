@@ -78,10 +78,19 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
             self.timeout,
             source_address=self.source_address,
         )
-        self.af = raw_sock.family
-        self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
-        self.file = self.sock.makefile("r", encoding=self.encoding)
-        self.welcome = self.getresp()
+        try:
+            self.af = raw_sock.family
+            self.sock = self.context.wrap_socket(raw_sock, server_hostname=self.host)
+            self.file = self.sock.makefile("r", encoding=self.encoding)
+            self.welcome = self.getresp()
+        except Exception:
+            if getattr(self, "sock", None) is not None:
+                with contextlib.suppress(OSError, AttributeError):
+                    self.close()
+            else:
+                with contextlib.suppress(OSError, AttributeError):
+                    raw_sock.close()
+            raise
         return self.welcome
 
     def ntransfercmd(
@@ -93,11 +102,16 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
         conn, size = ftplib.FTP.ntransfercmd(self, cmd, rest)
         if getattr(self, "_prot_p", False):
             session = getattr(self.sock, "session", None)
-            conn = self.context.wrap_socket(
-                conn,
-                server_hostname=self.host,
-                session=session,
-            )
+            try:
+                conn = self.context.wrap_socket(
+                    conn,
+                    server_hostname=self.host,
+                    session=session,
+                )
+            except Exception:
+                with contextlib.suppress(OSError, AttributeError):
+                    conn.close()
+                raise
         return conn, size
 
     def storbinary(

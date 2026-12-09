@@ -60,10 +60,13 @@ export function parseGlbAssetExtras(buffer: ArrayBuffer): GlbAssetExtras | null 
   }
 }
 
-function mergeGeometriesSimple(
+export function mergeGeometriesSimple(
   geometries: THREE.BufferGeometry[],
   disposeInputs = false
 ): THREE.BufferGeometry {
+  if (geometries.length === 0) {
+    return new THREE.BufferGeometry();
+  }
   if (geometries.length === 1) {
     return geometries[0];
   }
@@ -175,11 +178,50 @@ function finalizeGeometryBounds(
 ): LoadedModelData {
   ensureBvhPatched();
 
+  const posAttr = geometry.getAttribute("position");
+  const triangleCount = geometry.index
+    ? Math.floor(geometry.index.count / 3)
+    : posAttr
+      ? Math.floor(posAttr.count / 3)
+      : 0;
+
+  if (!posAttr || triangleCount <= 0) {
+    geometry.dispose();
+    throw new Error(`Loaded ${format.toUpperCase()} geometry contains zero triangles`);
+  }
+
+  for (let i = 0; i < posAttr.count; i++) {
+    if (
+      !Number.isFinite(posAttr.getX(i)) ||
+      !Number.isFinite(posAttr.getY(i)) ||
+      !Number.isFinite(posAttr.getZ(i))
+    ) {
+      geometry.dispose();
+      throw new Error(
+        `Loaded ${format.toUpperCase()} geometry contains non-finite (NaN/Infinity) vertex coordinates`
+      );
+    }
+  }
+
   if (!geometry.getAttribute("normal")) {
     geometry.computeVertexNormals();
   }
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
+
+  if (
+    !geometry.boundingBox ||
+    geometry.boundingBox.isEmpty() ||
+    !Number.isFinite(geometry.boundingBox.min.x) ||
+    !Number.isFinite(geometry.boundingBox.min.y) ||
+    !Number.isFinite(geometry.boundingBox.min.z) ||
+    !Number.isFinite(geometry.boundingBox.max.x) ||
+    !Number.isFinite(geometry.boundingBox.max.y) ||
+    !Number.isFinite(geometry.boundingBox.max.z)
+  ) {
+    geometry.dispose();
+    throw new Error(`Loaded ${format.toUpperCase()} geometry produced a non-finite bounding box`);
+  }
 
   // CRITICAL: indirect:true preserves exact triangle index ordering for B-Rep face lookup!
   try {
@@ -195,7 +237,7 @@ function finalizeGeometryBounds(
     new THREE.Vector3(scale, scale, scale)
   );
 
-  const localBox = geometry.boundingBox?.clone() ?? new THREE.Box3();
+  const localBox = geometry.boundingBox.clone();
   const worldBoxThree = localBox.applyMatrix4(matrix);
 
   // Transform Three.js Y-up mm bbox corners to CAD Z-up mm
@@ -230,12 +272,16 @@ function finalizeGeometryBounds(
     0.5 * (minCad[2] + maxCad[2]),
   ];
 
-  const posAttr = geometry.getAttribute("position");
-  const triangleCount = geometry.index
-    ? Math.floor(geometry.index.count / 3)
-    : posAttr
-      ? Math.floor(posAttr.count / 3)
-      : 0;
+  if (
+    !minCad.every(Number.isFinite) ||
+    !maxCad.every(Number.isFinite) ||
+    !bboxSizeCadMm.every(Number.isFinite) ||
+    !centerCadMm.every(Number.isFinite)
+  ) {
+    geometry.disposeBoundsTree?.();
+    geometry.dispose();
+    throw new Error(`Loaded ${format.toUpperCase()} geometry produced a non-finite CAD bounding box`);
+  }
 
   const brepFaces: BRepFaceMeta[] = Array.isArray(extras?.brep_faces) ? extras.brep_faces : [];
   const bboxWarning = verifyBboxAgainstQa(bboxSizeCadMm, qaGeometry, extras);
@@ -311,24 +357,44 @@ export function buildBrepFaceHighlightGeometry(
   const normAttr = sourceGeometry.getAttribute("normal");
   if (!posAttr) return null;
 
-  const triCount = face.last_tri - face.first_tri + 1;
+  const indexAttr = sourceGeometry.index;
+  const totalTriangles = indexAttr
+    ? Math.floor(indexAttr.count / 3)
+    : Math.floor(posAttr.count / 3);
+  if (totalTriangles <= 0) return null;
+
+  if (
+    !Number.isInteger(face.first_tri) ||
+    !Number.isInteger(face.last_tri) ||
+    face.first_tri < 0 ||
+    face.last_tri < face.first_tri ||
+    face.first_tri >= totalTriangles
+  ) {
+    return null;
+  }
+
+  // Clamp last_tri strictly against valid triangle count BEFORE allocating typed arrays
+  const startTri = face.first_tri;
+  const endTri = Math.min(face.last_tri, totalTriangles - 1);
+  const triCount = endTri - startTri + 1;
   if (triCount <= 0) return null;
 
   const positions = new Float32Array(triCount * 9);
   const normals = new Float32Array(triCount * 9);
-  const indexAttr = sourceGeometry.index;
 
   let writeIdx = 0;
-  for (let t = face.first_tri; t <= face.last_tri; t++) {
-    if (indexAttr) {
-      if (t * 3 + 2 >= indexAttr.count) break;
-    } else if (t * 3 + 2 >= posAttr.count) {
-      break;
-    }
+  for (let t = startTri; t <= endTri; t++) {
     const i0 = indexAttr ? indexAttr.getX(t * 3) : t * 3;
     const i1 = indexAttr ? indexAttr.getX(t * 3 + 1) : t * 3 + 1;
     const i2 = indexAttr ? indexAttr.getX(t * 3 + 2) : t * 3 + 2;
-    if (i0 >= posAttr.count || i1 >= posAttr.count || i2 >= posAttr.count) {
+    if (
+      i0 < 0 ||
+      i1 < 0 ||
+      i2 < 0 ||
+      i0 >= posAttr.count ||
+      i1 >= posAttr.count ||
+      i2 >= posAttr.count
+    ) {
       break;
     }
     for (const idx of [i0, i1, i2]) {
@@ -343,6 +409,8 @@ export function buildBrepFaceHighlightGeometry(
       writeIdx += 3;
     }
   }
+
+  if (writeIdx === 0) return null;
 
   const out = new THREE.BufferGeometry();
   out.setAttribute("position", new THREE.BufferAttribute(positions.subarray(0, writeIdx), 3));

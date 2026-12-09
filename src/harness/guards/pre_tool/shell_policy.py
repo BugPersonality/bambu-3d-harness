@@ -11,8 +11,11 @@ from harness.config import P2S_FTPS_PORT, P2S_MQTT_PORT
 from harness.guards.pre_tool.path_policy import check_single_path, normalize_target_path
 from harness.guards.pre_tool.shell_lexer import (
     extract_command_substitutions,
+    extract_herestring_payload,
     extract_inline_script_text,
     extract_primary_cmd,
+    extract_primary_cmd_with_cwd,
+    extract_redirection_targets,
     extract_script_path_candidates,
     extract_shell_c_payload,
     extract_xargs_target,
@@ -146,9 +149,9 @@ _SCRIPT_ADAPTER_ACTUATION_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _SCRIPT_FILE_MUTATION_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]|"
+    r"(?:\bopen\s*\((?:[^()]*|\([^()]*\))*,\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]|"
     r"\.\s*open\s*\(\s*(?:mode\s*=\s*)?['\"][rbtuU]*[wax+][rbtuUwax+]*['\"]|"
-    r"\bos\.open\s*\([^)]*(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|,\s*[12]\b)|"
+    r"\bos\.open\s*\((?:[^()]*|\([^()]*\))*(?:O_WRONLY|O_RDWR|O_CREAT|O_TRUNC|O_APPEND|,\s*[12]\b)|"
     r"write_text\b|write_bytes\b|"
     r"writeFile(?:Sync)?\b|appendFile(?:Sync)?\b|\bunlink\b|\brmtree\b|\bshutil\.|"
     r"\bos\.(?:remove|unlink|rename|replace|rmdir|removedirs|truncate|chmod|symlink|link)\b|"
@@ -164,11 +167,45 @@ _SCRIPT_SUBPROCESS_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 
-_REDIR_TARGET_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:^|[\s;&|)}])(?:\d?>>?|\d?>\||&>>?|\d?<>)\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|<>]+))"
-)
-
 _MAX_SHELL_RECURSION: Final[int] = 6
+
+_UV_VALUE_FLAGS: Final[frozenset[str]] = frozenset(
+    {
+        "--python",
+        "-p",
+        "--directory",
+        "-C",
+        "--project",
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--extra",
+        "--package",
+        "--env-file",
+        "--index-url",
+        "-i",
+        "--extra-index-url",
+        "--default-index",
+        "--index",
+        "--find-links",
+        "-f",
+        "--cache-dir",
+        "--config-file",
+        "--color",
+        "--link-mode",
+        "--python-preference",
+        "--resolution",
+        "--prerelease",
+        "--exclude-newer",
+        "--script",
+        "--gui-script",
+    }
+)
+_UV_CWD_FLAGS: Final[frozenset[str]] = frozenset({"--directory", "-C", "--project"})
 
 
 def _unwrap_uv_run(
@@ -183,39 +220,47 @@ def _unwrap_uv_run(
     run_idx = rest.index("run")
     effective_cwd = current_cwd
 
-    # Inspect flags before `run` for `--directory` / `-C` / `--project`
+    # Inspect flags before `run` for `--directory` / `-C` / `--project` and global value flags
     pre_idx = 0
     while pre_idx < run_idx:
         tok = rest[pre_idx]
-        if tok in {"--directory", "-C", "--project"} and pre_idx + 1 < run_idx:
-            effective_cwd = normalize_target_path(rest[pre_idx + 1], effective_cwd)
+        if tok in _UV_VALUE_FLAGS and pre_idx + 1 < run_idx:
+            if tok in _UV_CWD_FLAGS:
+                effective_cwd = normalize_target_path(rest[pre_idx + 1], effective_cwd)
             pre_idx += 2
             continue
-        if tok.startswith("--directory="):
-            effective_cwd = normalize_target_path(tok.split("=", 1)[1], effective_cwd)
+        if "=" in tok:
+            flag_name, flag_val = tok.split("=", 1)
+            if flag_name in _UV_CWD_FLAGS and flag_val:
+                effective_cwd = normalize_target_path(flag_val, effective_cwd)
         pre_idx += 1
 
     after_run = rest[run_idx + 1 :]
     pos = 0
-    value_flags = {"--python", "-p", "--directory", "-C", "--with", "--group", "--project"}
     while pos < len(after_run) and after_run[pos].startswith("-"):
         tok = after_run[pos]
         if tok == "--":
             pos += 1
             break
-        if tok in value_flags and pos + 1 < len(after_run):
-            if tok in {"--directory", "-C", "--project"}:
+        if tok in {"-m", "--module"} and pos + 1 < len(after_run):
+            return "python", ["-m", *after_run[pos + 1 :]], effective_cwd
+        if tok in _UV_VALUE_FLAGS and pos + 1 < len(after_run):
+            if tok in _UV_CWD_FLAGS:
                 effective_cwd = normalize_target_path(after_run[pos + 1], effective_cwd)
             pos += 2
             continue
-        if tok.startswith("--directory="):
-            effective_cwd = normalize_target_path(tok.split("=", 1)[1], effective_cwd)
+        if "=" in tok:
+            flag_name, flag_val = tok.split("=", 1)
+            if flag_name in _UV_CWD_FLAGS and flag_val:
+                effective_cwd = normalize_target_path(flag_val, effective_cwd)
         pos += 1
 
     if pos >= len(after_run):
         return cmd, rest, effective_cwd
 
-    inner_cmd, inner_rest = extract_primary_cmd(after_run[pos:])
+    inner_cmd, inner_rest, chdir_override = extract_primary_cmd_with_cwd(after_run[pos:])
+    if chdir_override:
+        effective_cwd = normalize_target_path(chdir_override, effective_cwd)
     if not inner_cmd:
         return cmd, rest, effective_cwd
     return inner_cmd, inner_rest, effective_cwd
@@ -334,7 +379,12 @@ def _check_find_destructive(
                 exec_tokens.append(rest[cur])
                 cur += 1
             if exec_tokens:
-                exec_cmd = os.path.basename(exec_tokens[0]).lower()
+                raw_exec_cmd, raw_exec_rest = extract_primary_cmd(exec_tokens)
+                exec_cmd, _exec_rest, _exec_cwd = _unwrap_uv_run(
+                    raw_exec_cmd, raw_exec_rest, effective_cwd
+                )
+                if not exec_cmd:
+                    exec_cmd = os.path.basename(exec_tokens[0]).lower()
                 if (
                     exec_cmd in _MUTATING_SHELL_CMDS
                     or exec_cmd in _SHELL_WRAPPERS
@@ -441,7 +491,10 @@ def _check_shell_printer_bypass(
     if (
         effective_cmd not in _BENIGN_SEARCH_OR_TEST_CMDS
         and not _is_benign_python_tool(effective_cmd, effective_rest)
-        and _WHOLE_CMD_PRINTER_FALLBACK_RE.search(segment)
+        and (
+            _WHOLE_CMD_PRINTER_FALLBACK_RE.search(segment)
+            or _HOST_PORT_SPACE_RE.search(segment)
+        )
     ):
         return {
             "decision": "deny",
@@ -466,12 +519,10 @@ def _check_shell_locked_writes(
     """Block destructive/mutating shell operations targeting LOCKED iterations or config.json."""
     # 1. Check shell output redirections (`>`, `>>`, `>|`, `&>`, `<>`) on the command header
     header_line = segment.split("\n", 1)[0]
-    for match in _REDIR_TARGET_RE.finditer(header_line):
-        target = match.group(1) or match.group(2) or match.group(3)
-        if target and target not in {"/dev/null", "&1", "&2"}:
-            deny = check_single_path(target, agent_cwd=effective_cwd, for_delete=False)
-            if deny is not None:
-                return deny
+    for target in extract_redirection_targets(header_line):
+        deny = check_single_path(target, agent_cwd=effective_cwd, for_delete=False)
+        if deny is not None:
+            return deny
 
     if not effective_cmd:
         return None
@@ -492,9 +543,39 @@ def _check_shell_locked_writes(
         ):
             for_delete = True
 
-        non_flag_args = [tok for tok in effective_rest if tok and not tok.startswith("-")]
-        if effective_cmd == "cp" and len(non_flag_args) >= 2:
-            targets_to_check = non_flag_args[-1:]
+        # Extract explicit target dir flags (`-t DIR`, `--target-directory[= ]DIR`)
+        explicit_target_dirs: list[str] = []
+        non_flag_args: list[str] = []
+        arg_idx = 0
+        while arg_idx < len(effective_rest):
+            tok = effective_rest[arg_idx]
+            if tok == "--":
+                non_flag_args.extend(t for t in effective_rest[arg_idx + 1 :] if t)
+                break
+            if effective_cmd in {"cp", "mv", "install"}:
+                if tok in {"-t", "--target-directory"} and arg_idx + 1 < len(effective_rest):
+                    explicit_target_dirs.append(effective_rest[arg_idx + 1])
+                    arg_idx += 2
+                    continue
+                if tok.startswith("--target-directory="):
+                    explicit_target_dirs.append(tok.split("=", 1)[1])
+                    arg_idx += 1
+                    continue
+                if tok.startswith("-t") and len(tok) > 2:
+                    explicit_target_dirs.append(tok[2:])
+                    arg_idx += 1
+                    continue
+            if tok and not tok.startswith("-"):
+                non_flag_args.append(tok)
+            arg_idx += 1
+
+        if effective_cmd == "cp":
+            if explicit_target_dirs:
+                targets_to_check = explicit_target_dirs
+            elif len(non_flag_args) >= 2:
+                targets_to_check = non_flag_args[-1:]
+            else:
+                targets_to_check = non_flag_args
         elif effective_cmd == "rsync" and len(non_flag_args) >= 2:
             targets_to_check = (
                 non_flag_args
@@ -502,7 +583,7 @@ def _check_shell_locked_writes(
                 else non_flag_args[-1:]
             )
         else:
-            targets_to_check = non_flag_args
+            targets_to_check = [*explicit_target_dirs, *non_flag_args]
 
         for tok in targets_to_check:
             if effective_cmd == "dd":
@@ -545,28 +626,33 @@ def _update_tracked_cwd(
     return normalize_target_path(dest, current_cwd)
 
 
-def evaluate_shell_command(
+def _evaluate_shell_command_with_cwd(
     command: str,
     *,
     initial_cwd: str | None,
     depth: int = 0,
-) -> dict[str, str] | None:
-    """Evaluate a shell command string with CWD tracking, pipelines, and shell unwrapping.
-
-    Fails CLOSED when nesting depth exceeds ``_MAX_SHELL_RECURSION`` or NUL bytes appear.
-    """
+) -> tuple[dict[str, str] | None, str | None]:
+    """Evaluate a shell command and return ``(deny_or_none, final_cwd)``."""
     if "\x00" in command:
-        return {
-            "decision": "deny",
-            "reason": "Blocked shell command containing NUL byte (fail-closed).",
-        }
+        return (
+            {
+                "decision": "deny",
+                "reason": "Blocked shell command containing NUL byte (fail-closed).",
+            },
+            initial_cwd,
+        )
     if not command.strip():
-        return None
+        return None, initial_cwd
     if depth > _MAX_SHELL_RECURSION:
-        return {
-            "decision": "deny",
-            "reason": "Blocked shell command exceeding max shell recursion depth (fail-closed).",
-        }
+        return (
+            {
+                "decision": "deny",
+                "reason": (
+                    "Blocked shell command exceeding max shell recursion depth (fail-closed)."
+                ),
+            },
+            initial_cwd,
+        )
 
     current_cwd = initial_cwd
     dir_stack: list[str] = []
@@ -580,7 +666,7 @@ def evaluate_shell_command(
                     sub_cmd, initial_cwd=current_cwd, depth=depth + 1
                 )
                 if deny_sub is not None:
-                    return deny_sub
+                    return deny_sub, current_cwd
 
             # 0b. Recursively unwrap outer subshells `( ... )` and brace groups `{ ...; }`
             grouped_inner = unwrap_grouped_stage(stage)
@@ -590,35 +676,43 @@ def evaluate_shell_command(
                     "", [], stage, effective_cwd=current_cwd, depth=depth
                 )
                 if deny_grp_redir is not None:
-                    return deny_grp_redir
-                deny_grp = evaluate_shell_command(
+                    return deny_grp_redir, current_cwd
+                deny_grp, grp_cwd = _evaluate_shell_command_with_cwd(
                     grouped_inner, initial_cwd=current_cwd, depth=depth + 1
                 )
                 if deny_grp is not None:
-                    return deny_grp
+                    return deny_grp, current_cwd
+                # Brace groups `{ cd dir; }` mutate current shell CWD; subshells `( cd dir )` do not
+                if stage.lstrip().startswith("{") and len(pipeline) == 1:
+                    current_cwd = grp_cwd
                 upstream_stages.append(stage)
                 continue
 
             tokens = tokenize_segment(stage)
-            raw_cmd, raw_rest = extract_primary_cmd(tokens)
+            raw_cmd, raw_rest, chdir_override = extract_primary_cmd_with_cwd(tokens)
+            stage_cwd = (
+                normalize_target_path(chdir_override, current_cwd)
+                if chdir_override
+                else current_cwd
+            )
             effective_cmd, effective_rest, effective_cwd = _unwrap_uv_run(
-                raw_cmd, raw_rest, current_cwd
+                raw_cmd, raw_rest, stage_cwd
             )
             upstream_text = "\n".join(upstream_stages)
 
             # 1. Direct network client / mosquitto_pub / whole-command printer fallback checks
             deny_net = _check_shell_printer_bypass(effective_cmd, effective_rest, stage)
             if deny_net is not None:
-                return deny_net
+                return deny_net, current_cwd
 
             # 2. Shell redirections, find -delete, rm/mv/cp/rsync/dd/sed -i checks
             deny_lock = _check_shell_locked_writes(
                 effective_cmd, effective_rest, stage, effective_cwd=effective_cwd, depth=depth
             )
             if deny_lock is not None:
-                return deny_lock
+                return deny_lock, current_cwd
 
-            # 3. Recursive shell wrappers (`sh -c`, `bash -lc`, `zsh -c`, heredoc, piped `| sh`)
+            # 3. Recursive shell wrappers (`sh -c`, `bash -lc`, heredoc, herestring `<<<`, `| sh`)
             if effective_cmd in _SHELL_WRAPPERS:
                 inner_cmd = extract_shell_c_payload(effective_rest)
                 if inner_cmd:
@@ -626,27 +720,35 @@ def evaluate_shell_command(
                         inner_cmd, initial_cwd=effective_cwd, depth=depth + 1
                     )
                     if deny_inner is not None:
-                        return deny_inner
+                        return deny_inner, current_cwd
                 elif "\n" in stage:
                     deny_hd = evaluate_shell_command(
                         stage.split("\n", 1)[1], initial_cwd=effective_cwd, depth=depth + 1
                     )
                     if deny_hd is not None:
-                        return deny_hd
-                elif upstream_stages:
-                    # e.g., `echo "rm -rf iterations/v001" | sh`
-                    for up_stage in upstream_stages:
-                        for lit in extract_script_path_candidates(up_stage):
-                            deny_pipe = evaluate_shell_command(
-                                lit, initial_cwd=effective_cwd, depth=depth + 1
-                            )
-                            if deny_pipe is not None:
-                                return deny_pipe
-                        deny_up = evaluate_shell_command(
-                            up_stage, initial_cwd=effective_cwd, depth=depth + 1
+                        return deny_hd, current_cwd
+                else:
+                    hs_cmd = extract_herestring_payload(stage)
+                    if hs_cmd:
+                        deny_hs = evaluate_shell_command(
+                            hs_cmd, initial_cwd=effective_cwd, depth=depth + 1
                         )
-                        if deny_up is not None:
-                            return deny_up
+                        if deny_hs is not None:
+                            return deny_hs, current_cwd
+                    elif upstream_stages:
+                        # e.g., `echo "rm -rf iterations/v001" | sh`
+                        for up_stage in upstream_stages:
+                            for lit in extract_script_path_candidates(up_stage):
+                                deny_pipe = evaluate_shell_command(
+                                    lit, initial_cwd=effective_cwd, depth=depth + 1
+                                )
+                                if deny_pipe is not None:
+                                    return deny_pipe, current_cwd
+                            deny_up = evaluate_shell_command(
+                                up_stage, initial_cwd=effective_cwd, depth=depth + 1
+                            )
+                            if deny_up is not None:
+                                return deny_up, current_cwd
 
             # 4. `eval <cmd>` unwrapping
             if effective_cmd == "eval" and effective_rest:
@@ -654,7 +756,7 @@ def evaluate_shell_command(
                     " ".join(effective_rest), initial_cwd=effective_cwd, depth=depth + 1
                 )
                 if deny_eval is not None:
-                    return deny_eval
+                    return deny_eval, current_cwd
 
             # 5. Inline / heredoc / piped script runners (`python3.12`, `node`, `ruby`, `perl`)
             if effective_cmd and _SCRIPT_RUNNER_RE.match(effective_cmd):
@@ -664,18 +766,21 @@ def evaluate_shell_command(
                         effective_cmd, script_text, effective_cwd=effective_cwd, depth=depth
                     )
                     if deny_script is not None:
-                        return deny_script
+                        return deny_script, current_cwd
 
-            # 6. Piped `xargs rm|mv|rsync|sh|...` using paths from upstream `find`/`echo`/`printf`
+            # 6. `xargs rm|mv|rsync|sh|uv run python|...` using upstream, heredoc, or herestring
             if effective_cmd == "xargs":
-                xargs_cmd, xargs_rest = extract_xargs_target(effective_rest)
+                raw_xc, raw_xrest = extract_xargs_target(effective_rest)
+                xargs_cmd, xargs_rest, xargs_cwd = _unwrap_uv_run(
+                    raw_xc, raw_xrest, effective_cwd
+                )
                 if xargs_cmd:
                     xargs_cmd_str = " ".join(shlex.quote(t) for t in [xargs_cmd, *xargs_rest])
                     deny_xc = evaluate_shell_command(
-                        xargs_cmd_str, initial_cwd=effective_cwd, depth=depth + 1
+                        xargs_cmd_str, initial_cwd=xargs_cwd, depth=depth + 1
                     )
                     if deny_xc is not None:
-                        return deny_xc
+                        return deny_xc, current_cwd
 
                     is_xargs_mutator = (
                         xargs_cmd in _MUTATING_SHELL_CMDS
@@ -683,23 +788,39 @@ def evaluate_shell_command(
                         or xargs_cmd in {"sed", "perl", "ruby"}
                         or bool(_SCRIPT_RUNNER_RE.match(xargs_cmd))
                     )
-                    if is_xargs_mutator and upstream_stages:
-                        for up_stage in upstream_stages:
-                            up_tokens = tokenize_segment(up_stage)
-                            for tok in up_tokens[1:]:
-                                if tok.startswith("-"):
-                                    continue
-                                deny_x = check_single_path(
-                                    tok, agent_cwd=effective_cwd, for_delete=True
-                                )
-                                if deny_x is not None:
-                                    return deny_x
-                            for cand in extract_script_path_candidates(up_stage):
-                                deny_xcand = check_single_path(
-                                    cand, agent_cwd=effective_cwd, for_delete=True
-                                )
-                                if deny_xcand is not None:
-                                    return deny_xcand
+                    if is_xargs_mutator:
+                        if upstream_stages:
+                            for up_stage in upstream_stages:
+                                up_tokens = tokenize_segment(up_stage)
+                                for tok in up_tokens[1:]:
+                                    if tok.startswith("-"):
+                                        continue
+                                    deny_x = check_single_path(
+                                        tok, agent_cwd=xargs_cwd, for_delete=True
+                                    )
+                                    if deny_x is not None:
+                                        return deny_x, current_cwd
+                                for cand in extract_script_path_candidates(up_stage):
+                                    deny_xcand = check_single_path(
+                                        cand, agent_cwd=xargs_cwd, for_delete=True
+                                    )
+                                    if deny_xcand is not None:
+                                        return deny_xcand, current_cwd
+                        # Also inspect heredoc or herestring stdin fed directly to xargs
+                        inline_input_chunks: list[str] = []
+                        if "\n" in stage:
+                            inline_input_chunks.append(stage.split("\n", 1)[1])
+                        hs_xargs = extract_herestring_payload(stage)
+                        if hs_xargs:
+                            inline_input_chunks.append(hs_xargs)
+                        for chunk in inline_input_chunks:
+                            for line in chunk.splitlines():
+                                for tok in tokenize_segment(line):
+                                    deny_xi = check_single_path(
+                                        tok, agent_cwd=xargs_cwd, for_delete=True
+                                    )
+                                    if deny_xi is not None:
+                                        return deny_xi, current_cwd
 
             # 7. Track CWD updates (`cd`/`pushd`/`popd`) for non-piped commands
             if len(pipeline) == 1 and raw_cmd in {"cd", "pushd", "popd"}:
@@ -707,7 +828,23 @@ def evaluate_shell_command(
 
             upstream_stages.append(stage)
 
-    return None
+    return None, current_cwd
+
+
+def evaluate_shell_command(
+    command: str,
+    *,
+    initial_cwd: str | None,
+    depth: int = 0,
+) -> dict[str, str] | None:
+    """Evaluate a shell command string with CWD tracking, pipelines, and shell unwrapping.
+
+    Fails CLOSED when nesting depth exceeds ``_MAX_SHELL_RECURSION`` or NUL bytes appear.
+    """
+    deny, _final_cwd = _evaluate_shell_command_with_cwd(
+        command, initial_cwd=initial_cwd, depth=depth
+    )
+    return deny
 
 
 __all__ = [

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -16,11 +18,11 @@ from harness.cad_sandbox import (
     run_cad_subprocess,
     validate_cad_script_ast,
 )
-from harness.config import IterationFiles, get_p2s_template_path
-from harness.contracts import CriticReviewRecord, LedgerEntry, ProjectPhase
+from harness.config import IterationFiles, ProjectFiles, get_p2s_template_path
+from harness.contracts import CriticReviewRecord, LedgerEntry, ProjectPhase, ProjectState, utc_now
 from harness.guards.lock_guard import LockViolationError, assert_path_unlocked
 from harness.guards.review_guard import ReviewGuardError, log_review
-from harness.io_atomic import atomic_write_text, sha256_file
+from harness.io_atomic import atomic_write_bytes, atomic_write_text, flock_directory, sha256_file
 from harness.mcp.runtime import (
     HarnessFastMCP,
     error_result,
@@ -28,7 +30,15 @@ from harness.mcp.runtime import (
     tool_result,
     update_iteration_ref,
 )
-from harness.project import ProjectError, append_ledger, get_iteration_dir, next_iteration
+from harness.project import (
+    ProjectError,
+    append_ledger,
+    get_iteration_dir,
+    load_project_state,
+    next_iteration,
+    update_project_state,
+)
+from harness.render.render_pack import RENDER_SHEET_NAMES
 from harness.render.render_pack import generate_render_pack as run_render_pack
 from harness.studio_state import resolve_strict_project_dir
 from harness.validators.geometry_qa import run_geometry_qa as run_tier1_geometry_qa
@@ -41,6 +51,42 @@ _CAD_OUTPUT_NAMES: tuple[str, ...] = (
     IterationFiles.MODEL_3MF,
     IterationFiles.PREVIEW_GLB,
 )
+
+
+def _rollback_fresh_iteration(proj_dir: Path, ver: str, iter_dir: Path) -> None:
+    """Remove an unlocked freshly allocated iteration directory and state entry on build failure."""
+    with flock_directory(proj_dir):
+        try:
+            state = load_project_state(proj_dir)
+        except (OSError, ValidationError, ValueError):
+            return
+        if any(item.kind == "iteration" and item.target == ver for item in state.locked):
+            return
+        target_ref = next((ref for ref in state.iterations if ref.version == ver), None)
+        if target_ref is None or target_ref.is_locked:
+            return
+        remaining = [ref for ref in state.iterations if ref.version != ver]
+        new_active = state.active_version
+        if new_active == ver:
+            if target_ref.parent_version and any(
+                ref.version == target_ref.parent_version for ref in remaining
+            ):
+                new_active = target_ref.parent_version
+            else:
+                new_active = remaining[-1].version if remaining else None
+        updated = state.model_copy(
+            update={
+                "iterations": remaining,
+                "active_version": new_active,
+                "updated_at": utc_now(),
+            }
+        )
+        atomic_write_text(
+            proj_dir / ProjectFiles.STATE,
+            updated.model_dump_json(indent=2) + "\n",
+        )
+        if iter_dir.is_dir():
+            shutil.rmtree(iter_dir, ignore_errors=True)
 
 
 def handle_build_cad_iteration(
@@ -81,6 +127,9 @@ def handle_build_cad_iteration(
         if ast_err is not None:
             return error_result(ast_err, error_code="cad_script_forbidden")
 
+    allocated_fresh = False
+    ver = ""
+    iter_dir = proj_dir
     try:
         if iteration is None:
             iter_dir = next_iteration(
@@ -93,6 +142,7 @@ def handle_build_cad_iteration(
                 actor="mcp",
             )
             ver = iter_dir.name
+            allocated_fresh = True
         else:
             ver = iteration.strip()
             iter_dir = get_iteration_dir(proj_dir, ver)
@@ -113,6 +163,8 @@ def handle_build_cad_iteration(
         if resolved_source_code is not None:
             atomic_write_text(model_py, resolved_source_code)
         elif not model_py.is_file():
+            if allocated_fresh:
+                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
                 "Provide script_code, script_path, preset='p2s_calibration_coupon', "
                 "or an existing iterations/vNNN/model.py.",
@@ -121,8 +173,12 @@ def handle_build_cad_iteration(
         else:
             existing_err = validate_cad_script_ast(model_py.read_text(encoding="utf-8"))
             if existing_err is not None:
+                if allocated_fresh:
+                    _rollback_fresh_iteration(proj_dir, ver, iter_dir)
                 return error_result(existing_err, error_code="cad_script_forbidden")
     except (LockViolationError, ProjectError, OSError) as exc:
+        if allocated_fresh:
+            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(str(exc), error_code="cad_prepare_failed")
 
     clamped_timeout = max(5, min(int(timeout_s), 300))
@@ -137,16 +193,22 @@ def handle_build_cad_iteration(
         timeout_s=clamped_timeout,
     )
     if run_res.timed_out:
+        if allocated_fresh:
+            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(
             f"CAD build timed out after {clamped_timeout} s in {ver}.",
             error_code="cad_timeout",
         )
     if run_res.exec_error is not None:
+        if allocated_fresh:
+            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(
             f"Failed to execute CAD subprocess: {run_res.exec_error}",
             error_code="cad_exec_error",
         )
     if not run_res.ok:
+        if allocated_fresh:
+            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         err_tail = (run_res.stderr or run_res.stdout or "").strip()[-800:]
         return error_result(
             f"CAD build failed (exit={run_res.returncode}) in {ver}: {err_tail}",
@@ -173,13 +235,16 @@ def handle_build_cad_iteration(
         or digests.get(IterationFiles.MODEL_STEP)
         or digests.get(IterationFiles.MODEL_STL)
     )
-    update_iteration_ref(
-        proj_dir,
-        ver,
-        {"model_sha256": primary_sha},
-        advance_phase_to=ProjectPhase.MODEL,
-        allowed_prior_phases={ProjectPhase.INTAKE, ProjectPhase.CONCEPT},
-    )
+    try:
+        update_iteration_ref(
+            proj_dir,
+            ver,
+            {"model_sha256": primary_sha},
+            advance_phase_to=ProjectPhase.MODEL,
+            allowed_prior_phases={ProjectPhase.INTAKE, ProjectPhase.CONCEPT},
+        )
+    except (LockViolationError, ProjectError) as exc:
+        return error_result(str(exc), error_code="cad_iteration_locked")
     append_ledger(
         proj_dir,
         LedgerEntry(
@@ -268,38 +333,72 @@ def handle_run_geometry_qa(
         except (OSError, ValueError):
             pass
 
+    footprint_dst = iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET4_FOOTPRINT
+    footprint_bytes: bytes | None = None
     try:
         cal_profile = load_calibration_profile(repo_root=server.repo_root)
-        report = run_tier1_geometry_qa(
-            model_file,
-            step_path=step_file,
-            material=resolved_mat,
-            part_materials=part_materials,
-            profile=cal_profile,
-            ams_mode=ams_mode,
-            plate_coordinates=plate_coordinates,
-        )
+        with tempfile.TemporaryDirectory(prefix="harness_geom_qa_") as tmp_dir:
+            tmp_footprint = Path(tmp_dir) / IterationFiles.SHEET4_FOOTPRINT
+            report = run_tier1_geometry_qa(
+                model_file,
+                step_path=step_file,
+                material=resolved_mat,
+                part_materials=part_materials,
+                footprint_out_path=tmp_footprint,
+                profile=cal_profile,
+                ams_mode=ams_mode,
+                plate_coordinates=plate_coordinates,
+            )
+            if tmp_footprint.is_file():
+                footprint_bytes = tmp_footprint.read_bytes()
     except Exception as exc:
         return error_result(f"Geometry QA error: {exc}", error_code="geometry_qa_error")
 
     rel_updates: dict[str, Any] = {"model_path": str(model_file.relative_to(proj_dir))}
     if step_file is not None:
         rel_updates["step_path"] = str(step_file.relative_to(proj_dir))
-    if report.footprint_image_path:
+    if footprint_bytes is not None:
+        rel_updates["footprint_image_path"] = str(footprint_dst.relative_to(proj_dir))
+    elif report.footprint_image_path:
         fp = Path(report.footprint_image_path).resolve()
         if fp.is_relative_to(proj_dir.resolve()):
             rel_updates["footprint_image_path"] = str(fp.relative_to(proj_dir.resolve()))
     portable_report = report.model_copy(update=rel_updates)
 
-    atomic_write_text(qa_path, portable_report.model_dump_json(indent=2) + "\n")
-    qa_sha = sha256_file(qa_path)
-    update_iteration_ref(
-        proj_dir,
-        ver,
-        {"qa_geometry_ok": portable_report.ok, "model_sha256": portable_report.model_sha256},
-        advance_phase_to=ProjectPhase.QA,
-        allowed_prior_phases={ProjectPhase.INTAKE, ProjectPhase.CONCEPT, ProjectPhase.MODEL},
-    )
+    qa_sha = ""
+
+    def _persist_geom_qa(cur_state: ProjectState) -> ProjectState:
+        nonlocal qa_sha
+        assert_path_unlocked(iter_dir, project_dir=proj_dir)
+        assert_path_unlocked(qa_path, project_dir=proj_dir)
+        assert_path_unlocked(footprint_dst, project_dir=proj_dir)
+        target_ref = next((r for r in cur_state.iterations if r.version == ver), None)
+        if target_ref is not None and target_ref.is_locked:
+            raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot persist geometry QA.")
+        if footprint_bytes is not None:
+            atomic_write_bytes(footprint_dst, footprint_bytes)
+        atomic_write_text(qa_path, portable_report.model_dump_json(indent=2) + "\n")
+        qa_sha = sha256_file(qa_path)
+        new_iters = [
+            ref.model_copy(
+                update={
+                    "qa_geometry_ok": portable_report.ok,
+                    "model_sha256": portable_report.model_sha256,
+                }
+            )
+            if ref.version == ver
+            else ref
+            for ref in cur_state.iterations
+        ]
+        state_updates: dict[str, Any] = {"iterations": new_iters}
+        if cur_state.phase in {ProjectPhase.INTAKE, ProjectPhase.CONCEPT, ProjectPhase.MODEL}:
+            state_updates["phase"] = ProjectPhase.QA
+        return cur_state.model_copy(update=state_updates)
+
+    try:
+        update_project_state(proj_dir, _persist_geom_qa)
+    except (LockViolationError, ProjectError) as exc:
+        return error_result(str(exc), error_code="geometry_qa_blocked")
     append_ledger(
         proj_dir,
         LedgerEntry(
@@ -358,28 +457,64 @@ def handle_run_slicer_qa(
         )
 
     clamped_timeout = max(10, min(int(timeout_s), 600))
-    report = run_tier2_slicer_qa(
-        model_file,
-        out_plate_path=iter_dir / IterationFiles.PLATE_GCODE_3MF,
-        template_path=get_p2s_template_path(server.repo_root),
-        timeout_s=clamped_timeout,
-    )
-    if report.plate_path:
+    plate_bytes: bytes | None = None
+    try:
+        cal_profile = load_calibration_profile(repo_root=server.repo_root)
+        with tempfile.TemporaryDirectory(prefix="harness_slice_qa_") as tmp_dir:
+            tmp_plate = Path(tmp_dir) / IterationFiles.PLATE_GCODE_3MF
+            report = run_tier2_slicer_qa(
+                model_file,
+                out_plate_path=tmp_plate,
+                template_path=get_p2s_template_path(server.repo_root),
+                timeout_s=clamped_timeout,
+                profile=cal_profile,
+            )
+            if tmp_plate.is_file():
+                plate_bytes = tmp_plate.read_bytes()
+    except Exception as exc:
+        return error_result(f"Slicer QA error: {exc}", error_code="slicer_qa_error")
+
+    if plate_bytes is not None:
+        report = report.model_copy(
+            update={"plate_path": str(plate_out_path.relative_to(proj_dir))}
+        )
+    elif report.plate_path:
         pp = Path(report.plate_path).resolve()
         if pp.is_relative_to(proj_dir.resolve()):
             report = report.model_copy(
                 update={"plate_path": str(pp.relative_to(proj_dir.resolve()))}
             )
 
-    atomic_write_text(slice_qa_path, report.model_dump_json(indent=2) + "\n")
-    slice_sha = sha256_file(slice_qa_path)
-    update_iteration_ref(
-        proj_dir,
-        ver,
-        {"qa_slice_ok": report.ok},
-        advance_phase_to=ProjectPhase.SLICE,
-        allowed_prior_phases={ProjectPhase.MODEL, ProjectPhase.QA},
-    )
+    slice_sha = ""
+
+    def _persist_slice_qa(cur_state: ProjectState) -> ProjectState:
+        nonlocal slice_sha
+        assert_path_unlocked(iter_dir, project_dir=proj_dir)
+        assert_path_unlocked(slice_qa_path, project_dir=proj_dir)
+        assert_path_unlocked(plate_out_path, project_dir=proj_dir)
+        target_ref = next((r for r in cur_state.iterations if r.version == ver), None)
+        if target_ref is not None and target_ref.is_locked:
+            raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot persist slicer QA.")
+        if plate_bytes is not None:
+            atomic_write_bytes(plate_out_path, plate_bytes)
+        atomic_write_text(slice_qa_path, report.model_dump_json(indent=2) + "\n")
+        slice_sha = sha256_file(slice_qa_path)
+        new_iters = [
+            ref.model_copy(update={"qa_slice_ok": report.ok}) if ref.version == ver else ref
+            for ref in cur_state.iterations
+        ]
+        state_updates: dict[str, Any] = {"iterations": new_iters}
+        if report.status != "slicer_unavailable" and cur_state.phase in {
+            ProjectPhase.MODEL,
+            ProjectPhase.QA,
+        }:
+            state_updates["phase"] = ProjectPhase.SLICE
+        return cur_state.model_copy(update=state_updates)
+
+    try:
+        update_project_state(proj_dir, _persist_slice_qa)
+    except (LockViolationError, ProjectError) as exc:
+        return error_result(str(exc), error_code="slicer_qa_blocked")
     ledger_status: Literal["ok", "warn", "fail"] = (
         "ok"
         if report.status == "pass"
@@ -430,14 +565,7 @@ def handle_generate_render_pack(
             repo_root=server.repo_root,
             backend=typed_backend,
         )
-    except (
-        AssetSecurityError,
-        FileNotFoundError,
-        ProjectError,
-        LockViolationError,
-        RuntimeError,
-        ValueError,
-    ) as exc:
+    except Exception as exc:
         return error_result(str(exc), error_code="render_pack_failed")
 
     render_hashes = {s.name: s.sha256 for s in manifest.sheets}
@@ -497,7 +625,12 @@ def handle_log_critic_review(
                 "recommended_actions": list(recommended_actions) if recommended_actions else [],
             }
         )
-        saved = log_review(proj_dir, record, actor="critic-reviewer")
+        saved = log_review(
+            proj_dir,
+            record,
+            actor="critic-reviewer",
+            required_renders=RENDER_SHEET_NAMES,
+        )
     except ReviewGuardError as exc:
         return error_result(
             str(exc),

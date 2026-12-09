@@ -11,6 +11,7 @@ import { InspectorDrawer } from "./components/InspectorDrawer";
 function StudioShell() {
   const {
     renderPackMode,
+    payload,
     model,
     modelLoading,
     gcodeBuffer,
@@ -53,6 +54,7 @@ function StudioShell() {
               loading={gcodeLoading}
               error={gcodeError}
               darkViewport={darkViewport}
+              calibration={payload?.calibration ?? null}
             />
           )}
 

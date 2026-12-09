@@ -15,7 +15,12 @@ import type {
   SlicerQAReport,
   StudioStatePayload,
 } from "../../types/studio";
-import { formatDuration } from "../../lib/coords";
+import {
+  formatDuration,
+  OVERHANG_HIGH_RISK_AREA_MM2,
+  OVERHANG_WARN_AREA_MM2,
+  resolveSafeAmsEnvelopeMm,
+} from "../../lib/coords";
 
 interface QaReviewTabProps {
   payload: StudioStatePayload | null;
@@ -55,6 +60,9 @@ export function QaReviewTab({
   const [selectingConcept, setSelectingConcept] = useState<string | null>(null);
 
   const renders = payload?.artifacts?.renders ?? [];
+  const safeAmsEnv = resolveSafeAmsEnvelopeMm(payload?.calibration);
+  const safeAmsLabel =
+    safeAmsEnv[0] === safeAmsEnv[1] ? `${safeAmsEnv[0]}² AMS` : `${safeAmsEnv[0]}×${safeAmsEnv[1]} AMS`;
   const rawConcepts = (payload?.state?.metadata?.concepts ?? null) as
     | Array<{ concept_id: string; title?: string; label?: string; image_url?: string }>
     | null;
@@ -111,9 +119,9 @@ export function QaReviewTab({
                   <div className="text-[10px] text-slate-500">Max Overhang</div>
                   <div
                     className={
-                      qaGeometry.overhangs.high_risk_area_mm2 > 0
+                      qaGeometry.overhangs.high_risk_area_mm2 > OVERHANG_HIGH_RISK_AREA_MM2
                         ? "text-red-400"
-                        : qaGeometry.overhangs.warn_area_mm2 > 0
+                        : qaGeometry.overhangs.warn_area_mm2 > OVERHANG_WARN_AREA_MM2
                           ? "text-amber-300"
                           : "text-emerald-300"
                     }
@@ -150,7 +158,9 @@ export function QaReviewTab({
                     : "bg-amber-500/10 border-amber-500/30 text-amber-300"
                 }`}
               >
-                {!qaGeometry.exceeds_safe_ams_envelope ? "Fits 245² AMS" : "Exceeds 245² AMS"}
+                {!qaGeometry.exceeds_safe_ams_envelope
+                  ? `Fits ${safeAmsLabel}`
+                  : `Exceeds ${safeAmsLabel}`}
               </span>
               {qaGeometry.intersects_cutter_zone && (
                 <span className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 border bg-red-500/15 border-red-500/40 text-red-300">

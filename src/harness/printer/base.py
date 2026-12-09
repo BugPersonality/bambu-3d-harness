@@ -15,6 +15,7 @@ from typing import final
 
 from harness.contracts import (
     AmsTrayInfo,
+    CalibrationProfile,
     HmsAlert,
     PrintChecklistAck,
     PrinterRunState,
@@ -159,38 +160,64 @@ class PrinterAdapter(ABC):
         duration_h: float,
         *,
         human_pla_removed_confirmed: bool = False,
+        has_external_24v_adapter: bool | None = None,
         rotate_tray: bool = False,
         ams_id: int = 0,
+        profile: CalibrationProfile | None = None,
         raise_on_block: bool = False,
     ) -> SafetyGateResult:
         """Verify AMS 2 Pro safety interlocks and start filament drying."""
         with self._actuation_lock():
-            telemetry = self.get_telemetry()
-            effective_state = (
-                PrinterRunState.OFFLINE if not telemetry.online else telemetry.state
-            )
-            gate = validate_ams_drying(
-                temp_c=temp_c,
-                duration_h=duration_h,
-                trays=telemetry.ams_trays,
-                human_pla_removed_confirmed=human_pla_removed_confirmed,
-                has_external_24v_adapter=telemetry.has_external_24v_adapter,
-                printer_state=effective_state,
-                rotate_tray=rotate_tray,
-            )
-            if not gate.allowed:
+            if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
+                gate = SafetyGateResult(
+                    allowed=False,
+                    reasons=[
+                        f"HARD BLOCK: Invalid ams_id {ams_id!r}; expected non-negative integer >= 0"
+                    ],
+                )
                 self._on_start_ams_drying_blocked(
                     temp_c=temp_c,
                     duration_h=duration_h,
                     gate=gate,
                 )
             else:
-                self._execute_start_ams_drying(
+                telemetry = self.get_telemetry()
+                effective_state = (
+                    PrinterRunState.OFFLINE if not telemetry.online else telemetry.state
+                )
+                # Fail-closed AND gate when caller supplies explicit 24V override
+                effective_24v = (
+                    (telemetry.has_external_24v_adapter is True)
+                    if has_external_24v_adapter is None
+                    else (
+                        (has_external_24v_adapter is True)
+                        and (telemetry.has_external_24v_adapter is True)
+                    )
+                )
+                gate = validate_ams_drying(
                     temp_c=temp_c,
                     duration_h=duration_h,
+                    trays=telemetry.ams_trays,
+                    human_pla_removed_confirmed=human_pla_removed_confirmed,
+                    has_external_24v_adapter=effective_24v,
+                    printer_state=effective_state,
                     rotate_tray=rotate_tray,
                     ams_id=ams_id,
+                    profile=profile,
                 )
+                if not gate.allowed:
+                    self._on_start_ams_drying_blocked(
+                        temp_c=temp_c,
+                        duration_h=duration_h,
+                        gate=gate,
+                    )
+                else:
+                    self._execute_start_ams_drying(
+                        temp_c=temp_c,
+                        duration_h=duration_h,
+                        rotate_tray=rotate_tray,
+                        ams_id=ams_id,
+                    )
 
         if not gate.allowed and raise_on_block:
             raise PrintGuardError(gate.reasons)

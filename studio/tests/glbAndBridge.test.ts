@@ -60,6 +60,42 @@ test("parseGlbAssetExtras extracts glTF 2.0 asset.extras and rejects invalid buf
   assert.equal(parseGlbAssetExtras(new ArrayBuffer(8)), null);
   const badMagic = new ArrayBuffer(32);
   assert.equal(parseGlbAssetExtras(badMagic), null);
+
+  // Truncated JSON chunk length (declared chunk0Len exceeds buffer length) -> null
+  const truncBuf = new ArrayBuffer(28);
+  const truncView = new DataView(truncBuf);
+  truncView.setUint32(0, 0x46546c67, true); // "glTF"
+  truncView.setUint32(4, 2, true);
+  truncView.setUint32(8, 120, true);
+  truncView.setUint32(12, 100, true); // > 8 bytes remaining
+  truncView.setUint32(16, 0x4e4f534a, true); // "JSON"
+  assert.equal(parseGlbAssetExtras(truncBuf), null);
+
+  // Non-JSON chunk0 type ("BIN\0") -> null
+  const binChunk0Buf = new ArrayBuffer(28);
+  const binView = new DataView(binChunk0Buf);
+  binView.setUint32(0, 0x46546c67, true);
+  binView.setUint32(4, 2, true);
+  binView.setUint32(8, 28, true);
+  binView.setUint32(12, 8, true);
+  binView.setUint32(16, 0x004e4942, true); // "BIN\0" instead of "JSON"
+  assert.equal(parseGlbAssetExtras(binChunk0Buf), null);
+
+  // Invalid JSON syntax inside JSON chunk -> null
+  const badJsonBytes = new TextEncoder().encode("{not-json");
+  const paddedBadLen = (badJsonBytes.byteLength + 3) & ~3;
+  const badJsonBuf = new ArrayBuffer(20 + paddedBadLen);
+  const badJsonView = new DataView(badJsonBuf);
+  badJsonView.setUint32(0, 0x46546c67, true);
+  badJsonView.setUint32(4, 2, true);
+  badJsonView.setUint32(8, 20 + paddedBadLen, true);
+  badJsonView.setUint32(12, paddedBadLen, true);
+  badJsonView.setUint32(16, 0x4e4f534a, true);
+  new Uint8Array(badJsonBuf, 20, paddedBadLen).set(badJsonBytes);
+  assert.equal(parseGlbAssetExtras(badJsonBuf), null);
+
+  // Valid JSON without asset.extras -> null
+  assert.equal(parseGlbAssetExtras(buildMockGlb({ asset: { version: "2.0" } })), null);
 });
 
 test("extractStructuredPayload reads structuredContent and text JSON fallback", () => {

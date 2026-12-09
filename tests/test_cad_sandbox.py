@@ -19,6 +19,7 @@ from harness.cad_sandbox import (
 from harness.cad_subprocess_worker import (
     _BLOCKED_NET_EVENTS,
     _BLOCKED_PROC_EVENTS,
+    _BLOCKED_UNSCOPED_FS_EVENTS,
     _MUTATING_FS_EVENTS,
     _WRITE_FLAGS,
     _cad_audit_hook,
@@ -68,6 +69,9 @@ class TestAstSandboxValidator:
             "harness.guards.lock_guard",
             "harness.mcp_server",
             "harness.project",
+            "numpy.ctypeslib",
+            "numpy.f2py",
+            "scipy.io",
         ],
     )
     def test_disallowed_cad_modules(self, module_name: str) -> None:
@@ -110,6 +114,14 @@ class TestAstSandboxValidator:
             ("from pathlib import Path\nPath('a').unlink()\n", "Forbidden call .unlink()"),
             ("obj.rmtree('x')\n", "Forbidden call .rmtree()"),
             ("obj.system('id')\n", "Forbidden call .system()"),
+            # Phase 2A sandbox hardening: re-exported stdlib modules & module attrs
+            ("from pathlib import os\n", "Forbidden import 'from pathlib import os'"),
+            ("from pathlib import sys\n", "Forbidden import 'from pathlib import sys'"),
+            ("from pathlib import *\n", "Forbidden wildcard import"),
+            ("from numpy import ctypeslib\n", "Forbidden import 'from numpy import ctypeslib'"),
+            ("import numpy.ctypeslib\n", "Forbidden import 'numpy.ctypeslib'"),
+            ("from json import _default_decoder\n", "Forbidden import 'from json import"),
+            ("import pathlib\npathlib.os.open('/tmp', 0)\n", "Forbidden module attribute access"),
         ],
     )
     def test_rejects_forbidden_scripts(self, bad_code: str, expected_fragment: str) -> None:
@@ -191,6 +203,21 @@ class TestAuditHookAndPathContainment:
             with pytest.raises(PermissionError, match=f"denied {fs_event}"):
                 hook(fs_event, (str(outside_dir / "model.py"),))
             hook(fs_event, (str(iter_dir / "temp.step"),))
+
+        # Unscoped FS events (chdir, fchmod, fchown, ftruncate) are always blocked
+        for unscoped_ev in _BLOCKED_UNSCOPED_FS_EVENTS:
+            with pytest.raises(PermissionError, match="unscoped filesystem operation"):
+                hook(unscoped_ev, (str(iter_dir),))
+
+        # Obtaining an outside directory fd via raw os.open is blocked (closes dir_fd pivot)
+        with pytest.raises(PermissionError, match="directory open outside iteration dir"):
+            hook("open", (str(outside_dir), None, os.O_RDONLY))
+
+        # Using a non-negative dir_fd on mutating FS events is blocked
+        with pytest.raises(PermissionError, match="using dir_fd=3"):
+            hook("os.mkdir", ("sub", 0o755, 3))
+        with pytest.raises(PermissionError, match="using dir_fd=4"):
+            hook("os.remove", ("a.txt", 4))
 
     def test_module_level_audit_hook_fails_closed_with_empty_roots(self, tmp_path: Path) -> None:
         # With default empty _ALLOWED_ROOTS, any outside write is fail-closed denied
@@ -312,6 +339,46 @@ class TestSandboxHelpersAndSubprocessWorker:
         assert "CAD sandbox denied" in res_bad.stderr
         assert (v1_dir / "model.py").read_text(encoding="utf-8") == "# locked\n"
 
+        # 1b. dir_fd escape and outside Path.mkdir MUST both be blocked at runtime too!
+        outside_file = temp_repo / "dir_fd_escaped.txt"
+        dir_fd_script = v2_dir / IterationFiles.MODEL_PY
+        dir_fd_script.write_text(
+            "import os\n"
+            f"fd = os.open({str(temp_repo)!r}, os.O_RDONLY)\n"
+            "wfd = os.open('dir_fd_escaped.txt', os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=fd)\n"
+            "os.write(wfd, b'pwn')\n",
+            encoding="utf-8",
+        )
+        res_dirfd = run_cad_subprocess(
+            repo_root=temp_repo,
+            proj_dir=proj_dir,
+            iter_dir=v2_dir,
+            model_py=dir_fd_script,
+            material="pla_basic",
+            timeout_s=30,
+        )
+        assert res_dirfd.ok is False
+        assert "CAD sandbox denied" in res_dirfd.stderr
+        assert not outside_file.exists()
+
+        outside_dir_target = temp_repo / "escaped_mkdir"
+        mkdir_script = v2_dir / IterationFiles.MODEL_PY
+        mkdir_script.write_text(
+            f"from pathlib import Path\nPath({str(outside_dir_target)!r}).mkdir()\n",
+            encoding="utf-8",
+        )
+        res_mkdir = run_cad_subprocess(
+            repo_root=temp_repo,
+            proj_dir=proj_dir,
+            iter_dir=v2_dir,
+            model_py=mkdir_script,
+            material="pla_basic",
+            timeout_s=30,
+        )
+        assert res_mkdir.ok is False
+        assert "CAD sandbox denied" in res_mkdir.stderr
+        assert not outside_dir_target.exists()
+
         # 2. Legitimate script writing in v002 succeeds even under temp HARNESS_REPO_ROOT
         ok_script = v2_dir / IterationFiles.MODEL_PY
         ok_script.write_text(
@@ -371,7 +438,8 @@ def test_asset_server_and_studio_state_compat_and_symlink_containment(tmp_path: 
     from harness.project import create_project
 
     assert asset_mod.build_studio_state_payload is state_mod.build_studio_state_payload
-    assert asset_mod.is_bambu_studio_available is state_mod.is_bambu_studio_available
+    assert callable(state_mod.is_bambu_studio_available)
+    assert not hasattr(asset_mod, "is_bambu_studio_available")
 
     proj_dir = create_project(
         slug="real-proj",

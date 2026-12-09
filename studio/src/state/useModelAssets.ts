@@ -22,6 +22,7 @@ export interface UseModelAssetsResult {
   prevModel: LoadedModelData | null;
   modelLoading: boolean;
   modelError: string | null;
+  prevModelError: string | null;
   gcodeBuffer: ArrayBuffer | null;
   gcodeLoading: boolean;
   gcodeError: string | null;
@@ -45,6 +46,7 @@ export function useModelAssets({
   const [prevModel, setPrevModel] = useState<LoadedModelData | null>(null);
   const [modelLoading, setModelLoading] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [prevModelError, setPrevModelError] = useState<string | null>(null);
 
   const [gcodeBuffer, setGcodeBuffer] = useState<ArrayBuffer | null>(null);
   const [gcodeLoading, setGcodeLoading] = useState(false);
@@ -145,6 +147,10 @@ export function useModelAssets({
         onPrimaryModelLoadedRef.current?.(loaded);
       } catch (err) {
         if (!cancelled && !isAbortError(err)) {
+          setRawModel((prev) => {
+            disposeLoadedModel(prev);
+            return null;
+          });
           setModelError(err instanceof Error ? err.message : "Failed to load 3D model");
         }
       } finally {
@@ -189,6 +195,7 @@ export function useModelAssets({
         disposeLoadedModel(prev);
         return null;
       });
+      setPrevModelError(null);
       return;
     }
     if (viewMode !== "diff") return;
@@ -196,6 +203,7 @@ export function useModelAssets({
 
     let cancelled = false;
     const controller = new AbortController();
+    setPrevModelError(null);
 
     void (async () => {
       try {
@@ -211,6 +219,7 @@ export function useModelAssets({
           return;
         }
         loadedPrevUrlRef.current = prevGlbUrl;
+        setPrevModelError(null);
         setPrevModel((prev) => {
           disposeLoadedModel(prev);
           return loaded;
@@ -222,6 +231,9 @@ export function useModelAssets({
             disposeLoadedModel(prev);
             return null;
           });
+          setPrevModelError(
+            err instanceof Error ? err.message : "Failed to load previous iteration model"
+          );
         }
       }
     })();
@@ -263,6 +275,7 @@ export function useModelAssets({
       } catch (err) {
         if (!cancelled && !isAbortError(err)) {
           loadedGcodeUrlRef.current = null;
+          setGcodeBuffer(null);
           setGcodeError(err instanceof Error ? err.message : "Failed to fetch plate.gcode.3mf");
         }
       } finally {
@@ -283,6 +296,7 @@ export function useModelAssets({
     prevModel,
     modelLoading,
     modelError,
+    prevModelError,
     gcodeBuffer,
     gcodeLoading,
     gcodeError,

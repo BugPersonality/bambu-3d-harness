@@ -4,6 +4,7 @@ import { Edges } from "@react-three/drei";
 import type { ThreeEvent } from "@react-three/fiber";
 import type {
   BRepFaceMeta,
+  CalibrationProfile,
   FilamentPresetId,
   LoadedModelData,
   SectionState,
@@ -23,6 +24,7 @@ import { SectionCap } from "./SectionCap";
 interface ModelMeshProps {
   model: LoadedModelData;
   filamentPreset: FilamentPresetId;
+  calibration?: Partial<CalibrationProfile> | null;
   overrideSpoolColor?: boolean;
   showOverhang: boolean;
   showEdges: boolean;
@@ -46,6 +48,7 @@ interface ModelMeshProps {
 export function ModelMesh({
   model,
   filamentPreset,
+  calibration = null,
   overrideSpoolColor = false,
   showOverhang,
   showEdges,
@@ -74,11 +77,19 @@ export function ModelMesh({
     if (!showOverhang) return null;
     return createOverhangShaderMaterial({
       materialId: preset.materialId,
+      calibration,
       baseColorHex: preset.isCarbonFiber ? "#525B6B" : "#CBD5E1",
       bedBandMm: BED_FOOTPRINT_Y_MAX_MM + Math.min(0, model.bboxMinCadMm[2]),
       clippingPlanes,
     });
-  }, [showOverhang, preset.materialId, preset.isCarbonFiber, model.bboxMinCadMm, clippingPlanes]);
+  }, [
+    showOverhang,
+    preset.materialId,
+    preset.isCarbonFiber,
+    calibration,
+    model.bboxMinCadMm,
+    clippingPlanes,
+  ]);
 
   useEffect(() => {
     return () => {

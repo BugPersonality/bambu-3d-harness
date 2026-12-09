@@ -89,7 +89,7 @@ class MockP2SAdapter(PrinterAdapter):
         *,
         online: bool = True,
         state: PrinterRunState = PrinterRunState.IDLE,
-        nozzle_diameter_mm: float = NOZZLE_DIAMETER_MM,
+        nozzle_diameter_mm: float | None = NOZZLE_DIAMETER_MM,
         plate_type: str = DEFAULT_PLATE_TYPE,
         has_external_24v_adapter: bool = False,
         ams_trays: list[AmsTrayInfo] | None = None,
@@ -187,7 +187,7 @@ class MockP2SAdapter(PrinterAdapter):
                 }
             )
 
-    def set_nozzle_diameter(self, diameter_mm: float) -> None:
+    def set_nozzle_diameter(self, diameter_mm: float | None) -> None:
         with self._lock:
             self._telemetry = self._telemetry.model_copy(
                 update={"nozzle_diameter_mm": diameter_mm, "captured_at": utc_now()}
@@ -424,9 +424,12 @@ class MockP2SAdapter(PrinterAdapter):
             f"MOCK P2S BED SNAPSHOT | STATE: {snap.state.value}",
             fill=(240, 244, 248),
         )
+        nozzle_label = (
+            f"{snap.nozzle_diameter_mm}mm" if snap.nozzle_diameter_mm is not None else "unknown"
+        )
         draw.text(
             (20, 320),
-            f"Plate: {snap.plate_type} | Nozzle: {snap.nozzle_diameter_mm}mm | "
+            f"Plate: {snap.plate_type} | Nozzle: {nozzle_label} | "
             f"AMS RH: {snap.ams_humidity_pct}% | LED: {snap.chamber_light_on}",
             fill=(160, 174, 192),
         )

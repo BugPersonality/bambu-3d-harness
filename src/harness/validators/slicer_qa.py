@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -42,6 +43,9 @@ from harness.mesh.threemf import (
 )
 from harness.mesh.threemf import (
     is_safe_zip_member as _is_safe_zip_member,
+)
+from harness.mesh.threemf import (
+    read_zip_member_bounded as _read_zip_member_bounded,
 )
 from harness.mesh.threemf import (
     safe_xml_fromstring as _safe_xml_fromstring,
@@ -93,6 +97,7 @@ _HARD_FAIL_KEYWORDS = (
 )
 
 _MAX_GCODE_BYTES = 256 * 1024 * 1024  # 256 MiB streaming cap for sliced plate G-code
+_MAX_GCODE_LINE_CHARS = 1024 * 1024  # 1 MiB cap per single G-code line
 
 
 def _extract_first_scalar(val: Any) -> Any:
@@ -110,10 +115,30 @@ def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
         )
     try:
         cfg = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return []
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return [
+            SlicerWarning(
+                code="PROJECT_SETTINGS_CORRUPT",
+                message=(
+                    f"Metadata/project_settings.config is corrupt or unreadable JSON ({exc}); "
+                    "verify P2S slicer settings manually."
+                ),
+                severity=Severity.WARN,
+                is_hard_fail=False,
+            )
+        ]
     if not isinstance(cfg, dict):
-        return []
+        return [
+            SlicerWarning(
+                code="PROJECT_SETTINGS_CORRUPT",
+                message=(
+                    "Metadata/project_settings.config root must be a JSON object; "
+                    "verify P2S slicer settings manually."
+                ),
+                severity=Severity.WARN,
+                is_hard_fail=False,
+            )
+        ]
 
     found: list[SlicerWarning] = []
 
@@ -122,19 +147,42 @@ def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
         try:
             xy_comp = float(raw_xy_comp)
         except (TypeError, ValueError):
-            xy_comp = 0.0
-        if abs(xy_comp) > 1e-6:
             found.append(
                 SlicerWarning(
-                    code="XY_HOLE_COMPENSATION_NONZERO",
+                    code="XY_HOLE_COMPENSATION_INVALID",
                     message=(
-                        f"[CAL-04] Slicer xy_hole_compensation is {xy_comp:g} mm "
-                        "(must be 0.0 mm; clearances live exclusively in CAD)."
+                        f"[CAL-04] Slicer xy_hole_compensation has invalid non-numeric value "
+                        f"{raw_xy_comp!r} (must be 0.0 mm)."
                     ),
                     severity=Severity.FAIL,
                     is_hard_fail=True,
                 )
             )
+        else:
+            if not math.isfinite(xy_comp):
+                found.append(
+                    SlicerWarning(
+                        code="XY_HOLE_COMPENSATION_INVALID",
+                        message=(
+                            f"[CAL-04] Slicer xy_hole_compensation has non-finite value "
+                            f"{raw_xy_comp!r} (must be 0.0 mm)."
+                        ),
+                        severity=Severity.FAIL,
+                        is_hard_fail=True,
+                    )
+                )
+            elif abs(xy_comp) > 1e-6:
+                found.append(
+                    SlicerWarning(
+                        code="XY_HOLE_COMPENSATION_NONZERO",
+                        message=(
+                            f"[CAL-04] Slicer xy_hole_compensation is {xy_comp:g} mm "
+                            "(must be 0.0 mm; clearances live exclusively in CAD)."
+                        ),
+                        severity=Severity.FAIL,
+                        is_hard_fail=True,
+                    )
+                )
 
     raw_infill = _extract_first_scalar(cfg.get("sparse_infill_pattern"))
     if isinstance(raw_infill, str) and raw_infill.strip().lower() == "grid":
@@ -178,18 +226,22 @@ def _parse_float(value: str | None, default: float = 0.0) -> float:
     if value is None:
         return default
     try:
-        return float(value.strip())
+        parsed = float(value.strip())
     except (ValueError, TypeError):
         return default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _parse_int(value: str | None, default: int = 0) -> int:
     if value is None:
         return default
     try:
-        return round(float(value.strip()))
+        parsed = float(value.strip())
     except (ValueError, TypeError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return round(parsed)
 
 
 def _parse_duration_text(text: str) -> int:
@@ -360,6 +412,29 @@ def _parse_slice_info_xml(
     return (slicer_version, estimated_time_s, weight_meta_g, filaments, warnings, has_floating)
 
 
+def _iter_bounded_gcode_lines(
+    lines: io.TextIOBase | list[str],
+) -> Any:
+    """Yield G-code lines enforcing a per-line character cap against single-line bombs."""
+    if isinstance(lines, io.TextIOBase):
+        while True:
+            line = lines.readline(_MAX_GCODE_LINE_CHARS + 1)
+            if not line:
+                break
+            if len(line) > _MAX_GCODE_LINE_CHARS and not line.endswith(("\n", "\r")):
+                raise ValueError(
+                    f"G-code line exceeds safety limit ({_MAX_GCODE_LINE_CHARS} chars)"
+                )
+            yield line
+    else:
+        for line in lines:
+            if len(line) > _MAX_GCODE_LINE_CHARS:
+                raise ValueError(
+                    f"G-code line exceeds safety limit ({_MAX_GCODE_LINE_CHARS} chars)"
+                )
+            yield line
+
+
 def _parse_gcode_lines(
     lines: io.TextIOBase | list[str],
 ) -> tuple[str | None, int, int, float, float, list[str]]:
@@ -372,7 +447,7 @@ def _parse_gcode_lines(
     toolchanges: list[str] = []
     bytes_seen = 0
 
-    for line in lines:
+    for line in _iter_bounded_gcode_lines(lines):
         bytes_seen += len(line)
         if bytes_seen > _MAX_GCODE_BYTES:
             raise ValueError(f"G-code stream exceeds safety limit ({_MAX_GCODE_BYTES} bytes)")
@@ -390,10 +465,14 @@ def _parse_gcode_lines(
                     layer_count = int(m_lay.group(1))
             m_wt = _GCODE_WEIGHT_RE.match(stripped)
             if m_wt:
-                weight_g = float(m_wt.group(1))
+                parsed_wt = float(m_wt.group(1))
+                if math.isfinite(parsed_wt):
+                    weight_g = parsed_wt
             m_fl = _GCODE_FLUSH_RE.match(stripped)
             if m_fl:
-                flush_g = float(m_fl.group(1))
+                parsed_fl = float(m_fl.group(1))
+                if math.isfinite(parsed_fl):
+                    flush_g = parsed_fl
             if time_s == 0:
                 m_tm = _GCODE_TIME_RE.match(stripped)
                 if m_tm:
@@ -486,11 +565,7 @@ def parse_sliced_3mf(
             has_floating = False
 
             if slice_info_name is not None:
-                info = zf.getinfo(slice_info_name)
-                if info.file_size > _MAX_XML_BYTES:
-                    raise ValueError(
-                        f"Metadata/slice_info.config exceeds size cap ({info.file_size} bytes)"
-                    )
+                slice_bytes = _read_zip_member_bounded(zf, slice_info_name, _MAX_XML_BYTES)
                 (
                     slicer_version,
                     estimated_time_s,
@@ -498,16 +573,11 @@ def parse_sliced_3mf(
                     filaments,
                     warnings,
                     has_floating,
-                ) = _parse_slice_info_xml(zf.read(slice_info_name))
+                ) = _parse_slice_info_xml(slice_bytes)
 
             if project_settings_name is not None:
-                ps_info = zf.getinfo(project_settings_name)
-                if ps_info.file_size > _MAX_XML_BYTES:
-                    raise ValueError(
-                        "Metadata/project_settings.config exceeds size cap "
-                        f"({ps_info.file_size} bytes)"
-                    )
-                warnings.extend(_parse_project_settings_warnings(zf.read(project_settings_name)))
+                ps_bytes = _read_zip_member_bounded(zf, project_settings_name, _MAX_XML_BYTES)
+                warnings.extend(_parse_project_settings_warnings(ps_bytes))
 
             used_materials = [
                 f.material
@@ -554,7 +624,15 @@ def parse_sliced_3mf(
                 gcode_weight_g += g_weight
                 gcode_flush_g += g_flush
                 toolchanges.extend(g_tcs)
-    except (ET.ParseError, zipfile.BadZipFile, zlib.error, ValueError) as exc:
+    except (
+        ET.ParseError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+        RuntimeError,
+        EOFError,
+        OverflowError,
+    ) as exc:
         return SlicerQAReport(
             ok=False,
             status="fail",

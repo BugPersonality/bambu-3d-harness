@@ -9,7 +9,7 @@ import {
 } from "lucide-react";
 import type { PrintChecklistAck, StudioStatePayload } from "../../types/studio";
 import { formatDuration } from "../../lib/coords";
-import { resolveFlushWarnRatio } from "../../lib/amsInterlock";
+import { evaluatePrintNozzleStatus, resolveFlushWarnRatio } from "../../lib/amsInterlock";
 
 export interface PrintSafetyGateCardProps {
   payload: StudioStatePayload | null;
@@ -88,6 +88,8 @@ export function PrintSafetyGateCard({
   const flushRatio = stagedPrint?.flush_ratio ?? qaSlice?.flush_ratio ?? 0;
   const flushWarnRatio = resolveFlushWarnRatio(calibration);
   const flushWarning = flushRatio > flushWarnRatio || Boolean(qaSlice?.flush_warning);
+  const nozzleStatus = evaluatePrintNozzleStatus(telemetry, stagedPrint, calibration);
+  const nozzleBlocked = Boolean(stagedPrint && nozzleStatus.blockedReason);
   const filamentUsage = stagedPrint?.filament_usage?.length
     ? stagedPrint.filament_usage
     : (qaSlice?.filament_usage ?? []);
@@ -135,6 +137,40 @@ export function PrintSafetyGateCard({
           </div>
         </div>
       </div>
+
+      {/* Installed Nozzle Telemetry Readout & Safety Warning */}
+      {telemetry && (
+        <div className="flex items-center justify-between rounded-md bg-slate-950/70 border border-slate-800 px-2 py-1 text-[11px] font-mono">
+          <span className="text-slate-400">Installed Nozzle</span>
+          <span
+            data-testid="telemetry-nozzle-label"
+            className={
+              nozzleStatus.blockedReason ? "text-red-300 font-semibold" : "text-emerald-300"
+            }
+          >
+            {nozzleStatus.reportedLabel}
+            <span className="text-slate-500">
+              {" "}
+              (exp. {nozzleStatus.expectedMm.toFixed(1)} mm)
+            </span>
+          </span>
+        </div>
+      )}
+
+      {nozzleStatus.blockedReason && (
+        <div
+          data-testid="nozzle-warning-banner"
+          className="rounded-lg bg-red-950/55 border border-red-500/60 p-2.5 flex items-start gap-2 text-[11px] text-red-200"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+          <div>
+            <div className="font-semibold text-red-300">
+              {nozzleStatus.unknown ? "Unknown Installed Nozzle" : "Nozzle Diameter Mismatch"}
+            </div>
+            <p className="text-red-200/90 mt-0.5">{nozzleStatus.blockedReason}</p>
+          </div>
+        </div>
+      )}
 
       {/* Per-Slot Grams */}
       {filamentUsage.length > 0 && (
@@ -262,7 +298,11 @@ export function PrintSafetyGateCard({
               }
               className="mt-0.5 accent-emerald-400"
             />
-            <span className="text-[11px] text-slate-200 leading-snug">{item.label}</span>
+            <span className="text-[11px] text-slate-200 leading-snug">
+              {item.key === "nozzle_and_preview_verified"
+                ? `${nozzleStatus.expectedMm.toFixed(1)} mm hardened steel nozzle & layer preview verified`
+                : item.label}
+            </span>
           </label>
         ))}
       </div>
@@ -288,6 +328,7 @@ export function PrintSafetyGateCard({
           disabled={
             !stagedPrint ||
             stagedPrint.status !== "staged" ||
+            nozzleBlocked ||
             !allChecklistChecked ||
             busyAction === "start_print"
           }
@@ -302,9 +343,13 @@ export function PrintSafetyGateCard({
                 ? "Stage Print Job First"
                 : stagedPrint.status !== "staged"
                   ? `Print Ticket ${stagedPrint.status}`
-                  : !allChecklistChecked
-                    ? "Complete 4/4 Checks to Start"
-                    : "Confirm & Start Print"}
+                  : nozzleBlocked
+                    ? nozzleStatus.unknown
+                      ? "Unknown Nozzle — Verify Hardware"
+                      : "Nozzle Mismatch — Blocked"
+                    : !allChecklistChecked
+                      ? "Complete 4/4 Checks to Start"
+                      : "Confirm & Start Print"}
           </span>
         </button>
       </div>

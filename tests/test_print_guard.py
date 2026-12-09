@@ -19,6 +19,7 @@ from harness.contracts import (
     ReviewVerdict,
     Severity,
     StagedPrintTicket,
+    VqaCheckItem,
 )
 from harness.guards import (
     PrintGuardError,
@@ -51,6 +52,15 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
             iteration="v001",
             verdict=ReviewVerdict.PASS,
             summary="Verified PETG-CF bracket",
+            blind_read_description="40x30x20 mm PETG-CF bracket resting flat at Z=0.",
+            vqa_checks=[
+                VqaCheckItem(
+                    question="Is the PETG-CF bracket flat on the bed with valid walls?",
+                    expected="Z_min=0 and >=1.6 mm walls",
+                    observed="Verified clean on Sheet 1 and Tier 1 QA.",
+                    status="PASS",
+                )
+            ],
             evidence=ReviewEvidenceHashes(
                 model_sha256=art["model_sha"],
                 qa_geometry_sha256=art["geom_sha"],

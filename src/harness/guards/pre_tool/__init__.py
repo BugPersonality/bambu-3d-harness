@@ -10,6 +10,8 @@ from harness.guards.pre_tool.hook import evaluate_hook_payload, main
 from harness.guards.pre_tool.path_policy import (
     check_single_path,
     evaluate_file_tool_args,
+    is_gemini_config_json,
+    is_protected_workshop_path,
     normalize_target_path,
     resolve_agent_cwd,
 )
@@ -20,6 +22,8 @@ __all__ = [
     "evaluate_file_tool_args",
     "evaluate_hook_payload",
     "evaluate_shell_command",
+    "is_gemini_config_json",
+    "is_protected_workshop_path",
     "main",
     "normalize_target_path",
     "resolve_agent_cwd",

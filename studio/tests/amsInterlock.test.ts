@@ -4,6 +4,7 @@ import {
   DEFAULT_AMS_FLUSH_WARN_RATIO,
   DEFAULT_AMS_PLA_MAX_TEMP_C,
   evaluateAmsDryingInterlock,
+  evaluatePrintNozzleStatus,
   isTrayPlaSensitiveOrUnknown,
   resolveAmsPlaMaxTempC,
   resolveFlushWarnRatio,
@@ -251,4 +252,167 @@ test("evaluateAmsDryingInterlock enforces >48 °C PLA-melt, NaN, offline, 24V, a
     }).hardBlockedReason,
     null
   );
+});
+
+test("evaluateAmsDryingInterlock fails closed on null telemetry, UNKNOWN state, sub-1h duration, and non-finite inputs", () => {
+  // 1. null / undefined telemetry MUST fail closed even for 45 °C
+  for (const tel of [null, undefined] as const) {
+    const res = evaluateAmsDryingInterlock({
+      tempC: 45,
+      durationH: 6,
+      plaRemovedConfirmed: true,
+      rotateTray: false,
+      telemetry: tel,
+      calibration: null,
+    });
+    assert.match(res.hardBlockedReason ?? "", /HARD BLOCK.*telemetry unavailable/i);
+  }
+
+  // 2. UNKNOWN printer state -> HARD BLOCK
+  const unknownState = evaluateAmsDryingInterlock({
+    tempC: 45,
+    durationH: 6,
+    plaRemovedConfirmed: false,
+    rotateTray: false,
+    telemetry: makeIdleTelemetry({ state: "UNKNOWN" }),
+    calibration: null,
+  });
+  assert.match(unknownState.hardBlockedReason ?? "", /UNKNOWN/);
+
+  // 3. Duration < AMS_DRY_MIN_DURATION_H (e.g. 0.5 h, 0, -1), > 24 h, Infinity, -Infinity -> HARD BLOCK
+  for (const badDur of [0.5, 0, -1, 24.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+    const res = evaluateAmsDryingInterlock({
+      tempC: 45,
+      durationH: badDur,
+      plaRemovedConfirmed: false,
+      rotateTray: false,
+      telemetry: makeIdleTelemetry(),
+      calibration: null,
+    });
+    assert.equal(res.durationValid, false, `Expected duration ${badDur} to be invalid`);
+    assert.match(res.hardBlockedReason ?? "", /Duration outside 1–24 h/i);
+  }
+
+  // 4. Non-finite temperature (Infinity / -Infinity / NaN) -> HARD BLOCK + requiresPlaRemoval fail-closed
+  for (const badTemp of [Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+    const res = evaluateAmsDryingInterlock({
+      tempC: badTemp,
+      durationH: 6,
+      plaRemovedConfirmed: true,
+      rotateTray: false,
+      telemetry: makeIdleTelemetry({ ams_trays: [] }),
+      calibration: null,
+    });
+    assert.equal(res.tempValid, false);
+    assert.equal(res.requiresPlaRemoval, true);
+    assert.match(res.hardBlockedReason ?? "", /Temperature outside 30–85/i);
+  }
+});
+
+test("evaluateAmsDryingInterlock scopes trays by ams_id while staying fail-closed when ams_id is omitted", () => {
+  const multiAmsTel = makeIdleTelemetry({
+    ams_trays: [
+      { ams_id: 0, slot: 1, present: true, material_type: "PLA", tray_sub_brands: "PLA Basic Yellow" },
+      { ams_id: 1, slot: 1, present: true, material_type: "PETG-CF", tray_sub_brands: "PETG-CF Black" },
+      { ams_id: 1, slot: 2, present: false, material_type: "" },
+    ],
+  });
+
+  // Drying AMS 0 at 65 °C is blocked by AMS 0's PLA spool
+  const ams0 = evaluateAmsDryingInterlock({
+    tempC: 65,
+    durationH: 8,
+    plaRemovedConfirmed: true,
+    rotateTray: false,
+    telemetry: multiAmsTel,
+    calibration: null,
+    amsId: 0,
+  });
+  assert.match(ams0.hardBlockedReason ?? "", /HARD BLOCK.*Slot 1/);
+
+  // Drying AMS 1 at 65 °C (PETG-CF only) is allowed when confirmed
+  const ams1 = evaluateAmsDryingInterlock({
+    tempC: 65,
+    durationH: 8,
+    plaRemovedConfirmed: true,
+    rotateTray: false,
+    telemetry: multiAmsTel,
+    calibration: null,
+    amsId: 1,
+  });
+  assert.equal(ams1.hardBlockedReason, null);
+  assert.equal(ams1.traysToCheck.length, 2);
+
+  // When amsId is omitted, all trays across all AMS units are checked (fail-closed)
+  const unscoped = evaluateAmsDryingInterlock({
+    tempC: 65,
+    durationH: 8,
+    plaRemovedConfirmed: true,
+    rotateTray: false,
+    telemetry: multiAmsTel,
+    calibration: null,
+  });
+  assert.match(unscoped.hardBlockedReason ?? "", /HARD BLOCK.*Slot 1/);
+
+  // Trays omitting ams_id remain included even when amsId is specified (fail-closed)
+  const mixedOmitted = makeIdleTelemetry({
+    ams_trays: [
+      { slot: 1, present: true, material_type: "PVA", tray_sub_brands: "Support PVA" },
+      { ams_id: 1, slot: 2, present: true, material_type: "PETG-CF", tray_sub_brands: "PETG-CF" },
+    ],
+  });
+  const scopedWithOmitted = evaluateAmsDryingInterlock({
+    tempC: 65,
+    durationH: 8,
+    plaRemovedConfirmed: true,
+    rotateTray: false,
+    telemetry: mixedOmitted,
+    calibration: null,
+    amsId: 1,
+  });
+  assert.match(scopedWithOmitted.hardBlockedReason ?? "", /HARD BLOCK.*PVA/);
+});
+
+test("evaluatePrintNozzleStatus handles null/non-finite/mismatched telemetry.nozzle_diameter_mm safely", () => {
+  const unknownNozzle = evaluatePrintNozzleStatus(
+    makeIdleTelemetry({ nozzle_diameter_mm: null }),
+    { expected_nozzle_mm: 0.4 },
+    null
+  );
+  assert.equal(unknownNozzle.reportedMm, null);
+  assert.equal(unknownNozzle.reportedLabel, "Unknown");
+  assert.equal(unknownNozzle.unknown, true);
+  assert.equal(unknownNozzle.mismatch, false);
+  assert.match(unknownNozzle.blockedReason ?? "", /Unknown/);
+
+  const nanNozzle = evaluatePrintNozzleStatus(
+    makeIdleTelemetry({ nozzle_diameter_mm: Number.NaN }),
+    { expected_nozzle_mm: 0.4 },
+    null
+  );
+  assert.equal(nanNozzle.reportedLabel, "Unknown");
+  assert.equal(nanNozzle.unknown, true);
+  assert.ok(nanNozzle.blockedReason);
+
+  const mismatchNozzle = evaluatePrintNozzleStatus(
+    makeIdleTelemetry({ nozzle_diameter_mm: 0.6 }),
+    { expected_nozzle_mm: 0.4 },
+    null
+  );
+  assert.equal(mismatchNozzle.reportedLabel, "0.6 mm");
+  assert.equal(mismatchNozzle.mismatch, true);
+  assert.match(mismatchNozzle.blockedReason ?? "", /mismatch/i);
+
+  const matched = evaluatePrintNozzleStatus(
+    makeIdleTelemetry({ nozzle_diameter_mm: 0.4 }),
+    { expected_nozzle_mm: 0.4 },
+    null
+  );
+  assert.equal(matched.reportedLabel, "0.4 mm");
+  assert.equal(matched.blockedReason, null);
+
+  const noTel = evaluatePrintNozzleStatus(null, { expected_nozzle_mm: 0.4 }, null);
+  assert.equal(noTel.reportedLabel, "Unknown");
+  assert.equal(noTel.unknown, false);
+  assert.equal(noTel.blockedReason, null);
 });

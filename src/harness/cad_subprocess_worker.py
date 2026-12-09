@@ -39,8 +39,18 @@ _BLOCKED_PROC_EVENTS: Final[frozenset[str]] = frozenset(
         "os.forkpty",
     }
 )
+_BLOCKED_UNSCOPED_FS_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "os.chdir",
+        "os.fchmod",
+        "os.fchown",
+        "os.ftruncate",
+    }
+)
 _MUTATING_FS_EVENTS: Final[frozenset[str]] = frozenset(
     {
+        "os.mkdir",
+        "os.makedirs",
         "os.remove",
         "os.unlink",
         "os.rmdir",
@@ -48,15 +58,37 @@ _MUTATING_FS_EVENTS: Final[frozenset[str]] = frozenset(
         "os.replace",
         "os.truncate",
         "os.chmod",
+        "os.lchmod",
+        "os.chown",
+        "os.lchown",
+        "os.chflags",
+        "os.lchflags",
+        "os.utime",
         "os.symlink",
         "os.link",
+        "os.mknod",
+        "os.mkfifo",
         "shutil.rmtree",
         "shutil.move",
         "shutil.copyfile",
         "shutil.copytree",
     }
 )
+_DIR_FD_EVENT_ARG_INDICES: Final[dict[str, tuple[int, ...]]] = {
+    "os.mkdir": (2,),
+    "os.remove": (1,),
+    "os.unlink": (1,),
+    "os.rmdir": (1,),
+    "os.rename": (2, 3),
+    "os.replace": (2, 3),
+    "os.chmod": (2,),
+    "os.chown": (3,),
+    "os.utime": (3,),
+    "os.symlink": (2,),
+    "os.link": (2, 3),
+}
 _WRITE_FLAGS: Final[int] = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_O_DIRECTORY_FLAG: Final[int] = getattr(os, "O_DIRECTORY", 0)
 _DEVNULL_REALPATH: Final[str] = os.path.realpath(os.devnull)
 
 # Populated by run_worker() immediately before registering _cad_audit_hook.
@@ -88,6 +120,24 @@ def _path_is_allowed_write(
     return False
 
 
+def _is_directory_open(path_arg: Any, flags_arg: Any) -> bool:
+    """Return True if a raw ``os.open`` call targets a directory (possible ``dir_fd`` pivot)."""
+    if isinstance(path_arg, int):
+        return False
+    if isinstance(flags_arg, int) and _O_DIRECTORY_FLAG and bool(flags_arg & _O_DIRECTORY_FLAG):
+        return True
+    try:
+        p_str = os.fsdecode(path_arg)
+    except TypeError:
+        return False
+    if "\x00" in p_str:
+        return True
+    try:
+        return os.path.isdir(os.path.realpath(p_str))
+    except OSError:
+        return False
+
+
 def _enforce_cad_audit_event(
     event: str,
     args: tuple[Any, ...],
@@ -98,6 +148,8 @@ def _enforce_cad_audit_event(
         raise PermissionError(f"CAD sandbox denied network operation: {event}")
     if event in _BLOCKED_PROC_EVENTS:
         raise PermissionError(f"CAD sandbox denied process execution: {event}")
+    if event in _BLOCKED_UNSCOPED_FS_EVENTS:
+        raise PermissionError(f"CAD sandbox denied unscoped filesystem operation: {event}")
     if event == "open":
         path_arg = args[0] if len(args) > 0 else None
         mode_arg = args[1] if len(args) > 1 else None
@@ -111,7 +163,25 @@ def _enforce_cad_audit_event(
             and not _path_is_allowed_write(path_arg, allowed_roots)
         ):
             raise PermissionError(f"CAD sandbox denied write outside iteration dir: {path_arg!r}")
+        # Block obtaining directory file descriptors outside allowed_roots (closes dir_fd pivot)
+        if (
+            mode_arg is None
+            and isinstance(flags_arg, int)
+            and path_arg is not None
+            and _is_directory_open(path_arg, flags_arg)
+            and not _path_is_allowed_write(path_arg, allowed_roots)
+        ):
+            raise PermissionError(
+                f"CAD sandbox denied directory open outside iteration dir: {path_arg!r}"
+            )
     elif event in _MUTATING_FS_EVENTS:
+        for fd_idx in _DIR_FD_EVENT_ARG_INDICES.get(event, ()):
+            if fd_idx < len(args):
+                fd_val = args[fd_idx]
+                if isinstance(fd_val, int) and not isinstance(fd_val, bool) and fd_val >= 0:
+                    raise PermissionError(
+                        f"CAD sandbox denied {event} using dir_fd={fd_val}"
+                    )
         for arg in args:
             if isinstance(arg, (str, bytes, os.PathLike)) and not _path_is_allowed_write(
                 arg, allowed_roots
@@ -159,6 +229,21 @@ def run_worker() -> int:
         os.path.realpath(str(iter_dir)),
         os.path.realpath(str(cad_tmpdir)),
     )
+    # Defense-in-depth: disallow dir_fd in os.open inside the worker process
+    _orig_os_open = os.open
+
+    def _guarded_os_open(
+        path: Any,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if dir_fd is not None:
+            raise PermissionError("CAD sandbox denied os.open with dir_fd")
+        return _orig_os_open(path, flags, mode)
+
+    os.open = _guarded_os_open
     sys.addaudithook(_cad_audit_hook)
 
     ns = runpy.run_path(str(model_py), run_name="__main__")
@@ -212,6 +297,7 @@ def run_worker() -> int:
 __all__ = [
     "_BLOCKED_NET_EVENTS",
     "_BLOCKED_PROC_EVENTS",
+    "_BLOCKED_UNSCOPED_FS_EVENTS",
     "_MUTATING_FS_EVENTS",
     "_WRITE_FLAGS",
     "_cad_audit_hook",

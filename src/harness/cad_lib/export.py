@@ -369,6 +369,8 @@ def write_glb_from_cad_arrays(
     tris = np.asarray(triangles, dtype=np.uint32).reshape(-1, 3)
     if len(verts_cad) == 0 or len(tris) == 0:
         raise ValueError("Cannot serialize empty mesh to GLB")
+    if not np.all(np.isfinite(verts_cad)):
+        raise ValueError("Cannot serialize mesh with non-finite (NaN/Inf) vertices to GLB")
 
     if normals_cad is None:
         norms_cad = _compute_vertex_normals_from_tris(verts_cad, tris)
@@ -451,6 +453,8 @@ def write_glb_from_cad_arrays(
             raise ValueError(
                 f"vertex_colors must have shape ({len(verts_cad)}, 4), got {colors_f32.shape}"
             )
+        if not np.all(np.isfinite(colors_f32)):
+            raise ValueError("vertex_colors contains non-finite (NaN/Inf) values")
         col_view = _append_view(colors_f32.tobytes(), target=34962)
         accessors.append(
             {
@@ -505,7 +509,9 @@ def write_glb_from_cad_arrays(
         "buffers": [{"byteLength": len(bin_bytes)}],
     }
 
-    json_raw = json.dumps(gltf_doc, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    json_raw = json.dumps(
+        gltf_doc, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    ).encode("utf-8")
     json_pad = (4 - (len(json_raw) % 4)) % 4
     json_bytes = json_raw + (b" " * json_pad)
 
@@ -538,6 +544,10 @@ def read_glb_json(glb_path: Path) -> dict[str, Any]:
         raise ValueError(f"First GLB chunk must be JSON, got {chunk0_type!r}")
     if chunk0_len % 4 != 0:
         raise ValueError(f"JSON chunk length {chunk0_len} is not 4-byte aligned")
+    if 20 + chunk0_len > len(data):
+        raise ValueError(
+            f"GLB JSON chunk length ({chunk0_len}) exceeds file size ({len(data)}) in {glb_path}"
+        )
     json_slice = data[20 : 20 + chunk0_len]
     parsed = json.loads(json_slice.decode("utf-8"))
     if not isinstance(parsed, dict):

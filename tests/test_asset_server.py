@@ -172,3 +172,165 @@ async def test_asset_server_and_b64_adversarial_path_traversal(
                     {"project_id": att_pid, "rel_path": att_rel},
                 )
                 assert res.isError, f"Expected rejection for ({att_pid!r}, {att_rel!r})"
+
+
+def test_asset_server_head_options_methods_errors_streaming_and_lifecycle(tmp_path: Path) -> None:
+    """Cover HEAD, OPTIONS/CORS origins, 405s, bad Host, /studio & state errors, and streaming."""
+    import socket
+
+    from harness.asset_server import _AssetRequestHandler, resolve_cors_origin
+
+    assert _AssetRequestHandler.timeout == pytest.approx(30.0)
+
+    # CORS helper edge cases (loopback, IPv6, webview, disallowed, CRLF)
+    for ok_origin in (
+        "null",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://studio.localhost:8080",
+        "http://[::1]:8123",
+        "vscode-webview://abc123",
+        "antigravity-webview://studio-panel_1",
+    ):
+        assert resolve_cors_origin(ok_origin) == ok_origin
+    for bad_origin in (
+        None,
+        "",
+        "https://evil.example.com",
+        "http://127.0.0.1:8080\r\nX-Injected: 1",
+        "http://localhost\nEvil: 1",
+    ):
+        assert resolve_cors_origin(bad_origin) is None
+
+    proj_dir = create_project(
+        slug="stream-test",
+        goal="Verify asset streaming, HEAD, OPTIONS, and error responses",
+        repo_root=tmp_path,
+        date_str="2026-12-09",
+    )
+    iter_dir = next_iteration(proj_dir, summary="v001", repo_root=tmp_path)
+    pid = proj_dir.name
+
+    # Multi-chunk >64 KiB binary artifact + diverse allowlisted MIME types + directory trap
+    big_glb_bytes = b"glTF" + (b"\x5a\xa5" * 100_000)  # ~200 KiB (> 3 chunks of 64 KiB)
+    (iter_dir / "big.glb").write_bytes(big_glb_bytes)
+    (iter_dir / "part.stl").write_bytes(b"solid test\nendsolid test\n")
+    (iter_dir / "part.3mf").write_bytes(b"PK\x03\x04fake")
+    (iter_dir / "part.step").write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    (iter_dir / "part.gcode").write_text("G28\n", encoding="utf-8")
+    (iter_dir / "dir_trap.json").mkdir()
+
+    studio_html = tmp_path / "studio.html"
+    studio_html.write_text("<!doctype html><html><body>OK</body></html>", encoding="utf-8")
+
+    state_mode = {"mode": "ok"}
+
+    def _state_provider(
+        req_pid: str | None, req_iter: str | None, origin: str
+    ) -> dict[str, object]:
+        if state_mode["mode"] == "value_error":
+            raise ValueError("bad query param")
+        if state_mode["mode"] == "not_found":
+            raise FileNotFoundError("no such project")
+        if state_mode["mode"] == "boom":
+            raise RuntimeError("unexpected state failure")
+        return {"project": req_pid, "iteration": req_iter, "origin": origin}
+
+    server = LoopbackAssetServer(
+        repo_root=tmp_path,
+        studio_html_path=studio_html,
+        studio_state_provider=_state_provider,
+    )
+    base1 = server.start()
+    try:
+        # start() is idempotent and returns identical origin
+        assert server.is_running is True
+        assert server.start() == base1
+
+        with httpx.Client(base_url=base1, timeout=5.0) as client:
+            # HEAD across routes matches GET Content-Length and returns empty body
+            for route in (
+                "/health",
+                "/studio",
+                f"/api/studio-state?project={pid}&iteration=v001",
+                f"/projects/{pid}/iterations/v001/big.glb",
+            ):
+                r_get = client.get(route)
+                r_head = client.head(route)
+                assert r_get.status_code == 200
+                assert r_head.status_code == 200
+                assert r_head.content == b""
+                assert int(r_head.headers["content-length"]) == len(r_get.content)
+
+            # Multi-chunk exact byte fidelity and MIME types
+            r_glb = client.get(f"/projects/{pid}/iterations/v001/big.glb")
+            assert r_glb.content == big_glb_bytes
+            assert r_glb.headers["content-type"] == "model/gltf-binary"
+            for fname, expected_mime in (
+                ("part.stl", "model/stl"),
+                ("part.3mf", "model/3mf"),
+                ("part.step", "application/step"),
+                ("part.gcode", "text/plain; charset=utf-8"),
+            ):
+                r_mime = client.get(f"/projects/{pid}/iterations/v001/{fname}")
+                assert r_mime.headers["content-type"] == expected_mime
+
+            # Directory with allowlisted extension is rejected with 403
+            assert client.get(f"/projects/{pid}/iterations/v001/dir_trap.json").status_code == 403
+            # Unknown route -> 404 JSON
+            assert client.get("/unknown/route").status_code == 404
+            # Incomplete /projects/ path -> 400 JSON
+            assert client.get(f"/projects/{pid}").status_code == 400
+
+            # OPTIONS: allowed loopback/webview -> 204, disallowed/missing -> 403
+            r_opt_ok = client.options("/health", headers={"Origin": "antigravity-webview://p1"})
+            assert r_opt_ok.status_code == 204
+            assert r_opt_ok.headers["access-control-allow-origin"] == "antigravity-webview://p1"
+            r_opt_evil = client.options("/health", headers={"Origin": "https://evil.example"})
+            assert r_opt_evil.status_code == 403
+            assert client.options("/health").status_code == 403
+
+            # Non-read methods return 405 + Allow header
+            for method in ("POST", "PUT", "DELETE", "PATCH"):
+                r_m = client.request(method, "/health")
+                assert r_m.status_code == 405
+                assert "GET" in r_m.headers.get("allow", "")
+
+            # /api/studio-state error mapping: 400, 404, 500 JSON fallback
+            state_mode["mode"] = "value_error"
+            r_400 = client.get("/api/studio-state")
+            assert r_400.status_code == 400 and r_400.json()["error"] == "invalid_request"
+
+            state_mode["mode"] = "not_found"
+            r_404 = client.get("/api/studio-state")
+            assert r_404.status_code == 404 and r_404.json()["error"] == "not_found"
+
+            state_mode["mode"] = "boom"
+            r_500 = client.get("/api/studio-state")
+            assert r_500.status_code == 500 and r_500.json()["error"] == "studio_state_error"
+
+            # /studio error cases: empty file -> 500, missing -> 404, directory -> 403
+            studio_html.write_bytes(b"")
+            assert client.get("/studio").status_code == 500
+            studio_html.unlink()
+            assert client.get("/studio").status_code == 404
+            studio_html.mkdir()
+            assert client.get("/studio").status_code == 403
+
+        # Duplicate Host header on raw TCP wire MUST be rejected with 403
+        with socket.create_connection((server.host, server.port), timeout=5.0) as sock:
+            raw_req = (
+                f"GET /health HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(raw_req)
+            raw_resp = sock.recv(4096)
+        assert raw_resp.startswith(b"HTTP/1.1 403 ")
+    finally:
+        server.stop()
+
+    assert server.is_running is False
+    with pytest.raises(RuntimeError, match="not started"):
+        _ = server.port

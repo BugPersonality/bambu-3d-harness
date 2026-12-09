@@ -16,6 +16,7 @@ import { SceneController, type OrbitControlsImpl } from "./SceneController";
 
 export function StudioViewport() {
   const {
+    payload,
     model,
     queryConfig,
     renderPackMode,
@@ -144,6 +145,7 @@ export function StudioViewport() {
           darkViewport={darkViewport}
           outOfBounds={outOfBounds}
           cutterWarning={cutterWarning}
+          calibration={payload?.calibration ?? null}
           showLabels={!renderPackMode}
           htmlPortal={renderPackMode ? undefined : htmlPortalRef}
         />
@@ -171,6 +173,7 @@ export function StudioViewport() {
           <ModelMesh
             model={model}
             filamentPreset={filamentPreset}
+            calibration={payload?.calibration ?? null}
             overrideSpoolColor={renderPackMode ? false : overrideSpoolColor}
             showOverhang={showOverhang}
             showEdges={effectiveShowEdges}

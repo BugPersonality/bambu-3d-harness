@@ -17,7 +17,7 @@ import type {
   StudioStatePayload,
 } from "../types/studio";
 import type { StandaloneQueryConfig } from "../lib/mcpBridge";
-import { P2S_BUILD_VOLUME_MM } from "../lib/coords";
+import { resolveBuildVolumeMm } from "../lib/coords";
 import { FILAMENT_PRESETS } from "../lib/materials";
 import { exportModelToUsdz } from "../lib/usdzExporter";
 import {
@@ -37,6 +37,7 @@ export interface StartAmsDryingInput {
   human_pla_removed_confirmed: boolean;
   has_external_24v_adapter: boolean;
   rotate_tray: boolean;
+  ams_id?: number;
 }
 
 export interface StudioContextValue {
@@ -58,6 +59,7 @@ export interface StudioContextValue {
   prevModel: LoadedModelData | null;
   modelLoading: boolean;
   modelError: string | null;
+  prevModelError: string | null;
   gcodeBuffer: ArrayBuffer | null;
   gcodeLoading: boolean;
   gcodeError: string | null;
@@ -158,7 +160,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [localPins]
   );
 
-  const buildVol = payload?.calibration?.build_volume_mm ?? P2S_BUILD_VOLUME_MM;
+  const buildVol = resolveBuildVolumeMm(payload?.calibration);
   const outOfBounds = Boolean(
     payload?.qa_geometry?.exceeds_build_volume ||
       (model &&

@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from harness.config import IterationFiles
 from harness.contracts import GeometryQAReport, SlicerQAReport
-from harness.io_atomic import sha256_bytes, sha256_file
+from harness.io_atomic import sha256_bytes, sha256_file, validate_png_bytes
 
 
 @dataclass(frozen=True)
@@ -56,13 +56,38 @@ def resolve_contained(base_dir: Path, rel_or_name: str) -> Path | None:
 
 
 def resolve_iter_artifact(project_dir: Path, iter_dir: Path, rel_or_abs: str) -> Path | None:
-    """Resolve a project-relative or iter-relative path strictly inside ``iter_dir``."""
+    """Resolve a project-relative or iter-relative path strictly inside ``iter_dir``.
+
+    Fail-closed: if a project-relative path (e.g. ``iterations/v001/link.3mf``) escapes
+    ``iter_dir`` via symlink or traversal, returns ``None`` instead of falling back to
+    ``iter_dir / rel_or_abs``.
+    """
+    if not rel_or_abs or "\x00" in rel_or_abs:
+        return None
+    resolved_project = project_dir.resolve()
     resolved_iter = iter_dir.resolve()
-    for root in (project_dir, resolved_iter):
-        candidate = resolve_contained(root, rel_or_abs)
-        if candidate is not None and candidate.is_relative_to(resolved_iter):
-            return candidate
-    return None
+    raw = Path(rel_or_abs)
+    if raw.is_absolute():
+        return resolve_contained(resolved_iter, rel_or_abs)
+
+    proj_raw = resolved_project / raw
+    try:
+        iter_rel = resolved_iter.relative_to(resolved_project).as_posix()
+    except ValueError:
+        iter_rel = ""
+
+    is_explicit_proj_rel = bool(
+        (iter_rel and (rel_or_abs == iter_rel or rel_or_abs.startswith(f"{iter_rel}/")))
+        or proj_raw.is_symlink()
+        or proj_raw.exists()
+    )
+    if is_explicit_proj_rel:
+        cand = resolve_contained(resolved_project, rel_or_abs)
+        if cand is not None and cand.is_relative_to(resolved_iter):
+            return cand
+        return None
+
+    return resolve_contained(resolved_iter, rel_or_abs)
 
 
 def resolve_model_file(
@@ -181,17 +206,38 @@ def verify_geometry_qa_artifact(
                 f"disk={actual_model_sha} vs review={expected_model_sha256}"
             )
 
-    if check_step_file and geom_report.step_path and geom_report.step_sha256:
-        step_file = resolve_iter_artifact(project_dir, iter_dir, geom_report.step_path)
-        if step_file is None or not step_file.is_file():
-            reasons.append(f"STEP file {geom_report.step_path!r} is missing on disk")
-        else:
-            actual_step_sha = sha256_file(step_file)
-            if not hmac.compare_digest(actual_step_sha, geom_report.step_sha256):
+    if check_step_file:
+        if geom_report.step_path:
+            if "\x00" in geom_report.step_path:
+                reasons.append(f"Invalid NUL byte in qa-geometry step_path in {iteration}")
+            else:
+                step_file = resolve_iter_artifact(project_dir, iter_dir, geom_report.step_path)
+                if step_file is None:
+                    reasons.append(
+                        f"qa-geometry step_path {geom_report.step_path!r} escapes {iteration}"
+                    )
+                elif not step_file.is_file():
+                    reasons.append(f"STEP file {geom_report.step_path!r} is missing on disk")
+                elif geom_report.step_sha256 is not None:
+                    actual_step_sha = sha256_file(step_file)
+                    if not hmac.compare_digest(actual_step_sha, geom_report.step_sha256):
+                        reasons.append(
+                            f"STEP file SHA-256 mismatch: disk={actual_step_sha} "
+                            f"vs qa={geom_report.step_sha256}"
+                        )
+        elif geom_report.step_sha256 is not None:
+            default_step = iter_dir / IterationFiles.MODEL_STEP
+            if not default_step.is_file():
                 reasons.append(
-                    f"STEP file SHA-256 mismatch: disk={actual_step_sha} "
-                    f"vs qa={geom_report.step_sha256}"
+                    f"STEP file {IterationFiles.MODEL_STEP!r} is missing on disk"
                 )
+            else:
+                actual_step_sha = sha256_file(default_step)
+                if not hmac.compare_digest(actual_step_sha, geom_report.step_sha256):
+                    reasons.append(
+                        f"STEP file SHA-256 mismatch: disk={actual_step_sha} "
+                        f"vs qa={geom_report.step_sha256}"
+                    )
 
     return GeometryArtifactProof(
         report=geom_report,
@@ -235,7 +281,20 @@ def verify_slicer_qa_artifact(
                     "or explicit slicer_unavailable_acknowledged=True when slicer is absent"
                 )
             else:
-                warnings.append("Tier 2 qa-slice.json absent (slicer_unavailable acknowledged)")
+                if expected_qa_sha256 is not None:
+                    reasons.append(
+                        f"review.evidence claims qa_slice_sha256={expected_qa_sha256} "
+                        f"but {IterationFiles.QA_SLICE} is missing on disk"
+                    )
+                if expected_plate_sha256 is not None:
+                    reasons.append(
+                        f"review.evidence claims plate_sha256={expected_plate_sha256} "
+                        f"but {IterationFiles.QA_SLICE} is missing on disk"
+                    )
+                if not reasons:
+                    warnings.append(
+                        "Tier 2 qa-slice.json absent (slicer_unavailable acknowledged)"
+                    )
         else:
             reasons.append(f"Missing Tier 2 {IterationFiles.QA_SLICE} in {iteration}")
         return SlicerArtifactProof(None, None, None, actual_plate_sha, reasons, warnings)
@@ -265,7 +324,29 @@ def verify_slicer_qa_artifact(
             reasons.append(
                 "PASS with slicer_unavailable requires slicer_unavailable_acknowledged=True"
             )
-        else:
+        # Even when slicer_unavailable is acknowledged, cryptographically bind on-disk report
+        if (require_expected_qa_sha256 or expected_qa_sha256 is not None) and (
+            expected_qa_sha256 is None
+            or not hmac.compare_digest(actual_slice_sha, expected_qa_sha256)
+        ):
+            reasons.append(
+                f"SHA-256 mismatch for {IterationFiles.QA_SLICE}: "
+                f"disk={actual_slice_sha} vs review={expected_qa_sha256}"
+            )
+        if slice_report.model_sha256 is None:
+            reasons.append(
+                f"{IterationFiles.QA_SLICE} is missing model_sha256 integrity binding"
+            )
+        elif actual_model_sha is not None and not hmac.compare_digest(
+            actual_model_sha, slice_report.model_sha256
+        ):
+            reasons.append(f"Model SHA-256 mismatch between disk and {IterationFiles.QA_SLICE}")
+        if expected_plate_sha256 is not None:
+            reasons.append(
+                f"review.evidence claims plate_sha256={expected_plate_sha256} "
+                f"but {IterationFiles.QA_SLICE} reports slicer_unavailable"
+            )
+        if not reasons:
             warnings.append("Tier 2 slicer QA skipped (slicer_unavailable acknowledged)")
         return SlicerArtifactProof(
             slice_report, actual_slice_sha, None, actual_plate_sha, reasons, warnings
@@ -336,6 +417,31 @@ def verify_slicer_qa_artifact(
     )
 
 
+def verify_png_file_proof(path: Path, expected_sha256: str) -> str | None:
+    """Single-read PNG decode + SHA-256 verification (zero double-read TOCTOU).
+
+    Returns an error reason string on failure, or ``None`` if the file is a valid
+    decodable PNG whose exact bytes match ``expected_sha256``.
+    """
+    if not path.is_file() or path.suffix.lower() != ".png":
+        return f"Diagnostic render is not a valid PNG file: {path.name!r}"
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return f"Unreadable diagnostic render PNG {path.name!r}: {exc}"
+    try:
+        validate_png_bytes(raw)
+    except ValueError:
+        return f"Diagnostic render is not a valid PNG file: {path.name!r}"
+    actual_sha = sha256_bytes(raw)
+    if not hmac.compare_digest(actual_sha, expected_sha256):
+        return (
+            f"Render PNG SHA-256 mismatch for {path.name!r}: "
+            f"disk={actual_sha} vs review={expected_sha256}"
+        )
+    return None
+
+
 __all__ = [
     "GeometryArtifactProof",
     "SlicerArtifactProof",
@@ -343,5 +449,6 @@ __all__ = [
     "resolve_iter_artifact",
     "resolve_model_file",
     "verify_geometry_qa_artifact",
+    "verify_png_file_proof",
     "verify_slicer_qa_artifact",
 ]

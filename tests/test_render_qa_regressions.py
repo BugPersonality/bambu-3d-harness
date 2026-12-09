@@ -184,16 +184,36 @@ def test_scoped_calibration_regexes_reject_false_positives_and_catch_drift(tmp_p
     assert any("petg_cf press clearance (0.15 mm)" in e for e in errors), errors
     assert any("forbid Hunyuan3D" in e for e in errors), errors
 
-    # Verify real drift on elefant_foot_compensation_mm is caught dynamically
+    # Verify real drift on elefant_foot_compensation_mm, safe_ams_envelope_mm,
+    # per-material min_wall_target_mm, and overhang thresholds is caught dynamically
     cal_path = workshop / "printer-calibration.json"
     cal_data = json.loads(cal_path.read_text(encoding="utf-8"))
     cal_data["elefant_foot_compensation_mm"] = 0.22
+    cal_data["safe_ams_envelope_mm"] = [240.0, 240.0, 245.0]
+    cal_data["materials"]["pla_basic"]["min_wall_target_mm"] = 1.4
+    cal_data["materials"]["pla_basic"]["overhang_safe_deg"] = 42.0
+    cal_data["materials"]["pla_basic"]["overhang_warn_max_deg"] = 52.0
+    cal_data["materials"]["petg_cf"]["min_wall_target_mm"] = 1.8
+    cal_data["materials"]["petg_cf"]["overhang_safe_deg"] = 38.0
+    cal_data["materials"]["petg_cf"]["overhang_warn_max_deg"] = 48.0
     cal_path.write_text(json.dumps(cal_data, indent=2), encoding="utf-8")
 
     real_agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    real_dfam = (
+        REPO_ROOT / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
+    ).read_text(encoding="utf-8")
     drift_errors: list[str] = []
-    _validate_calibration_consistency(tmp_path, real_agents, {}, drift_errors)
+    _validate_calibration_consistency(
+        tmp_path, real_agents, {"dfam-bambu-p2s": real_dfam}, drift_errors
+    )
     assert any("elephant-foot compensation (0.22 mm)" in e for e in drift_errors), drift_errors
+    assert any("safe AMS envelope (240 × 240 × 245 mm)" in e for e in drift_errors), drift_errors
+    assert any("pla_basic wall target (1.4 mm)" in e for e in drift_errors), drift_errors
+    assert any("petg_cf wall target (1.8 mm)" in e for e in drift_errors), drift_errors
+    assert any("pla_basic safe overhang angle (42°)" in e for e in drift_errors), drift_errors
+    assert any("pla_basic max warn overhang angle (52°)" in e for e in drift_errors), drift_errors
+    assert any("petg_cf safe overhang angle (38°)" in e for e in drift_errors), drift_errors
+    assert any("petg_cf max warn overhang angle (48°)" in e for e in drift_errors), drift_errors
 
 
 def test_pydantic_plugin_and_hooks_schemas_validate_strictly() -> None:

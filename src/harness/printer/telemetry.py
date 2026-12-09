@@ -6,11 +6,12 @@ import telemetry helpers without pulling in transport or imaging libraries.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
-from harness.config import NOZZLE_DIAMETER_MM, PRINTER_MODEL
+from harness.config import PRINTER_MODEL
 from harness.contracts import (
     AmsTrayInfo,
     HmsAlert,
@@ -42,9 +43,14 @@ _HMS_KNOWN_MESSAGES: Final[dict[str, str]] = {
     "0C00_0100_0002_0001": "Chamber camera / AI visibility low (verify chamber LED is ON)",
 }
 
-_URL_CREDS_RE: Final[re.Pattern[str]] = re.compile(r"((?:rtsps?|https?)://[^:/@]+:)([^@]+)(@)")
+_URL_CREDS_RE: Final[re.Pattern[str]] = re.compile(
+    r"((?:rtsps?|https?|ftps?|mqtts?)://[^:/@\s]+:)([^@\s]+)(@)",
+    re.IGNORECASE,
+)
 
 _TRAY_IDENTITY_FIELDS: Final[tuple[str, ...]] = (
+    "present",
+    "remain",
     "tray_sub_brands",
     "tag_uid",
     "tray_color",
@@ -56,8 +62,25 @@ _TRAY_IDENTITY_FIELDS: Final[tuple[str, ...]] = (
 )
 
 
+def _delta_has_tray_presence_signal(delta_item: Mapping[str, Any]) -> bool:
+    """Return True if a tray delta implies a spool is now present in the slot."""
+    if str(delta_item.get("tray_type") or "").strip():
+        return True
+    if str(delta_item.get("tray_sub_brands") or "").strip():
+        return True
+    if _normalize_bambu_color(delta_item.get("tray_color")) is not None:
+        return True
+    tag_raw = str(delta_item.get("tag_uid") or "").strip()
+    if tag_raw and set(tag_raw) != {"0"}:
+        return True
+    if str(delta_item.get("tray_info_idx") or "").strip():
+        return True
+    remain = _as_opt_int(delta_item.get("remain"))
+    return remain is not None and 0 < remain <= 100
+
+
 def redact_secrets(text: str, *, secrets: Sequence[str] = ()) -> str:
-    """Redact RTSPS/HTTP URL passwords and explicitly supplied secret tokens from ``text``."""
+    """Redact RTSPS/HTTP/FTPS/MQTTS URL passwords and supplied secret tokens from ``text``."""
     cleaned = _URL_CREDS_RE.sub(r"\1***\3", text)
     for secret in secrets:
         if secret:
@@ -165,6 +188,19 @@ def _merge_dict_list_by_key(
                             }
                             merged[target_idx] = deep_merge_bambu_state(cleaned, delta_item)
                             continue
+                        # Clear sticky present=False when a delta reports new spool presence
+                        if (
+                            existing.get("present") is False
+                            and "present" not in delta_item
+                            and _delta_has_tray_presence_signal(delta_item)
+                        ):
+                            cleaned_presence = {
+                                k: v for k, v in existing.items() if k != "present"
+                            }
+                            merged[target_idx] = deep_merge_bambu_state(
+                                cleaned_presence, delta_item
+                            )
+                            continue
                     merged[target_idx] = deep_merge_bambu_state(existing, delta_item)
                 else:
                     merged[target_idx] = dict(delta_item)
@@ -205,36 +241,44 @@ def _as_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    return parsed if math.isfinite(parsed) else default
 
 
 def _as_opt_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool) or value == "":
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    return parsed if math.isfinite(parsed) else None
 
 
 def _as_int(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return default
     try:
-        return int(float(value))
+        parsed = float(value)
     except (TypeError, ValueError):
         return default
+    if not math.isfinite(parsed):
+        return default
+    return int(parsed)
 
 
 def _as_opt_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool) or value == "":
         return None
     try:
-        return int(float(value))
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(parsed):
+        return None
+    return int(parsed)
 
 
 def _normalize_bambu_color(raw: Any) -> str | None:
@@ -285,6 +329,23 @@ def _parse_ams_trays(ams_unit: Mapping[str, Any], ams_id: int) -> list[AmsTrayIn
             )
             present = has_presence_signal
 
+        nozzle_min_raw = _as_opt_int(raw.get("nozzle_temp_min"))
+        nozzle_min = (
+            nozzle_min_raw if (nozzle_min_raw is not None and 0 <= nozzle_min_raw <= 350) else None
+        )
+        nozzle_max_raw = _as_opt_int(raw.get("nozzle_temp_max"))
+        nozzle_max = (
+            nozzle_max_raw if (nozzle_max_raw is not None and 0 <= nozzle_max_raw <= 350) else None
+        )
+        dry_temp_raw = _as_opt_float(raw.get("drying_temp"))
+        dry_temp = (
+            dry_temp_raw if (dry_temp_raw is not None and 0.0 <= dry_temp_raw <= 100.0) else None
+        )
+        dry_time_raw = _as_opt_float(raw.get("drying_time"))
+        dry_time = (
+            dry_time_raw if (dry_time_raw is not None and 0.0 <= dry_time_raw <= 48.0) else None
+        )
+
         trays.append(
             AmsTrayInfo(
                 ams_id=ams_id,
@@ -295,10 +356,10 @@ def _parse_ams_trays(ams_unit: Mapping[str, Any], ams_id: int) -> list[AmsTrayIn
                 tray_sub_brands=sub_brands,
                 color_hex=color_hex,
                 remain_pct=remain_pct,
-                nozzle_temp_min_c=_as_opt_int(raw.get("nozzle_temp_min")),
-                nozzle_temp_max_c=_as_opt_int(raw.get("nozzle_temp_max")),
-                drying_temp_c=_as_opt_float(raw.get("drying_temp")),
-                drying_time_h=_as_opt_float(raw.get("drying_time")),
+                nozzle_temp_min_c=nozzle_min,
+                nozzle_temp_max_c=nozzle_max,
+                drying_temp_c=dry_temp,
+                drying_time_h=dry_time,
                 tag_uid=tag_uid,
             )
         )
@@ -327,9 +388,10 @@ def parse_p2s_telemetry_payload(
         except ValueError:
             run_state = PrinterRunState.UNKNOWN
 
-    nozzle_diam = _as_float(data.get("nozzle_diameter"), default=NOZZLE_DIAMETER_MM)
-    if nozzle_diam <= 0.0:
-        nozzle_diam = NOZZLE_DIAMETER_MM
+    raw_nozzle = _as_opt_float(data.get("nozzle_diameter"))
+    nozzle_diam: float | None = (
+        raw_nozzle if (raw_nozzle is not None and raw_nozzle > 0.0) else None
+    )
 
     chamber_light_on: bool | None = None
     lights = data.get("lights_report")
@@ -352,18 +414,30 @@ def parse_p2s_telemetry_payload(
     if isinstance(ams_root, Mapping):
         ams_units = ams_root.get("ams")
         if isinstance(ams_units, list) and ams_units:
-            unit0 = ams_units[0]
-            if isinstance(unit0, Mapping):
-                ams_id = _as_int(unit0.get("id"), default=0)
-                hum_raw = _as_opt_int(unit0.get("humidity_raw"))
+            parsed_units: list[tuple[int, Mapping[str, Any]]] = []
+            for idx, unit in enumerate(ams_units):
+                if not isinstance(unit, Mapping):
+                    continue
+                raw_id = _as_opt_int(unit.get("id"))
+                unit_id = raw_id if (raw_id is not None and raw_id >= 0) else idx
+                parsed_units.append((unit_id, unit))
+
+            if parsed_units:
+                primary_unit = next(
+                    (unit for uid, unit in parsed_units if uid == 0),
+                    parsed_units[0][1],
+                )
+                hum_raw = _as_opt_int(primary_unit.get("humidity_raw"))
                 if hum_raw is not None and 0 <= hum_raw <= 100:
                     ams_humidity_pct = hum_raw
-                hum_lvl = _as_opt_int(unit0.get("humidity"))
+                hum_lvl = _as_opt_int(primary_unit.get("humidity"))
                 if hum_lvl is not None and 0 <= hum_lvl <= 5:
                     ams_humidity_level = hum_lvl
-                ams_temp_c = _as_opt_float(unit0.get("temp"))
-                ams_dry_time_min = max(0, _as_int(unit0.get("dry_time"), default=0))
-                ams_trays = _parse_ams_trays(unit0, ams_id)
+                ams_temp_c = _as_opt_float(primary_unit.get("temp"))
+                ams_dry_time_min = max(0, _as_int(primary_unit.get("dry_time"), default=0))
+
+                for unit_id, unit in sorted(parsed_units, key=lambda pair: pair[0]):
+                    ams_trays.extend(_parse_ams_trays(unit, unit_id))
 
     plate_raw = data.get("plate_type") or data.get("bed_type")
     plate_type = str(plate_raw).strip() if plate_raw else None

@@ -180,7 +180,8 @@ def read_staged_ams_dry(
                 ticket = StagedAmsDryTicket.model_validate_json(
                     candidate.read_text(encoding="utf-8")
                 )
-                return ticket.model_dump(mode="json")
+                if ticket.project_id is None or ticket.project_id == project_dir.name:
+                    return ticket.model_dump(mode="json")
             except (OSError, ValidationError, ValueError):
                 pass
     if fallback_ticket is not None and (
@@ -347,7 +348,11 @@ def build_studio_state_payload(
                         "url": f"{url_prefix}/{IterationFiles.RENDERS_DIR}/{png.name}",
                     }
                     for png in sorted(renders_dir.glob("*.png"))
-                    if png.is_file() and not png.name.startswith(".")
+                    if (
+                        png.is_file()
+                        and not png.name.startswith(".")
+                        and png.name != IterationFiles.SHEET4_FOOTPRINT
+                    )
                 ]
 
             geom_path = iter_dir / IterationFiles.QA_GEOMETRY

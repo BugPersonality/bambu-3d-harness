@@ -331,7 +331,7 @@ class CalibrationProfile(HarnessModel):
     printer_model: str = PRINTER_MODEL
     ams_model: str = "AMS 2 Pro"
     firmware_target: str = "01.03.00.00"
-    nozzle_diameter_mm: float = Field(default=NOZZLE_DIAMETER_MM, gt=0.0)
+    nozzle_diameter_mm: float = Field(default=NOZZLE_DIAMETER_MM, gt=0.0, allow_inf_nan=False)
     nozzle_material: str = "hardened_steel"
     plate_type: str = DEFAULT_PLATE_TYPE
     build_volume_mm: Vec3 = BUILD_VOLUME_MM
@@ -345,7 +345,7 @@ class CalibrationProfile(HarnessModel):
     flush_multiplier: float = Field(default=0.75, gt=0.0, le=2.0)
     ams_flush_warn_ratio: float = Field(default=AMS_FLUSH_WARN_RATIO, gt=0.0, le=1.0)
     ams_pla_max_dry_temp_c: float = Field(
-        default=AMS_PLA_DRYING_MAX_TEMP_C, ge=30.0, le=50.0
+        default=AMS_PLA_DRYING_MAX_TEMP_C, ge=30.0, le=48.0
     )
     has_external_24v_adapter: bool = False
     materials: dict[str, MaterialCalibration] = Field(min_length=1)
@@ -860,7 +860,9 @@ class PrinterTelemetrySnapshot(HarnessModel):
     printer_model: str = PRINTER_MODEL
     firmware_version: str | None = None
     state: PrinterRunState = PrinterRunState.UNKNOWN
-    nozzle_diameter_mm: float = Field(default=NOZZLE_DIAMETER_MM, gt=0.0)
+    nozzle_diameter_mm: float | None = Field(
+        default=NOZZLE_DIAMETER_MM, gt=0.0, allow_inf_nan=False
+    )
     nozzle_temp_c: float = 0.0
     nozzle_target_c: float = 0.0
     bed_temp_c: float = 0.0

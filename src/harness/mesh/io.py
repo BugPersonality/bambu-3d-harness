@@ -39,12 +39,10 @@ def cad_to_gltf_normals(normals_cad: np.ndarray) -> np.ndarray:
     out[:, 1] = norms[:, 2]
     out[:, 2] = -norms[:, 1]
     lengths = np.linalg.norm(out, axis=1, keepdims=True)
-    safe = np.where(lengths > 1e-12, lengths, 1.0)
-    out = out / safe
-    # Fallback zero normals to +Y up so glTF normals remain strictly unit-length
-    zero_mask = lengths[:, 0] <= 1e-12
-    if np.any(zero_mask):
-        out[zero_mask] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    finite_rows = np.all(np.isfinite(out), axis=1)
+    valid_rows = finite_rows & (lengths[:, 0] > 1e-12)
+    safe = np.where(valid_rows[:, None], lengths, 1.0)
+    out = np.where(valid_rows[:, None], out / safe, np.array([0.0, 1.0, 0.0], dtype=np.float64))
     return out
 
 
@@ -88,8 +86,10 @@ def _load_3mf_trimesh(path: Path, *, process: bool = True) -> trimesh.Trimesh:
                 m[r, c] = float(mat.Fields[r][c])
         return m
 
-    def _collect_obj(obj: Any, parent_m4: np.ndarray | None = None) -> None:
+    def _collect_obj(obj: Any, parent_m4: np.ndarray | None = None, depth: int = 0) -> None:
         nonlocal v_off
+        if depth > 64:
+            raise ValueError(f"3MF component nesting exceeds safety limit (64): {path}")
         if obj.IsMeshObject():
             mo = model.GetMeshObjectByID(obj.GetResourceID())
             verts_raw = mo.GetVertices()
@@ -127,7 +127,7 @@ def _load_3mf_trimesh(path: Path, *, process: bool = True) -> trimesh.Trimesh:
                     combined: np.ndarray | None = cm @ parent_m4
                 else:
                     combined = cm if cm is not None else parent_m4
-                _collect_obj(child, combined)
+                _collect_obj(child, combined, depth + 1)
 
     it = model.GetBuildItems()
     while it.MoveNext():
@@ -144,8 +144,12 @@ def _load_3mf_trimesh(path: Path, *, process: bool = True) -> trimesh.Trimesh:
     if not all_verts or not all_tris:
         raise ValueError(f"3MF archive contains no mesh geometry: {path}")
 
+    stacked_verts = np.vstack(all_verts)
+    if not np.all(np.isfinite(stacked_verts)):
+        raise ValueError(f"3MF archive contains non-finite (NaN/Inf) vertices: {path}")
+
     return trimesh.Trimesh(
-        vertices=np.vstack(all_verts),
+        vertices=stacked_verts,
         faces=np.vstack(all_tris),
         process=process,
     )
@@ -162,6 +166,9 @@ def load_mesh_file(path: Path | str, *, process: bool = True) -> trimesh.Trimesh
     mesh = loaded.to_mesh() if isinstance(loaded, trimesh.Scene) else loaded
     if not isinstance(mesh, trimesh.Trimesh) or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
         raise ValueError(f"Mesh file contains no valid triangle geometry: {p}")
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if not np.all(np.isfinite(verts)):
+        raise ValueError(f"Mesh file contains non-finite (NaN/Inf) vertices: {p}")
     return mesh
 
 
@@ -180,7 +187,6 @@ def load_mesh_cad_mm(path: Path | str, *, process: bool = True) -> trimesh.Trime
 
 
 __all__ = [
-    "_load_3mf_trimesh",
     "cad_to_gltf_normals",
     "cad_to_gltf_points",
     "gltf_to_cad_points",

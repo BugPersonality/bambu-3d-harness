@@ -47,14 +47,7 @@ from harness.adapter_sync import (
 from harness.adapter_sync import (
     PLUGIN_MCP_SERVER_KEY,
     ROOT_MCP_SERVER_KEY,
-    CanonicalRole,
-    SyncReport,
-    compute_expected_adapter_files,
     load_canonical_roles,
-    render_antigravity_agent,
-    render_claude_agent,
-    render_codex_config_toml,
-    render_plugin_mcp_config,
     sync_adapters,
 )
 from harness.config import (
@@ -125,12 +118,16 @@ _DRYING_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
 _BUILD_VOLUME_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:build\s+volume|hard\s+volume|volume\s+limit|build\s+plate)", re.IGNORECASE
 )
+_SAFE_AMS_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
+    r"safe\s+ams\s+envelope", re.IGNORECASE
+)
 _CUTTER_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:cutter|keep-out|exclusion)", re.IGNORECASE
 )
 _WALL_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:wall|thin-wall|perimeter)", re.IGNORECASE
 )
+_OVERHANG_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"\boverhangs?\b", re.IGNORECASE)
 _FLUSH_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"(?:flush|purge)", re.IGNORECASE)
 _INFILL_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(r"\binfill\b", re.IGNORECASE)
 _ELEPHANT_FOOT_CONTEXT_RE: Final[re.Pattern[str]] = re.compile(
@@ -520,9 +517,16 @@ def _validate_calibration_consistency(
     # 2. Scoped core numeric thresholds in AGENTS.md and dfam-bambu-p2s/SKILL.md
     dry_temp = cal.ams_pla_max_dry_temp_c
     plate_x = cal.build_volume_mm[0]
+    safe_x, safe_y, safe_z = cal.safe_ams_envelope_mm
     cutter_x, cutter_y = cal.cutter_exclusion_zone_mm
     flush_pct = round(cal.ams_flush_warn_ratio * 100.0)
     ef_mm = cal.elefant_foot_compensation_mm
+
+    safe_ams_re = re.compile(
+        rf"(?<![A-Za-z0-9_.-]){re.escape(_format_num(safe_x))}\s*[×x]\s*"
+        rf"{re.escape(_format_num(safe_y))}\s*[×x]\s*"
+        rf"{re.escape(_format_num(safe_z))}\s*mm(?![0-9])"
+    )
 
     for label, txt in (("AGENTS.md", agents_text), ("dfam-bambu-p2s/SKILL.md", dfam_text)):
         if not txt:
@@ -538,6 +542,13 @@ def _validate_calibration_consistency(
             vol_lines, plate_x, suffix_pattern=r"\s*(?:[×x]|\^3|³|mm)"
         ):
             errors.append(f"{label} missing P2S build volume dimension ({_format_num(plate_x)} mm)")
+
+        safe_ams_lines = _lines_matching(txt, _SAFE_AMS_CONTEXT_RE)
+        if not safe_ams_re.search(safe_ams_lines):
+            errors.append(
+                f"{label} missing safe AMS envelope "
+                f"({_format_num(safe_x)} × {_format_num(safe_y)} × {_format_num(safe_z)} mm)"
+            )
 
         cutter_lines = _lines_matching(txt, _CUTTER_CONTEXT_RE)
         cutter_re = re.compile(
@@ -561,6 +572,33 @@ def _validate_calibration_consistency(
             errors.append(f"{label} missing thin-wall hard-fail threshold ({WALL_HARD_FAIL_MM} mm)")
         if not _contains_token_number(wall_lines, WALL_WARN_MM, suffix_pattern=r"\s*mm"):
             errors.append(f"{label} missing thin-wall warn threshold ({WALL_WARN_MM} mm)")
+
+        overhang_lines = _lines_matching(txt, _OVERHANG_CONTEXT_RE)
+        for mat_id in ("pla_basic", "petg_cf"):
+            mat = cal.materials.get(mat_id)
+            if mat is None:
+                continue
+            if not _contains_token_number(
+                wall_lines, mat.min_wall_target_mm, suffix_pattern=r"\s*mm"
+            ):
+                errors.append(
+                    f"{label} missing calibrated {mat_id} wall target "
+                    f"({_format_num(mat.min_wall_target_mm)} mm)"
+                )
+            if not _contains_token_number(
+                overhang_lines, mat.overhang_safe_deg, suffix_pattern=r"\s*(?:°|deg)"
+            ):
+                errors.append(
+                    f"{label} missing calibrated {mat_id} safe overhang angle "
+                    f"({_format_num(mat.overhang_safe_deg)}°)"
+                )
+            if not _contains_token_number(
+                overhang_lines, mat.overhang_warn_max_deg, suffix_pattern=r"\s*(?:°|deg)"
+            ):
+                errors.append(
+                    f"{label} missing calibrated {mat_id} max warn overhang angle "
+                    f"({_format_num(mat.overhang_warn_max_deg)}°)"
+                )
 
         flush_lines = _lines_matching(txt, _FLUSH_CONTEXT_RE)
         if not _contains_token_number(flush_lines, float(flush_pct), suffix_pattern=r"\s*%"):
@@ -852,7 +890,6 @@ __all__ = [
     "PLUGIN_MCP_SERVER_KEY",
     "PLUGIN_NAME",
     "ROOT_MCP_SERVER_KEY",
-    "CanonicalRole",
     "CodexConfigSchema",
     "HookHandlerSchema",
     "HookMatcherGroupSchema",
@@ -861,14 +898,8 @@ __all__ = [
     "NamedHookSpecSchema",
     "PluginManifestSchema",
     "PluginMcpConfigSchema",
-    "SyncReport",
-    "compute_expected_adapter_files",
     "load_canonical_roles",
     "main",
-    "render_antigravity_agent",
-    "render_claude_agent",
-    "render_codex_config_toml",
-    "render_plugin_mcp_config",
     "run_instruction_qa",
     "sync_adapters",
 ]

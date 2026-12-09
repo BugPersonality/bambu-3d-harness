@@ -110,11 +110,11 @@ def try_playwright_captures(
                     return None
                 with Image.open(png_path) as loaded:
                     rgb = loaded.convert("RGB")
-                    if float(np.asarray(rgb, dtype=np.float32).std()) < 1.0:
+                    if float(np.asarray(rgb, dtype=np.float32).std(axis=(0, 1)).max()) < 1.0:
                         return None
                     captures[view] = rgb
             return captures
-    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+    except (OSError, subprocess.TimeoutExpired, ValueError, Image.DecompressionBombError) as exc:
         logger.debug("Playwright render capture fallback triggered: %s", exc)
         return None
     finally:

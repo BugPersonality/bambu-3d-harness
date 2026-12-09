@@ -37,7 +37,7 @@ from harness.config import (
 )
 
 if TYPE_CHECKING:
-    from harness.studio_state import build_studio_state_payload, is_bambu_studio_available
+    from harness.studio_state import build_studio_state_payload
 
 ALLOWED_ASSET_EXTENSIONS: Final[frozenset[str]] = frozenset(
     {
@@ -256,6 +256,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
     """Hardened read-only HTTP/1.1 handler for 3D Studio assets & standalone state."""
 
     protocol_version = "HTTP/1.1"
+    timeout = 30.0
     server: _AssetHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -308,7 +309,10 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         )
         self.end_headers()
         if not head_only:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def _send_error_json(
         self,
@@ -453,6 +457,13 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
                     return
                 body = b"" if head_only else fh.read(st.st_size)
                 body_len = st.st_size if head_only else len(body)
+        except IsADirectoryError:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "studio_bundle_not_regular_file",
+                head_only=head_only,
+            )
+            return
         except OSError:
             self._send_error_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR, "studio_bundle_unreadable", head_only=head_only
@@ -466,7 +477,10 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         )
         self.end_headers()
         if not head_only:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def _serve_studio_state(self, raw_query: str, *, head_only: bool) -> None:
         params = urllib.parse.parse_qs(raw_query, keep_blank_values=False)
@@ -482,6 +496,14 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         except FileNotFoundError as exc:
             self._send_error_json(
                 HTTPStatus.NOT_FOUND, "not_found", detail=str(exc), head_only=head_only
+            )
+            return
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "studio_state_error",
+                detail=str(exc),
+                head_only=head_only,
             )
             return
 
@@ -685,7 +707,6 @@ class LoopbackAssetServer:
 
 _LAZY_COMPAT_EXPORTS: Final[dict[str, tuple[str, str]]] = {
     "build_studio_state_payload": ("harness.studio_state", "build_studio_state_payload"),
-    "is_bambu_studio_available": ("harness.studio_state", "is_bambu_studio_available"),
 }
 
 
@@ -710,7 +731,6 @@ __all__ = [
     "LoopbackAssetServer",
     "StudioStateProvider",
     "build_studio_state_payload",
-    "is_bambu_studio_available",
     "resolve_cors_origin",
     "resolve_safe_project_artifact",
     "validate_project_id",

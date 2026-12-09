@@ -51,6 +51,9 @@ from harness.mesh.slicing import (
     morphological_thin_regions,
 )
 
+OVERHANG_HIGH_RISK_MIN_AREA_MM2: float = 5.0
+OVERHANG_WARN_MIN_AREA_MM2: float = 25.0
+
 
 @dataclass(frozen=True)
 class BRepStepCheckResult:
@@ -184,6 +187,8 @@ def build_slice_heights(
 ) -> list[float]:
     """Generate deterministic Z-slice elevations including critical horizontal-face transitions."""
     height = z_max - z_min
+    if not (math.isfinite(z_min) and math.isfinite(z_max) and math.isfinite(height)):
+        return []
     if height <= 1e-4:
         return []
 
@@ -231,9 +236,9 @@ def check_brep_step(step_path: Path | None) -> BRepStepCheckResult:
         from OCP.BRepCheck import BRepCheck_Analyzer
 
         step_shape = bd.import_step(str(step_path))
-        brep_valid = bool(BRepCheck_Analyzer(step_shape.wrapped).IsValid())
+        analyzer_valid = bool(BRepCheck_Analyzer(step_shape.wrapped).IsValid())
         solid_count = len(list(step_shape.solids()))
-        if not brep_valid:
+        if not analyzer_valid:
             findings.append(
                 QAFinding(
                     code="BREP_INVALID",
@@ -254,7 +259,7 @@ def check_brep_step(step_path: Path | None) -> BRepStepCheckResult:
                 )
             )
         return BRepStepCheckResult(
-            brep_valid=brep_valid,
+            brep_valid=analyzer_valid and solid_count > 0,
             step_sha256=step_sha256,
             solid_count=solid_count,
             findings=findings,
@@ -365,6 +370,8 @@ def analyze_envelope_and_cutter(
     cx, cy = profile.cutter_exclusion_zone_mm
 
     bounds = np.asarray(mesh.bounds, dtype=np.float64)
+    if bounds.shape != (2, 3) or not np.all(np.isfinite(bounds)):
+        raise ValueError("Mesh bounding box contains non-finite (NaN/Inf) coordinates")
     bmin = bounds[0]
     bmax = bounds[1]
     bext = bmax - bmin
@@ -451,6 +458,27 @@ def analyze_envelope_and_cutter(
             )
         )
 
+    if z_min_mm < -BED_FOOTPRINT_Z_MAX_MM:
+        findings.append(
+            QAFinding(
+                code="BELOW_BED_PLANE",
+                severity=Severity.FAIL,
+                message=(
+                    f"Part extends below the build plate (Z_min = {z_min_mm:.3f} mm < "
+                    f"-{BED_FOOTPRINT_Z_MAX_MM:.2f} mm); CAD artifacts must sit flat at "
+                    "Z_min = 0.0 mm."
+                ),
+                location_cad_mm=(
+                    round(0.5 * (float(bmin[0]) + float(bmax[0])), 3),
+                    round(0.5 * (float(bmin[1]) + float(bmax[1])), 3),
+                    round(z_min_mm, 3),
+                ),
+                metric_value=round(z_min_mm, 4),
+                threshold_value=0.0,
+                suggestion="Translate geometry upward so Z_min = 0.0 mm (seat_on_bed=True).",
+            )
+        )
+
     return EnvelopeCheckResult(
         bbox_mm=bbox_mm,
         bbox_min_mm=bbox_min_mm,
@@ -481,7 +509,8 @@ def analyze_overhangs(
 
     normals = np.asarray(mesh.face_normals, dtype=np.float64)
     areas = np.asarray(mesh.area_faces, dtype=np.float64)
-    centroids_z = np.asarray(mesh.triangles_center[:, 2], dtype=np.float64)
+    centroids = np.asarray(mesh.triangles_center, dtype=np.float64)
+    centroids_z = centroids[:, 2]
     total_tris = max(1, len(normals))
 
     bed_cutoff = min(z_min, 0.0) + bed_band_z_mm
@@ -505,10 +534,25 @@ def analyze_overhangs(
     neg_nz = np.clip(-normals[downward, 2], 0.0, 1.0)
     angles_deg = np.degrees(np.arcsin(neg_nz))
     down_areas = areas[downward]
+    down_centroids = centroids[downward]
 
     # Small tolerance 0.25 deg avoids floating-point jitter right on 45.0 deg chamfers
     high_mask = angles_deg > (warn_max_angle_deg + 0.25)
     warn_mask = (angles_deg > (safe_angle_deg + 0.25)) & (~high_mask)
+
+    def _representative_overhang_point(mask: np.ndarray) -> Vec3 | None:
+        if not np.any(mask):
+            return None
+        pts = down_centroids[mask]
+        wts = down_areas[mask]
+        best_pt = pts[int(np.argmax(wts))]
+        if not np.all(np.isfinite(best_pt)):
+            return None
+        return (
+            round(float(best_pt[0]), 3),
+            round(float(best_pt[1]), 3),
+            round(float(best_pt[2]), 3),
+        )
 
     summary = OverhangSummary(
         material=mat_id,
@@ -523,7 +567,7 @@ def analyze_overhangs(
     )
 
     findings: list[QAFinding] = []
-    if summary.high_risk_area_mm2 > 5.0:
+    if summary.high_risk_area_mm2 > OVERHANG_HIGH_RISK_MIN_AREA_MM2:
         findings.append(
             QAFinding(
                 code="OVERHANG_HIGH_RISK",
@@ -533,6 +577,7 @@ def analyze_overhangs(
                     f"{warn_max_angle_deg:.0f} deg (max {summary.max_overhang_angle_deg:.1f} deg) "
                     f"for {mat_id}."
                 ),
+                location_cad_mm=_representative_overhang_point(high_mask),
                 metric_value=summary.max_overhang_angle_deg,
                 threshold_value=warn_max_angle_deg,
                 suggestion=(
@@ -540,7 +585,7 @@ def analyze_overhangs(
                 ),
             )
         )
-    elif summary.warn_area_mm2 > 25.0:
+    elif summary.warn_area_mm2 > OVERHANG_WARN_MIN_AREA_MM2:
         findings.append(
             QAFinding(
                 code="OVERHANG_WARN",
@@ -549,6 +594,7 @@ def analyze_overhangs(
                     f"Moderate overhang area {summary.warn_area_mm2:.1f} mm^2 in "
                     f"{safe_angle_deg:.0f}-{warn_max_angle_deg:.0f} deg range for {mat_id}."
                 ),
+                location_cad_mm=_representative_overhang_point(warn_mask),
                 metric_value=summary.max_overhang_angle_deg,
                 threshold_value=safe_angle_deg,
                 suggestion="Verify cooling or soften overhang angle to <= safe threshold.",
@@ -903,7 +949,7 @@ def analyze_stability(
     bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
 ) -> StabilityCheckResult:
     """Compute bed contact footprint, convex support hull, CoM stability, and brim advisory."""
-    if manifold is not None and z_min_mm <= bed_band_z_mm:
+    if manifold is not None and abs(z_min_mm) <= bed_band_z_mm:
         foot_z = z_min_mm + min(0.10, max(0.02, height_mm * 0.2))
         footprint_geom: BaseGeometry = cross_section_to_shapely(manifold.slice(foot_z))
     else:
@@ -987,6 +1033,8 @@ def analyze_stability(
 
 
 __all__ = [
+    "OVERHANG_HIGH_RISK_MIN_AREA_MM2",
+    "OVERHANG_WARN_MIN_AREA_MM2",
     "BRepStepCheckResult",
     "EnvelopeCheckResult",
     "OverhangCheckResult",

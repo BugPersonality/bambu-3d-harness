@@ -13,37 +13,47 @@ exist on disk and match SHA-256 integrity hashes:
 
 from __future__ import annotations
 
-import hmac
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from pydantic import ValidationError
 
-from harness.config import IterationFiles, get_bambu_studio_cli_path
+from harness.config import IterationFiles, ProjectFiles, get_bambu_studio_cli_path
 from harness.contracts import (
     CriticReviewRecord,
     GeometryQAReport,
     LedgerEntry,
-    ProjectState,
+    ProjectPhase,
     ReviewVerdict,
     SafetyGateResult,
     SlicerQAReport,
+    utc_now,
 )
 from harness.guards._artifact_proofs import (
     resolve_contained as _resolve_contained,
 )
 from harness.guards._artifact_proofs import (
     verify_geometry_qa_artifact,
+    verify_png_file_proof,
     verify_slicer_qa_artifact,
 )
 from harness.guards.lock_guard import assert_path_unlocked
-from harness.io_atomic import atomic_write_text, sha256_file, validate_png_bytes
+from harness.io_atomic import atomic_write_text, flock_directory
 from harness.project import (
     append_ledger,
     get_iteration_dir,
     load_project_state,
-    update_project_state,
+)
+
+_PRE_REVIEW_PHASES: Final[frozenset[ProjectPhase]] = frozenset(
+    {
+        ProjectPhase.INTAKE,
+        ProjectPhase.CONCEPT,
+        ProjectPhase.MODEL,
+        ProjectPhase.QA,
+        ProjectPhase.SLICE,
+    }
 )
 
 
@@ -53,17 +63,6 @@ class ReviewGuardError(ValueError):
     def __init__(self, reasons: list[str]) -> None:
         self.reasons = reasons
         super().__init__("Critic review rejected (fail-closed): " + "; ".join(reasons))
-
-
-def _is_valid_png(path: Path) -> bool:
-    """Verify ``path`` is a genuinely decodable, non-empty PNG image via Pillow."""
-    if not path.is_file() or path.suffix.lower() != ".png":
-        return False
-    try:
-        validate_png_bytes(path.read_bytes())
-        return True
-    except (OSError, ValueError):
-        return False
 
 
 def _resolve_render_file(iter_dir: Path, render_key: str) -> Path | None:
@@ -103,7 +102,17 @@ def verify_review_evidence(
     if review.verdict is not ReviewVerdict.PASS:
         return SafetyGateResult(allowed=True, reasons=[], warnings=[])
 
-    # 1. VQA checks must have zero unresolved FAIL/OCCLUDED entries for PASS
+    # 1. Blind Functional Read and VQA checks must be populated & all PASS for PASS verdict
+    if not review.blind_read_description.strip():
+        reasons.append(
+            "Cannot log PASS with empty blind_read_description "
+            "(Blind Functional Read description is required)"
+        )
+    if not review.vqa_checks:
+        reasons.append(
+            "Cannot log PASS with empty vqa_checks "
+            "(at least one PASS CADCodeVerify VQA check is required)"
+        )
     bad_vqa = [c for c in review.vqa_checks if c.status != "PASS"]
     if bad_vqa:
         reasons.append(
@@ -125,7 +134,7 @@ def verify_review_evidence(
     reasons.extend(geom_proof.reasons)
     actual_model_sha = geom_proof.model_sha256
 
-    # 4. Diagnostic PNG render files on disk + valid PNG magic + SHA-256 match
+    # 4. Diagnostic PNG render files on disk + single-read valid PNG decode + SHA-256 match
     if not review.evidence.render_sha256:
         reasons.append("review.evidence.render_sha256 must list at least one diagnostic PNG")
     else:
@@ -134,15 +143,9 @@ def verify_review_evidence(
             if render_path is None or not render_path.is_file():
                 reasons.append(f"Diagnostic render PNG missing on disk: {render_name!r}")
                 continue
-            if not _is_valid_png(render_path):
-                reasons.append(f"Diagnostic render is not a valid PNG file: {render_name!r}")
-                continue
-            actual_render_sha = sha256_file(render_path)
-            if not hmac.compare_digest(actual_render_sha, claimed_sha):
-                reasons.append(
-                    f"Render PNG SHA-256 mismatch for {render_name!r}: "
-                    f"disk={actual_render_sha} vs review={claimed_sha}"
-                )
+            png_err = verify_png_file_proof(render_path, claimed_sha)
+            if png_err is not None:
+                reasons.append(png_err)
 
     if required_renders:
         provided_names = {Path(k).name for k in review.evidence.render_sha256}
@@ -199,23 +202,75 @@ def log_review(
     iter_dir = get_iteration_dir(resolved_project, record.iteration)
     review_path = iter_dir / IterationFiles.REVIEW_JSON
 
-    # Enforce immutability of LOCKED iterations before doing anything else
-    assert_path_unlocked(review_path, project_dir=resolved_project)
+    # Enforce immutability, verify proofs, write review.json, and update state.json atomically
+    # under a single exclusive project directory flock (prevents concurrent lock_iteration race).
+    gate: SafetyGateResult | None = None
+    project_id = ""
+    with flock_directory(resolved_project):
+        assert_path_unlocked(review_path, project_dir=resolved_project)
+        current_state = load_project_state(resolved_project)
+        project_id = current_state.project_id
+        gate = verify_review_evidence(
+            resolved_project,
+            record,
+            slicer_available=slicer_available,
+            required_renders=required_renders,
+        )
+        if gate.allowed:
+            atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
 
-    state = load_project_state(resolved_project)
-    gate = verify_review_evidence(
-        resolved_project,
-        record,
-        slicer_available=slicer_available,
-        required_renders=required_renders,
-    )
+            geom_ok: bool | None = None
+            slice_ok: bool | None = None
+            geom_path = iter_dir / IterationFiles.QA_GEOMETRY
+            if geom_path.is_file():
+                try:
+                    geom_ok = GeometryQAReport.model_validate_json(
+                        geom_path.read_text(encoding="utf-8")
+                    ).ok
+                except (OSError, ValidationError, ValueError):
+                    geom_ok = None
 
+            slice_path = iter_dir / IterationFiles.QA_SLICE
+            if slice_path.is_file():
+                try:
+                    slice_ok = SlicerQAReport.model_validate_json(
+                        slice_path.read_text(encoding="utf-8")
+                    ).ok
+                except (OSError, ValidationError, ValueError):
+                    slice_ok = None
+
+            updated_iters = [
+                ref.model_copy(
+                    update={
+                        "review_verdict": record.verdict,
+                        "qa_geometry_ok": geom_ok if geom_ok is not None else ref.qa_geometry_ok,
+                        "qa_slice_ok": slice_ok if slice_ok is not None else ref.qa_slice_ok,
+                        "model_sha256": record.evidence.model_sha256 or ref.model_sha256,
+                    }
+                )
+                if ref.version == record.iteration
+                else ref
+                for ref in current_state.iterations
+            ]
+            state_updates: dict[str, Any] = {
+                "iterations": updated_iters,
+                "updated_at": utc_now(),
+            }
+            if current_state.phase in _PRE_REVIEW_PHASES:
+                state_updates["phase"] = ProjectPhase.REVIEW
+            updated_state = current_state.model_copy(update=state_updates)
+            atomic_write_text(
+                resolved_project / ProjectFiles.STATE,
+                updated_state.model_dump_json(indent=2) + "\n",
+            )
+
+    assert gate is not None
     if not gate.allowed:
         append_ledger(
             resolved_project,
             LedgerEntry(
                 event_type="critic_review",
-                project_id=state.project_id,
+                project_id=project_id,
                 actor=actor,
                 iteration=record.iteration,
                 status="blocked",
@@ -226,47 +281,6 @@ def log_review(
         )
         raise ReviewGuardError(gate.reasons)
 
-    atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
-
-    # Update IterationRef summary inside state.json atomically (preserving lock immutability)
-    geom_ok: bool | None = None
-    slice_ok: bool | None = None
-    geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-    if geom_path.is_file():
-        try:
-            geom_ok = GeometryQAReport.model_validate_json(
-                geom_path.read_text(encoding="utf-8")
-            ).ok
-        except (OSError, ValidationError, ValueError):
-            geom_ok = None
-
-    slice_path = iter_dir / IterationFiles.QA_SLICE
-    if slice_path.is_file():
-        try:
-            slice_ok = SlicerQAReport.model_validate_json(
-                slice_path.read_text(encoding="utf-8")
-            ).ok
-        except (OSError, ValidationError, ValueError):
-            slice_ok = None
-
-    def _apply_review_to_state(current_state: ProjectState) -> ProjectState:
-        updated_iters = [
-            ref.model_copy(
-                update={
-                    "review_verdict": record.verdict,
-                    "qa_geometry_ok": geom_ok if geom_ok is not None else ref.qa_geometry_ok,
-                    "qa_slice_ok": slice_ok if slice_ok is not None else ref.qa_slice_ok,
-                    "model_sha256": record.evidence.model_sha256 or ref.model_sha256,
-                }
-            )
-            if ref.version == record.iteration
-            else ref
-            for ref in current_state.iterations
-        ]
-        return current_state.model_copy(update={"iterations": updated_iters})
-
-    update_project_state(resolved_project, _apply_review_to_state)
-
     ledger_status = "ok" if record.verdict is ReviewVerdict.PASS else (
         "warn" if record.verdict is ReviewVerdict.CONCERNS else "fail"
     )
@@ -274,7 +288,7 @@ def log_review(
         resolved_project,
         LedgerEntry(
             event_type="critic_review",
-            project_id=state.project_id,
+            project_id=project_id,
             actor=actor,
             iteration=record.iteration,
             status=ledger_status,

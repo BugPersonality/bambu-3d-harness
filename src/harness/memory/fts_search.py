@@ -80,6 +80,11 @@ class MemorySearchIndex:
         self._init_schema()
 
     def _init_schema(self) -> None:
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'docs_fts'"
+        ).fetchone()
+        if row is not None and "porter unicode61" not in str(row["sql"] or "").lower():
+            self._conn.execute("DROP TABLE IF EXISTS docs_fts")
         self._conn.execute(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(
@@ -89,7 +94,7 @@ class MemorySearchIndex:
                 path UNINDEXED,
                 title,
                 body,
-                tokenize = 'unicode61'
+                tokenize = 'porter unicode61'
             )
             """
         )

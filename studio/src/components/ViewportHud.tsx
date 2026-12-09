@@ -1,4 +1,5 @@
 import { AlertTriangle } from "lucide-react";
+import { resolveOverhangThresholdsDeg } from "../lib/coords";
 import { FILAMENT_PRESETS } from "../lib/materials";
 import { useStudio } from "../state/StudioContext";
 
@@ -7,13 +8,17 @@ import { useStudio } from "../state/StudioContext";
  * rendered over the primary 3D inspect viewport.
  */
 export function ViewportHud() {
-  const { model, modelError, viewport } = useStudio();
+  const { payload, model, modelError, viewport } = useStudio();
   const { viewMode, hoveredFace, selectedFace, showOverhang, filamentPreset } = viewport;
 
   if (viewMode !== "inspect") return null;
 
   const activeFaceInfo = selectedFace ?? hoveredFace;
   const activePresetSpec = FILAMENT_PRESETS[filamentPreset];
+  const overhangDeg = resolveOverhangThresholdsDeg(
+    activePresetSpec.materialId,
+    payload?.calibration
+  );
 
   return (
     <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-col gap-1.5 max-w-[75%]">
@@ -53,15 +58,11 @@ export function ViewportHud() {
           className="inline-flex flex-wrap items-center gap-2 rounded-lg bg-slate-950/90 border border-amber-500/40 px-2.5 py-1 text-[10px] font-mono text-slate-200 backdrop-blur"
         >
           <span className="text-emerald-400">■ Bed ≤0.15mm</span>
-          <span className="text-slate-400">
-            ■ Safe ≤{activePresetSpec.materialId === "petg_cf" ? 40 : 45}°
-          </span>
+          <span className="text-slate-400">■ Safe ≤{overhangDeg.safeDeg}°</span>
           <span className="text-amber-400">
-            ■ Warn {activePresetSpec.materialId === "petg_cf" ? "40–50°" : "45–55°"}
+            ■ Warn {overhangDeg.safeDeg}–{overhangDeg.warnMaxDeg}°
           </span>
-          <span className="text-red-400">
-            ■ Risk &gt;{activePresetSpec.materialId === "petg_cf" ? 50 : 55}°
-          </span>
+          <span className="text-red-400">■ Risk &gt;{overhangDeg.warnMaxDeg}°</span>
         </div>
       )}
 

@@ -13,6 +13,7 @@ interface PreFlightTabProps {
     human_pla_removed_confirmed: boolean;
     has_external_24v_adapter: boolean;
     rotate_tray: boolean;
+    ams_id?: number;
   }) => Promise<void>;
   onCaptureBedSnapshot: () => Promise<void>;
 }

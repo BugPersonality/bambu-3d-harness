@@ -24,6 +24,7 @@ PLUGIN_MCP_SERVER_KEY: Final[str] = "harness"
 ROOT_MCP_SERVER_KEY: Final[str] = "3d-harness"
 IGNORED_MIRROR_NAMES: Final[frozenset[str]] = frozenset({".DS_Store", "__pycache__"})
 KEBAB_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,11 @@ def _yaml_quote_scalar(value: str) -> str:
 
 def _toml_quote(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_key(key: str) -> str:
+    """Format a TOML key, quoting whenever non-bare characters are present."""
+    return key if _TOML_BARE_KEY_RE.fullmatch(key) else _toml_quote(key)
 
 
 def load_canonical_roles(repo_root: Path) -> tuple[list[CanonicalRole], list[str]]:
@@ -261,7 +267,7 @@ def render_codex_config_toml(
         ]
     )
     for env_key, env_val in sorted(server_spec["env"].items()):
-        lines.append(f"{env_key} = {_toml_quote(env_val)}")
+        lines.append(f"{_toml_key(env_key)} = {_toml_quote(env_val)}")
     lines.append("")
     return "\n".join(lines)
 

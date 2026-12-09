@@ -7,7 +7,9 @@ across Track A export and Tier 2 headless Bambu Studio slicing.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Sequence
@@ -18,26 +20,101 @@ from harness.contracts import CalibrationProfile, normalize_material_id
 
 THREEMF_CORE_NS: Final[str] = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 MAX_XML_BYTES: Final[int] = 16 * 1024 * 1024  # 16 MiB cap against XML/ZIP bombs
+MAX_ZIP_ENTRY_BYTES: Final[int] = 128 * 1024 * 1024  # 128 MiB cap per 3MF member
+MAX_ZIP_ARCHIVE_BYTES: Final[int] = 256 * 1024 * 1024  # 256 MiB total decompressed cap
 _DISALLOWED_XML_RE: Final[re.Pattern[bytes]] = re.compile(
     rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE
+)
+_DISALLOWED_XML_TEXT_RE: Final[re.Pattern[str]] = re.compile(
+    r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE
 )
 
 
 def is_safe_zip_member(name: str) -> bool:
     """Return True iff ``name`` is a safe relative ZIP archive path (no zip slip)."""
-    if not name or name.startswith("/") or "\\" in name:
+    if not name or "\x00" in name or name.startswith("/") or "\\" in name:
         return False
     if ":" in name.split("/", 1)[0]:
         return False
+    raw_segments = name.rstrip("/").split("/")
+    if any(seg in ("", ".", "..") for seg in raw_segments):
+        return False
     parts = PurePosixPath(name).parts
-    return not any(p in ("", "..", "/") for p in parts)
+    return bool(parts) and not any(p in ("", ".", "..", "/") for p in parts)
+
+
+def read_zip_member_bounded(zf: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    """Stream-read a ZIP entry up to ``max_bytes``, failing closed against ZIP bombs."""
+    info = zf.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(
+            f"ZIP entry {name!r} exceeds size cap ({info.file_size} > {max_bytes} bytes)"
+        )
+    chunks: list[bytes] = []
+    total = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(min(65536, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"ZIP entry {name!r} decompressed size exceeds safety cap ({max_bytes} bytes)"
+                )
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_safe_zip_entries(
+    zf: zipfile.ZipFile,
+    *,
+    label: str,
+    max_entry_bytes: int = MAX_ZIP_ENTRY_BYTES,
+    max_total_bytes: int = MAX_ZIP_ARCHIVE_BYTES,
+) -> dict[str, bytes]:
+    """Validate member paths and stream-read all ZIP entries within strict size caps."""
+    entries: dict[str, bytes] = {}
+    total_bytes = 0
+    for name in zf.namelist():
+        if not is_safe_zip_member(name):
+            raise ValueError(f"Unsafe ZIP entry path in {label}: {name!r}")
+        remaining = max_total_bytes - total_bytes
+        cap = min(max_entry_bytes, remaining)
+        data = read_zip_member_bounded(zf, name, cap)
+        total_bytes += len(data)
+        entries[name] = data
+    return entries
+
+
+def _contains_disallowed_xml_decl(xml_bytes: bytes) -> bool:
+    """Check raw bytes and decoded UTF-8/UTF-16/UTF-32 text for DOCTYPE/ENTITY declarations."""
+    if _DISALLOWED_XML_RE.search(xml_bytes):
+        return True
+    encodings: list[str] = []
+    if xml_bytes.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        encodings.append("utf-32")
+    elif xml_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings.append("utf-16")
+    elif b"\x00" in xml_bytes[:64]:
+        encodings.extend(["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    else:
+        encodings.append("utf-8")
+    for enc in encodings:
+        try:
+            decoded = xml_bytes.decode(enc, errors="ignore")
+        except LookupError:
+            continue
+        if _DISALLOWED_XML_TEXT_RE.search(decoded):
+            return True
+    return False
 
 
 def safe_xml_fromstring(xml_bytes: bytes) -> ET.Element:
     """Parse XML bytes while rejecting oversized payloads and DOCTYPE/ENTITY declarations."""
     if len(xml_bytes) > MAX_XML_BYTES:
         raise ValueError(f"XML payload exceeds safety limit ({len(xml_bytes)} > {MAX_XML_BYTES})")
-    if _DISALLOWED_XML_RE.search(xml_bytes):
+    if _contains_disallowed_xml_decl(xml_bytes):
         raise ValueError("Disallowed XML DOCTYPE/ENTITY declaration detected")
     return ET.fromstring(xml_bytes)
 
@@ -107,15 +184,12 @@ def inject_bambu_3mf_metadata(
 ) -> None:
     """Inject Bambu Studio ``Metadata/model_settings.config`` & ``project_settings.config``."""
     with zipfile.ZipFile(threemf_path, "r") as zin:
-        entries: dict[str, bytes] = {}
-        for name in zin.namelist():
-            if not is_safe_zip_member(name):
-                raise ValueError(f"Unsafe ZIP entry path in 3MF archive: {name!r}")
-            entries[name] = zin.read(name)
+        entries = _read_safe_zip_entries(zin, label="3MF archive")
 
-    model_xml = entries.get("3D/3dmodel.model")
-    if model_xml is None:
+    model_key = next((k for k in entries if k.lower() == "3d/3dmodel.model"), None)
+    if model_key is None:
         return
+    model_xml = entries[model_key]
 
     root = safe_xml_fromstring(model_xml)
     ns = {"m": THREEMF_CORE_NS}
@@ -154,21 +228,42 @@ def inject_bambu_3mf_metadata(
     }
     project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
 
+    for key in list(entries.keys()):
+        if key.lower() in {
+            "metadata/model_settings.config",
+            "metadata/project_settings.config",
+        }:
+            del entries[key]
     entries["Metadata/model_settings.config"] = model_settings_bytes
     entries["Metadata/project_settings.config"] = project_settings_bytes
 
-    with zipfile.ZipFile(threemf_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-        for name, data in entries.items():
-            zout.writestr(name, data)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{threemf_path.name}.", suffix=".tmp", dir=str(threemf_path.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for name, data in entries.items():
+                zout.writestr(name, data)
+        os.replace(tmp_path, threemf_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def stl_to_3mf_model_xml(stl_path: Path) -> bytes:
     """Convert a binary/ASCII STL mesh into a valid ``3D/3dmodel.model`` XML payload."""
+    import numpy as np
+
     from harness.mesh.io import load_mesh_file
 
     mesh = load_mesh_file(stl_path, process=False)
     if len(mesh.faces) == 0:
         raise ValueError(f"Failed to load triangle mesh from {stl_path}")
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if not np.all(np.isfinite(verts)):
+        raise ValueError(f"STL mesh contains non-finite (NaN/Inf) vertices: {stl_path}")
 
     ET.register_namespace("", THREEMF_CORE_NS)
     model_el = ET.Element(
@@ -223,22 +318,26 @@ def inject_model_into_template(
         raise FileNotFoundError(f"Template 3MF not found: {t_path}")
 
     with zipfile.ZipFile(t_path, "r") as ztpl:
-        entries: dict[str, bytes] = {}
-        for name in ztpl.namelist():
-            if not is_safe_zip_member(name):
-                raise ValueError(f"Unsafe ZIP entry path in template archive: {name!r}")
-            entries[name] = ztpl.read(name)
+        entries = _read_safe_zip_entries(ztpl, label="template archive")
 
     # Strip stale geometry, OPC production rels, and stale post-slice artifacts from template
     for key in list(entries.keys()):
         low = key.lower()
         if (
-            (low.startswith("3d/objects/") and low.endswith(".model"))
+            low == "3d/3dmodel.model"
+            or (low.startswith("3d/objects/") and low.endswith(".model"))
             or low == "3d/_rels/3dmodel.model.rels"
             or low == "metadata/slice_info.config"
             or (low.startswith("metadata/plate_") and (".gcode" in low or low.endswith(".json")))
         ):
             del entries[key]
+
+    def _set_entry_case_insensitive(canonical_name: str, payload: bytes) -> None:
+        target_low = canonical_name.lower()
+        for existing_key in list(entries.keys()):
+            if existing_key.lower() == target_low:
+                del entries[existing_key]
+        entries[canonical_name] = payload
 
     suffix = m_path.suffix.lower()
     if suffix == ".3mf":
@@ -258,6 +357,8 @@ def inject_model_into_template(
                 for key in list(entries.keys()):
                     if key.lower() == "metadata/model_settings.config":
                         del entries[key]
+            copied_model_geometry = False
+            mod_bytes_total = sum(len(v) for v in entries.values())
             for name in mod_names:
                 low = name.lower()
                 if (
@@ -266,14 +367,33 @@ def inject_model_into_template(
                     or low == "metadata/model_settings.config"
                     or (has_production_objects and low == "3d/_rels/3dmodel.model.rels")
                 ):
-                    entries[name] = zmod.read(name)
+                    remaining = MAX_ZIP_ARCHIVE_BYTES - mod_bytes_total
+                    payload = read_zip_member_bounded(
+                        zmod, name, min(MAX_ZIP_ENTRY_BYTES, remaining)
+                    )
+                    mod_bytes_total += len(payload)
+                    if low == "3d/3dmodel.model":
+                        _set_entry_case_insensitive("3D/3dmodel.model", payload)
+                        copied_model_geometry = True
+                    elif low == "metadata/model_settings.config":
+                        _set_entry_case_insensitive("Metadata/model_settings.config", payload)
+                    elif low == "3d/_rels/3dmodel.model.rels":
+                        _set_entry_case_insensitive("3D/_rels/3dmodel.model.rels", payload)
+                    else:
+                        _set_entry_case_insensitive(name, payload)
+                        copied_model_geometry = True
+            if not copied_model_geometry:
+                raise ValueError(
+                    f"Model 3MF archive contains no 3D/3dmodel.model geometry: {m_path}"
+                )
     elif suffix == ".stl":
         for key in list(entries.keys()):
             if key.lower() == "metadata/model_settings.config":
                 del entries[key]
-        entries["3D/3dmodel.model"] = stl_to_3mf_model_xml(m_path)
-        entries["Metadata/model_settings.config"] = build_model_settings_xml(
-            ["1"], [m_path.stem], [1], include_plate=False
+        _set_entry_case_insensitive("3D/3dmodel.model", stl_to_3mf_model_xml(m_path))
+        _set_entry_case_insensitive(
+            "Metadata/model_settings.config",
+            build_model_settings_xml(["1"], [m_path.stem], [1], include_plate=False),
         )
     else:
         raise ValueError(
@@ -288,18 +408,16 @@ def inject_model_into_template(
     return out_path
 
 
-_inject_bambu_3mf_metadata = inject_bambu_3mf_metadata
-_stl_to_3mf_model_xml = stl_to_3mf_model_xml
-
 __all__ = [
     "MAX_XML_BYTES",
+    "MAX_ZIP_ARCHIVE_BYTES",
+    "MAX_ZIP_ENTRY_BYTES",
     "THREEMF_CORE_NS",
-    "_inject_bambu_3mf_metadata",
-    "_stl_to_3mf_model_xml",
     "build_model_settings_xml",
     "inject_bambu_3mf_metadata",
     "inject_model_into_template",
     "is_safe_zip_member",
+    "read_zip_member_bounded",
     "safe_xml_fromstring",
     "stl_to_3mf_model_xml",
 ]

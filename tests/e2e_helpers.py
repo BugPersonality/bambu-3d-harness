@@ -576,6 +576,16 @@ async def run_stage2_lock_and_v2_revision(
                         "38.4x48.4x22 mm white PLA C-clamp desk clip with two wider braided-cable "
                         "cradles, 45-deg bottom chamfer, and 4.0 mm spine anchor hole."
                     ),
+                    "vqa_checks": [
+                        {
+                            "question": (
+                                "Are the dual cable cradles widened to 7.2 mm with intact webs?"
+                            ),
+                            "expected": "7.2 mm slots with >=6.6 mm structural webs and Z_min=0",
+                            "observed": "Confirmed on Sheet 2 ortho dims and Sheet 3 sections.",
+                            "status": "PASS",
+                        }
+                    ],
                     "evidence": {
                         "model_sha256": v2_model_sha,
                         "qa_geometry_sha256": sha256_file(v2_dir / IterationFiles.QA_GEOMETRY),

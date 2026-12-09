@@ -406,7 +406,7 @@ export interface PrinterTelemetrySnapshot {
   printer_model: string;
   firmware_version: string | null;
   state: PrinterRunState;
-  nozzle_diameter_mm: number;
+  nozzle_diameter_mm: number | null;
   nozzle_temp_c: number;
   nozzle_target_c: number;
   bed_temp_c: number;

@@ -372,12 +372,12 @@ def handle_app_select_concept(
         selected_concept_id=clean_concept,
         rationale=notes.strip(),
     )
-    atomic_write_text(
-        concepts_dir / ProjectFiles.CONCEPT_SELECTION,
-        selection.model_dump_json(indent=2) + "\n",
-    )
 
     def _apply_concept_selection(cur: ProjectState) -> ProjectState:
+        atomic_write_text(
+            concepts_dir / ProjectFiles.CONCEPT_SELECTION,
+            selection.model_dump_json(indent=2) + "\n",
+        )
         updates: dict[str, Any] = {"selected_concept_id": clean_concept}
         if cur.phase in {ProjectPhase.INTAKE, ProjectPhase.CONCEPT}:
             updates["phase"] = ProjectPhase.MODEL

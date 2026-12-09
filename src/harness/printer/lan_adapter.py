@@ -11,7 +11,7 @@ import threading
 import urllib.parse
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 import paho.mqtt.client as mqtt
@@ -19,9 +19,11 @@ import paho.mqtt.client as mqtt
 from harness.config import P2S_FTPS_PORT, P2S_MQTT_PORT, P2S_RTSPS_PORT
 from harness.contracts import (
     PrinterConnectionMode,
+    PrinterRunState,
     PrinterTelemetrySnapshot,
     StagedPrintTicket,
 )
+from harness.io_atomic import atomic_write_bytes
 from harness.printer.base import PrinterAdapter
 from harness.printer.ftps import (
     ImplicitFTP_TLS,
@@ -34,6 +36,69 @@ from harness.printer.telemetry import (
     parse_p2s_telemetry_payload,
     redact_secrets,
 )
+
+_MAX_BED_SNAPSHOT_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB hard download/frame cap
+_DEFAULT_HTTPX_GET: Final[Any] = httpx.get
+
+
+def _validate_bed_snapshot_image(raw: bytes) -> None:
+    """Validate that ``raw`` is a non-empty, bounded, decodable PNG or JPEG image."""
+    if not raw:
+        raise ValueError("Bed snapshot image payload is empty")
+    if len(raw) > _MAX_BED_SNAPSHOT_BYTES:
+        raise ValueError(
+            f"Bed snapshot exceeds maximum size ({len(raw)} > {_MAX_BED_SNAPSHOT_BYTES} bytes)"
+        )
+    # Lazy Pillow import keeps p2s_adapter/lan_adapter free of eager PIL startup cost
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format not in {"PNG", "JPEG"}:
+                raise ValueError(
+                    f"Unsupported bed snapshot image format {img.format!r} (expected PNG or JPEG)"
+                )
+            width, height = img.size
+            if width <= 0 or height <= 0:
+                raise ValueError("Bed snapshot image has non-positive dimensions")
+            img.verify()
+        with Image.open(io.BytesIO(raw)) as img_load:
+            img_load.load()
+    except (
+        OSError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ) as exc:
+        raise ValueError(f"Invalid or corrupt bed snapshot image: {exc}") from None
+
+
+def _payload_has_live_run_state(payload: Mapping[str, Any]) -> bool:
+    """Return True if an MQTT report contains a non-empty ``gcode_state`` (full/pushall frame)."""
+    p_obj = payload.get("print")
+    data: Mapping[str, Any] = p_obj if isinstance(p_obj, Mapping) else payload
+    raw_state = data.get("gcode_state")
+    return isinstance(raw_state, str) and bool(raw_state.strip())
+
+
+def _extract_cred_secrets(creds: PrinterCredentials) -> tuple[str, ...]:
+    """Collect sensitive credential tokens to scrub from all exception/log messages."""
+    tokens: list[str] = [creds.access_code, creds.serial, creds.ip]
+    quoted_code = urllib.parse.quote(creds.access_code, safe="")
+    if quoted_code and quoted_code != creds.access_code:
+        tokens.append(quoted_code)
+    if creds.go2rtc_frame_url:
+        tokens.append(creds.go2rtc_frame_url)
+        try:
+            parsed = urllib.parse.urlsplit(creds.go2rtc_frame_url)
+            if parsed.password:
+                tokens.append(parsed.password)
+            if parsed.query:
+                tokens.append(parsed.query)
+        except ValueError:
+            pass
+    return tuple(dict.fromkeys(tok for tok in tokens if tok))
 
 
 class BambuP2SLanAdapter(PrinterAdapter):
@@ -64,14 +129,20 @@ class BambuP2SLanAdapter(PrinterAdapter):
         self._ftp_factory = ftp_factory or (lambda: ImplicitFTP_TLS(timeout=timeout_s))
         self._timeout_s = timeout_s
 
+        self._actuation_rlock = threading.RLock()
+        self._client_lock = threading.RLock()
         self._state_lock = threading.Lock()
         self._camera_lock = threading.Lock()
         self._seq_counter = 0
         self._merged_state: dict[str, Any] = {}
         self._online = False
+        self._awaiting_fresh_pushall = True
         self._client: mqtt.Client | None = None
         self._probed_remote_dir: str | None = None
         self._probed_uri_prefix: str | None = None
+
+    def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
+        return self._actuation_rlock
 
     def _next_seq(self) -> str:
         with self._state_lock:
@@ -172,83 +243,118 @@ class BambuP2SLanAdapter(PrinterAdapter):
         """Merge an incoming MQTT JSON report (``pushall`` or delta) into local state cache."""
         with self._state_lock:
             self._merged_state = deep_merge_bambu_state(self._merged_state, payload)
-            self._online = True
+            if self._awaiting_fresh_pushall:
+                if _payload_has_live_run_state(payload):
+                    self._awaiting_fresh_pushall = False
+                    self._online = True
+            else:
+                self._online = True
             snapshot = parse_p2s_telemetry_payload(
                 self._merged_state,
                 mode=PrinterConnectionMode.PHASE1_LAN_DEV,
-                online=True,
+                online=self._online,
                 has_external_24v_adapter=self._has_external_24v_adapter,
             )
         return snapshot
 
     def connect(self) -> None:
-        if self._client is not None:
-            self.disconnect()
-        creds = self._require_credentials()
-        client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
-        client.username_pw_set("bblp", creds.access_code)
-        client.tls_set_context(_create_bambu_tls_context())
+        with self._client_lock:
+            if self._client is not None:
+                self.disconnect()
+            creds = self._require_credentials()
+            secret_tokens = _extract_cred_secrets(creds)
+            client = mqtt.Client(callback_api_version=mqtt.CallbackAPIVersion.VERSION2)
+            client.username_pw_set("bblp", creds.access_code)
+            client.tls_set_context(_create_bambu_tls_context())
 
-        report_topic = self.report_topic(creds.serial)
-        request_topic = self.request_topic(creds.serial)
+            report_topic = self.report_topic(creds.serial)
+            request_topic = self.request_topic(creds.serial)
 
-        def _on_connect(
-            cl: mqtt.Client,
-            _userdata: Any,
-            _flags: Any,
-            reason_code: Any,
-            _properties: Any = None,
-        ) -> None:
-            if not getattr(reason_code, "is_failure", False):
-                cl.subscribe(report_topic)
-                cl.publish(request_topic, json.dumps(self.build_pushall_command()))
+            def _on_connect(
+                cl: mqtt.Client,
+                _userdata: Any,
+                _flags: Any,
+                reason_code: Any,
+                _properties: Any = None,
+            ) -> None:
+                if not getattr(reason_code, "is_failure", False):
+                    # Invalidate any prior state and stay offline until fresh pushall arrives
+                    with self._state_lock:
+                        self._online = False
+                        self._merged_state = {}
+                        self._awaiting_fresh_pushall = True
+                    cl.subscribe(report_topic)
+                    cl.publish(request_topic, json.dumps(self.build_pushall_command()))
+
+            def _on_disconnect(
+                _cl: mqtt.Client,
+                _userdata: Any,
+                _disconnect_flags: Any,
+                _reason_code: Any,
+                _properties: Any = None,
+            ) -> None:
                 with self._state_lock:
-                    self._online = True
+                    self._online = False
+                    self._merged_state = {}
+                    self._awaiting_fresh_pushall = True
 
-        def _on_disconnect(
-            _cl: mqtt.Client,
-            _userdata: Any,
-            _disconnect_flags: Any,
-            _reason_code: Any,
-            _properties: Any = None,
-        ) -> None:
+            def _on_message(_cl: mqtt.Client, _userdata: Any, msg: mqtt.MQTTMessage) -> None:
+                try:
+                    parsed = json.loads(msg.payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return
+                if isinstance(parsed, Mapping):
+                    self.ingest_mqtt_message(parsed)
+
+            client.on_connect = _on_connect
+            client.on_disconnect = _on_disconnect
+            client.on_message = _on_message
             with self._state_lock:
                 self._online = False
-
-        def _on_message(_cl: mqtt.Client, _userdata: Any, msg: mqtt.MQTTMessage) -> None:
+                self._merged_state = {}
+                self._awaiting_fresh_pushall = True
             try:
-                parsed = json.loads(msg.payload.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return
-            if isinstance(parsed, Mapping):
-                self.ingest_mqtt_message(parsed)
-
-        client.on_connect = _on_connect
-        client.on_disconnect = _on_disconnect
-        client.on_message = _on_message
-        client.connect(creds.ip, self._mqtt_port, keepalive=60)
-        client.loop_start()
-        self._client = client
+                client.connect(creds.ip, self._mqtt_port, keepalive=60)
+                client.loop_start()
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    client.loop_stop()
+                safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
+                raise RuntimeError(f"MQTT connection failed: {safe_msg}") from None
+            self._client = client
 
     def disconnect(self) -> None:
-        if self._client is not None:
-            try:
+        with self._client_lock:
+            client = self._client
+            self._client = None
+            if client is not None:
                 with contextlib.suppress(Exception):
-                    self._client.disconnect()
-                self._client.loop_stop()
-            finally:
-                self._client = None
+                    client.disconnect()
+                client.loop_stop()
         with self._state_lock:
             self._online = False
+            self._merged_state = {}
+            self._awaiting_fresh_pushall = True
 
     def _publish(self, payload: Mapping[str, Any]) -> None:
         creds = self._require_credentials()
-        if self._client is None:
-            raise RuntimeError("MQTT client is not connected; call connect() first")
-        info = self._client.publish(self.request_topic(creds.serial), json.dumps(payload))
+        secret_tokens = _extract_cred_secrets(creds)
+        with self._client_lock:
+            client = self._client
+            if client is None:
+                raise RuntimeError("MQTT client is not connected; call connect() first")
+            try:
+                info = client.publish(self.request_topic(creds.serial), json.dumps(payload))
+            except Exception as exc:
+                safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
+                raise RuntimeError(f"MQTT publish failed: {safe_msg}") from None
         if info.rc != mqtt.MQTT_ERR_SUCCESS:
             raise RuntimeError(f"MQTT publish failed with error code {info.rc}")
-        info.wait_for_publish(timeout=self._timeout_s)
+        try:
+            info.wait_for_publish(timeout=self._timeout_s)
+        except Exception as exc:
+            safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
+            raise RuntimeError(f"MQTT publish wait failed: {safe_msg}") from None
         if not info.is_published():
             raise RuntimeError(
                 f"MQTT publish timed out after {self._timeout_s}s before broker acknowledgement"
@@ -256,15 +362,17 @@ class BambuP2SLanAdapter(PrinterAdapter):
 
     def get_telemetry(self) -> PrinterTelemetrySnapshot:
         with self._state_lock:
+            is_live = self._online and not self._awaiting_fresh_pushall
             return parse_p2s_telemetry_payload(
-                self._merged_state,
+                self._merged_state if is_live else {},
                 mode=PrinterConnectionMode.PHASE1_LAN_DEV,
-                online=self._online,
+                online=is_live,
                 has_external_24v_adapter=self._has_external_24v_adapter,
             )
 
     def _open_ftps(self) -> ImplicitFTP_TLS:
         creds = self._require_credentials()
+        secret_tokens = _extract_cred_secrets(creds)
         ftp = self._ftp_factory()
         try:
             ftp.connect(host=creds.ip, port=self._ftps_port, timeout=self._timeout_s)
@@ -274,23 +382,25 @@ class BambuP2SLanAdapter(PrinterAdapter):
         except Exception as exc:
             with contextlib.suppress(OSError):
                 ftp.close()
-            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
             raise RuntimeError(f"FTPS connection failed: {safe_msg}") from None
 
     def list_files(self, remote_dir: str | None = None) -> list[str]:
         creds = self._require_credentials()
+        secret_tokens = _extract_cred_secrets(creds)
         ftp = self._open_ftps()
         try:
             target_dir = remote_dir
             if target_dir is None:
                 target_dir, prefix = probe_emmc_upload_dir(ftp)
-                self._probed_remote_dir = target_dir
-                self._probed_uri_prefix = prefix
+                with self._state_lock:
+                    self._probed_remote_dir = target_dir
+                    self._probed_uri_prefix = prefix
             else:
                 ftp.cwd(target_dir)
             return list(ftp.nlst())
         except Exception as exc:
-            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
             raise RuntimeError(f"FTPS list_files failed: {safe_msg}") from None
         finally:
             try:
@@ -305,20 +415,25 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 f"Invalid FTPS remote filename {filename!r}: must be a plain basename"
             )
         creds = self._require_credentials()
+        secret_tokens = _extract_cred_secrets(creds)
         ftp = self._open_ftps()
         try:
-            if self._probed_remote_dir is None or self._probed_uri_prefix is None:
+            with self._state_lock:
+                cached_dir = self._probed_remote_dir
+                cached_prefix = self._probed_uri_prefix
+            if cached_dir is None or cached_prefix is None:
                 remote_dir, uri_prefix = probe_emmc_upload_dir(ftp)
-                self._probed_remote_dir = remote_dir
-                self._probed_uri_prefix = uri_prefix
+                with self._state_lock:
+                    self._probed_remote_dir = remote_dir
+                    self._probed_uri_prefix = uri_prefix
             else:
-                ftp.cwd(self._probed_remote_dir)
-                uri_prefix = self._probed_uri_prefix
+                ftp.cwd(cached_dir)
+                uri_prefix = cached_prefix
 
             ftp.storbinary(f"STOR {filename}", io.BytesIO(data))
             return f"{uri_prefix}{filename}"
         except Exception as exc:
-            safe_msg = redact_secrets(str(exc), secrets=(creds.access_code,))
+            safe_msg = redact_secrets(str(exc), secrets=secret_tokens)
             raise RuntimeError(f"FTPS upload failed: {safe_msg}") from None
         finally:
             try:
@@ -357,6 +472,21 @@ class BambuP2SLanAdapter(PrinterAdapter):
             ams_mapping=mapping,
         )
         self._publish(cmd)
+        # Optimistically mark PREPARE under lock until live MQTT reflects RUNNING,
+        # preventing concurrent start_print/start_ams_drying from racing past IDLE.
+        with self._state_lock:
+            p_raw = self._merged_state.get("print")
+            if isinstance(p_raw, Mapping):
+                updated_print = dict(p_raw)
+                updated_print["gcode_state"] = PrinterRunState.PREPARE.value
+                updated_print["subtask_name"] = staged_ticket.ticket_id
+                self._merged_state = {**self._merged_state, "print": updated_print}
+            else:
+                self._merged_state = {
+                    **self._merged_state,
+                    "gcode_state": PrinterRunState.PREPARE.value,
+                    "subtask_name": staged_ticket.ticket_id,
+                }
 
     def pause_print(self) -> bool:
         self._publish(self.build_pause_command())
@@ -394,48 +524,97 @@ class BambuP2SLanAdapter(PrinterAdapter):
         self._publish(self.build_chamber_light_command(on))
         return True
 
+    def _download_go2rtc_frame(self, url: str) -> bytes:
+        """Download a single go2rtc frame with strict size capping."""
+        if httpx.get is _DEFAULT_HTTPX_GET:
+            with httpx.stream("GET", url, timeout=self._timeout_s) as resp:
+                resp.raise_for_status()
+                raw_cl = resp.headers.get("content-length")
+                if raw_cl is not None:
+                    try:
+                        if int(raw_cl) > _MAX_BED_SNAPSHOT_BYTES:
+                            raise ValueError(
+                                f"go2rtc bed snapshot Content-Length ({raw_cl}) exceeds "
+                                f"{_MAX_BED_SNAPSHOT_BYTES} byte limit"
+                            )
+                    except ValueError as exc:
+                        if "exceeds" in str(exc):
+                            raise
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_BED_SNAPSHOT_BYTES:
+                        raise ValueError(
+                            f"go2rtc bed snapshot exceeded {_MAX_BED_SNAPSHOT_BYTES} byte limit"
+                        )
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        resp = httpx.get(url, timeout=self._timeout_s)
+        resp.raise_for_status()
+        raw = bytes(resp.content)
+        if len(raw) > _MAX_BED_SNAPSHOT_BYTES:
+            raise ValueError(
+                f"go2rtc bed snapshot exceeded {_MAX_BED_SNAPSHOT_BYTES} byte limit"
+            )
+        return raw
+
     def capture_bed_snapshot(self, output_path: Path) -> Path:
         creds = self._require_credentials()
+        secret_tokens = _extract_cred_secrets(creds)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         with self._camera_lock:
             if creds.go2rtc_frame_url:
-                parsed_go2rtc = urllib.parse.urlsplit(creds.go2rtc_frame_url)
-                secret_tokens = [creds.access_code, creds.go2rtc_frame_url]
-                if parsed_go2rtc.password:
-                    secret_tokens.append(parsed_go2rtc.password)
-                if parsed_go2rtc.query:
-                    secret_tokens.append(parsed_go2rtc.query)
                 try:
-                    resp = httpx.get(creds.go2rtc_frame_url, timeout=self._timeout_s)
-                    resp.raise_for_status()
+                    raw_bytes = self._download_go2rtc_frame(creds.go2rtc_frame_url)
+                    _validate_bed_snapshot_image(raw_bytes)
                 except Exception as exc:
                     safe_err = redact_secrets(str(exc), secrets=secret_tokens)
                     raise RuntimeError(f"go2rtc bed snapshot failed: {safe_err}") from None
-                output_path.write_bytes(resp.content)
+                atomic_write_bytes(output_path, raw_bytes)
                 return output_path
 
+            if any(ch in creds.ip for ch in ("\r", "\n", "'", '"', "\x00", " ")):
+                raise RuntimeError("RTSPS bed snapshot failed: invalid printer host")
+
+            quoted_code = urllib.parse.quote(creds.access_code, safe="")
             rtsp_url = (
-                f"rtsps://bblp:{creds.access_code}@{creds.ip}:{self._rtsps_port}/streaming/live/1"
+                f"rtsps://bblp:{quoted_code}@{creds.ip}:{self._rtsps_port}/streaming/live/1"
             )
+            # Deliver the RTSPS URL via stdin ffconcat script so access_code NEVER appears
+            # in process argv (`ps aux`), environment variables, or temporary files.
+            ffconcat_stdin = f"ffconcat version 1.0\nfile '{rtsp_url}'\n".encode()
+            is_png = output_path.suffix.lower() == ".png"
+            codec_args = ["-vcodec", "png"] if is_png else ["-vcodec", "mjpeg", "-q:v", "2"]
             cmd = [
                 "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-protocol_whitelist",
+                "pipe,rtsps,rtsp,tls,tcp,crypto,rtp",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
                 "-rtsp_transport",
                 "tcp",
-                "-y",
                 "-i",
-                rtsp_url,
+                "pipe:0",
                 "-frames:v",
                 "1",
-                "-q:v",
-                "2",
-                str(output_path),
+                "-f",
+                "image2pipe",
+                *codec_args,
+                "pipe:1",
             ]
             try:
                 proc = subprocess.run(
                     cmd,
+                    input=ffconcat_stdin,
                     capture_output=True,
-                    text=True,
                     timeout=self._timeout_s,
                     check=False,
                 )
@@ -444,14 +623,32 @@ class BambuP2SLanAdapter(PrinterAdapter):
                     f"RTSPS bed snapshot timed out after {self._timeout_s}s"
                 ) from None
             except OSError as exc:
-                safe_err = redact_secrets(str(exc), secrets=(creds.access_code,))
+                safe_err = redact_secrets(str(exc), secrets=secret_tokens)
                 raise RuntimeError(f"RTSPS bed snapshot execution failed: {safe_err}") from None
 
-            if proc.returncode != 0 or not output_path.is_file():
-                safe_stderr = redact_secrets(proc.stderr, secrets=(creds.access_code,))
+            if proc.returncode != 0:
+                stderr_text = (
+                    proc.stderr.decode("utf-8", errors="replace")
+                    if isinstance(proc.stderr, bytes)
+                    else str(proc.stderr or "")
+                )
+                safe_stderr = redact_secrets(stderr_text, secrets=secret_tokens)
                 raise RuntimeError(
                     f"RTSPS bed snapshot failed (exit={proc.returncode}): {safe_stderr.strip()}"
                 )
+
+            frame_bytes = (
+                proc.stdout
+                if isinstance(proc.stdout, bytes)
+                else str(proc.stdout or "").encode("latin-1", errors="ignore")
+            )
+            try:
+                _validate_bed_snapshot_image(frame_bytes)
+            except ValueError as exc:
+                safe_err = redact_secrets(str(exc), secrets=secret_tokens)
+                raise RuntimeError(f"RTSPS bed snapshot failed: {safe_err}") from None
+
+            atomic_write_bytes(output_path, frame_bytes)
             return output_path
 
 

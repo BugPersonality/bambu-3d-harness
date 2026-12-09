@@ -7,6 +7,7 @@ and deterministic QA checks always agree.
 
 from __future__ import annotations
 
+import contextlib
 from typing import Literal
 
 import manifold3d
@@ -180,6 +181,10 @@ def build_manifold_with_repair(
     repairs: list[str] = []
     tm = mesh.copy()
 
+    verts_arr = np.asarray(tm.vertices, dtype=np.float64)
+    if len(verts_arr) == 0 or len(tm.faces) == 0 or not np.all(np.isfinite(verts_arr)):
+        return tm, None, False, False, repairs
+
     def _try_manifold(
         candidate: trimesh.Trimesh, *, merge_mesh: bool = False
     ) -> manifold3d.Manifold:
@@ -209,14 +214,27 @@ def build_manifold_with_repair(
         if len(tm.vertices) != orig_v or len(tm.faces) != orig_f:
             repairs.append("trimesh_deduplicate_and_clean")
 
-        # Step 2: winding / inversion / normals
+        if len(tm.vertices) == 0 or len(tm.faces) == 0:
+            return mesh.copy(), None, False, False, repairs
+
+        # Step 2: winding / inversion / normals (guard optional networkx dependency)
         orig_vol = float(tm.volume)
-        trimesh.repair.fix_winding(tm)
-        trimesh.repair.fix_inversion(tm)
-        trimesh.repair.fix_normals(tm)
+        fixed_winding = False
+        try:
+            trimesh.repair.fix_winding(tm)
+            fixed_winding = True
+        except (ImportError, ModuleNotFoundError):
+            pass
+        with contextlib.suppress(ImportError, ModuleNotFoundError):
+            trimesh.repair.fix_inversion(tm)
+        try:
+            trimesh.repair.fix_normals(tm)
+            fixed_winding = True
+        except (ImportError, ModuleNotFoundError):
+            pass
         if orig_vol < 0.0 and float(tm.volume) > 0.0:
             repairs.append("trimesh_fix_inversion")
-        elif not is_valid_manifold:
+        elif fixed_winding and not is_valid_manifold:
             repairs.append("trimesh_fix_normals")
 
         # Step 3: hole filling (guard optional networkx dependency, fallback to pinhole filler)

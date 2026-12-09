@@ -86,6 +86,58 @@ def _is_same_or_within(candidate: Path, ancestor: Path) -> bool:
     return len(cand_parts) >= len(anc_parts) and cand_parts[: len(anc_parts)] == anc_parts
 
 
+_DESCENDANT_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+    }
+)
+
+
+def _find_descendant_project_dirs(
+    root: Path,
+    *,
+    max_depth: int = 4,
+    max_dirs: int = 500,
+) -> list[Path]:
+    """Walk downward from ``root`` to find tracked projects (used when ``for_delete=True``).
+
+    Prevents ``rm -rf projects/`` or ``delete_file`` on an ancestor above projects
+    from wiping projects containing LOCKED iterations.
+    """
+    if not root.is_dir():
+        return []
+    found: list[Path] = []
+    visited = 0
+    root_depth = len(root.parts)
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+            visited += 1
+            cur = Path(dirpath)
+            if ProjectFiles.STATE in filenames:
+                found.append(_canonicalize_path(cur))
+                dirnames.clear()
+                continue
+            if visited >= max_dirs or (len(cur.parts) - root_depth) >= max_depth:
+                dirnames.clear()
+                continue
+            # Prune noisy dirs and prioritize `projects` first so deep repos find projects fast
+            kept = [d for d in dirnames if d not in _DESCENDANT_SKIP_DIRS]
+            kept.sort(key=lambda d: (0 if d.casefold() == "projects" else 1, d))
+            dirnames[:] = kept
+    except OSError:
+        return found
+    return found
+
+
 def find_enclosing_project_dir(resolved_path: Path) -> Path | None:
     """Walk upward from ``resolved_path`` to locate a project dir containing ``state.json``."""
     probe = resolved_path if resolved_path.is_dir() else resolved_path.parent
@@ -172,23 +224,6 @@ def check_path_lock(
                 seen_probes.add(p)
                 all_probes.append(p)
 
-    # Also locate enclosing project(s) from all probes and syntactic candidates
-    for probe_root in (resolved_target, *syntactic_candidates, *all_probes):
-        enc = find_enclosing_project_dir(probe_root)
-        if enc is not None:
-            resolved_enc = _canonicalize_path(enc)
-            if resolved_enc not in candidate_projects:
-                candidate_projects.append(resolved_enc)
-
-    if not candidate_projects:
-        return LockCheckResult(
-            allowed=True,
-            locked=False,
-            target_path=raw_str,
-            resolved_path=str(resolved_target),
-            reason="Path is outside any tracked project",
-        )
-
     # Direct leaf target probes (used for `for_delete` parent-deletion checks)
     leaf_targets: list[Path] = [resolved_target]
     for syn_cand in syntactic_candidates:
@@ -198,6 +233,31 @@ def check_path_lock(
         leaf_parent_probe = _canonicalize_path(syn_cand.parent) / syn_cand.name
         if leaf_parent_probe not in leaf_targets:
             leaf_targets.append(leaf_parent_probe)
+
+    # Also locate enclosing project(s) from all probes and syntactic candidates
+    for probe_root in (resolved_target, *syntactic_candidates, *all_probes):
+        enc = find_enclosing_project_dir(probe_root)
+        if enc is not None:
+            resolved_enc = _canonicalize_path(enc)
+            if resolved_enc not in candidate_projects:
+                candidate_projects.append(resolved_enc)
+
+    # When deleting a directory above projects/ (e.g. `rm -rf projects` or repo root),
+    # scan downward for descendant projects so LOCKED iterations cannot be wiped.
+    if for_delete:
+        for leaf in leaf_targets:
+            for desc_proj in _find_descendant_project_dirs(leaf):
+                if desc_proj not in candidate_projects:
+                    candidate_projects.append(desc_proj)
+
+    if not candidate_projects:
+        return LockCheckResult(
+            allowed=True,
+            locked=False,
+            target_path=raw_str,
+            resolved_path=str(resolved_target),
+            reason="Path is outside any tracked project",
+        )
 
     for proj in candidate_projects:
         state_path = proj / ProjectFiles.STATE

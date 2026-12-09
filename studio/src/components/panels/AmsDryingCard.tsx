@@ -18,6 +18,7 @@ export interface AmsDryingCardProps {
     human_pla_removed_confirmed: boolean;
     has_external_24v_adapter: boolean;
     rotate_tray: boolean;
+    ams_id?: number;
   }) => Promise<void>;
 }
 
@@ -40,6 +41,8 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
     setPlaRemovedConfirmed(false);
   }, [stagedDry?.ticket_id, stagedDry?.temp_c, stagedDry?.duration_h, stagedDry?.rotate_tray]);
 
+  const targetAmsId = stagedDry?.ams_id ?? 0;
+
   const interlock = useMemo(
     () =>
       evaluateAmsDryingInterlock({
@@ -49,12 +52,15 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
         rotateTray,
         telemetry,
         calibration,
+        amsId: targetAmsId,
       }),
-    [dryTempC, dryDurationH, plaRemovedConfirmed, rotateTray, telemetry, calibration]
+    [dryTempC, dryDurationH, plaRemovedConfirmed, rotateTray, telemetry, calibration, targetAmsId]
   );
 
   const { plaMaxTempC, requiresPlaRemoval, hasExternal24v, traysToCheck, hardBlockedReason } =
     interlock;
+  const tempDisplay = Number.isFinite(dryTempC) ? `${dryTempC} °C` : "-- °C";
+  const durationDisplay = Number.isFinite(dryDurationH) ? `${dryDurationH} h` : "-- h";
 
   return (
     <section
@@ -80,7 +86,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
             setDryDurationH(6);
           }}
           className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium cursor-pointer ${
-            dryTempC <= plaMaxTempC
+            Number.isFinite(dryTempC) && dryTempC <= plaMaxTempC
               ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-200"
               : "bg-slate-950 border-slate-800 text-slate-300"
           }`}
@@ -95,7 +101,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
             setDryDurationH(8);
           }}
           className={`rounded-lg border px-2 py-1.5 text-[11px] font-medium cursor-pointer ${
-            dryTempC > plaMaxTempC
+            Number.isFinite(dryTempC) && dryTempC > plaMaxTempC
               ? "bg-orange-500/20 border-orange-400/60 text-orange-200"
               : "bg-slate-950 border-slate-800 text-slate-300"
           }`}
@@ -143,7 +149,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
             const hazard = requiresPlaRemoval && check.sensitive;
             return (
               <div
-                key={`dry-tray-${t.slot}`}
+                key={`dry-tray-${t.ams_id ?? 0}-${t.slot}`}
                 className={`rounded px-2 py-1 border flex items-center justify-between ${
                   hazard
                     ? "bg-red-950/60 border-red-500/70 text-red-200"
@@ -181,8 +187,9 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
               </div>
               <p className="text-red-200/90 mt-0.5">
                 AMS 2 Pro heats one shared chamber. Bambu PLA softens at 57 °C Vicat — physically
-                remove ALL PLA / PLA+ / TPU spools into sealed desiccant bags before drying at{" "}
-                {dryTempC} °C.
+                remove ALL PLA / PLA+ / TPU / PVA / BVOH / unknown spools into sealed desiccant
+                bags before drying{" "}
+                {Number.isFinite(dryTempC) ? `at ${dryTempC} °C` : "above the safe limit"}.
               </p>
             </div>
           </div>
@@ -195,7 +202,8 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
               className="mt-0.5 accent-red-400"
             />
             <span>
-              I have physically removed ALL PLA / PLA+ / TPU spools from the AMS 2 Pro chamber
+              I have physically removed ALL PLA / PLA+ / TPU / PVA / BVOH / unknown spools from the
+              AMS 2 Pro chamber
             </span>
           </label>
         </div>
@@ -223,6 +231,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
               human_pla_removed_confirmed: plaRemovedConfirmed,
               has_external_24v_adapter: hasExternal24v,
               rotate_tray: rotateTray,
+              ams_id: targetAmsId,
             });
           } finally {
             setBusy(false);
@@ -234,7 +243,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
         <span>
           {busy
             ? "Validating Interlock…"
-            : `Start AMS 2 Pro Drying (${dryTempC} °C / ${dryDurationH} h)`}
+            : `Start AMS 2 Pro Drying (${tempDisplay} / ${durationDisplay})`}
         </span>
       </button>
     </section>

@@ -535,3 +535,168 @@ def test_glb_yuv_meters_matches_3mf_cad_mm_and_catches_oversized_volume(tmp_path
     assert qa_big_glb.bbox_mm == pytest.approx((500.0, 500.0, 500.0), abs=0.1)
     assert any(f.code == "EXCEEDS_BUILD_VOLUME" for f in qa_big_3mf.findings)
     assert any(f.code == "EXCEEDS_BUILD_VOLUME" for f in qa_big_glb.findings)
+
+
+def test_below_bed_plane_sunk_part_and_overhang_focus_locations(tmp_path: Path) -> None:
+    """Sunk part (Z_min < -0.15) fails with BELOW_BED_PLANE; overhang findings carry focus XYZ."""
+    sunk_box = bd.Pos(2.0, -3.0, -10.0) * bd.Box(
+        24.0, 24.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_sunk = run_geometry_qa(
+        _export_stl(sunk_box, tmp_path / "sunk.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert qa_sunk.ok is False
+    assert qa_sunk.status == "fail"
+    below_findings = [f for f in qa_sunk.findings if f.code == "BELOW_BED_PLANE"]
+    assert len(below_findings) == 1
+    assert below_findings[0].severity is Severity.FAIL
+    assert below_findings[0].location_cad_mm is not None
+    assert below_findings[0].location_cad_mm[2] == pytest.approx(-10.0, abs=0.1)
+    assert qa_sunk.stability is not None
+    assert qa_sunk.stability.bed_contact_area_mm2 == pytest.approx(0.0)
+    assert qa_sunk.stability.com_inside_support_hull is False
+
+    # 60-deg chamfer -> OVERHANG_HIGH_RISK with valid location_cad_mm on the overhang face
+    dx_60 = 6.0 * math.tan(math.radians(60.0))
+    with bd.BuildPart() as bp60:
+        with bd.BuildSketch(bd.Plane.XZ):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 4.0),
+                    (10.0 + dx_60, 10.0),
+                    (-15.0, 10.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0, both=True)
+    qa_60 = run_geometry_qa(
+        _export_stl(bp60.part, tmp_path / "oh60_loc.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    high_f = next(f for f in qa_60.findings if f.code == "OVERHANG_HIGH_RISK")
+    assert high_f.location_cad_mm is not None
+    assert high_f.location_cad_mm[0] > 10.0
+    assert 4.0 <= high_f.location_cad_mm[2] <= 10.0
+
+    # 45-deg chamfer in PETG-CF -> OVERHANG_WARN with valid location_cad_mm
+    with bd.BuildPart() as bp45:
+        with bd.BuildSketch(bd.Plane.XZ):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, 0.0),
+                    (10.0, 0.0),
+                    (10.0, 4.0),
+                    (16.0, 10.0),
+                    (-15.0, 10.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0, both=True)
+    qa_45 = run_geometry_qa(
+        _export_stl(bp45.part, tmp_path / "oh45_loc.stl"),
+        material="petg_cf",
+        render_footprint=False,
+    )
+    warn_f = next(f for f in qa_45.findings if f.code == "OVERHANG_WARN")
+    assert warn_f.location_cad_mm is not None
+    assert 10.0 <= warn_f.location_cad_mm[0] <= 16.0
+    assert 4.0 <= warn_f.location_cad_mm[2] <= 10.0
+
+
+def test_geometry_checks_pure_helper_unit_paths(tmp_path: Path) -> None:
+    """Direct unit tests for geometry_checks helpers: STEP, slices, walls, solids, dedupe, spans."""
+    from shapely.geometry import Polygon
+    from shapely.geometry import box as shapely_box
+
+    from harness.validators.geometry_checks import (
+        build_slice_heights,
+        check_brep_step,
+        count_mesh_solids,
+        dedupe_points_3d,
+        estimate_min_wall_mm,
+        measure_bridges_and_cantilevers,
+    )
+
+    # 1. check_brep_step: None / missing / valid STEP / corrupt STEP
+    res_none = check_brep_step(None)
+    assert res_none.brep_valid is None and res_none.solid_count == 0
+    res_missing = check_brep_step(tmp_path / "does_not_exist.step")
+    assert res_missing.brep_valid is None and res_missing.step_sha256 is None
+
+    valid_step = tmp_path / "valid.step"
+    bd.export_step(bd.Box(10.0, 10.0, 10.0), str(valid_step))
+    res_ok = check_brep_step(valid_step)
+    assert res_ok.brep_valid is True
+    assert res_ok.solid_count == 1
+    assert res_ok.step_sha256 is not None and len(res_ok.step_sha256) == 64
+
+    corrupt_step = tmp_path / "corrupt.step"
+    corrupt_step.write_text("NOT A VALID STEP FILE", encoding="utf-8")
+    res_bad = check_brep_step(corrupt_step)
+    assert res_bad.brep_valid is False
+    assert any(f.code in {"NO_SOLIDS", "STEP_LOAD_ERROR"} for f in res_bad.findings)
+
+    # 2. build_slice_heights: non-finite, zero-height, micro-thin, >40 horizontal levels
+    box_tm = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    assert build_slice_heights(box_tm, float("nan"), 10.0) == []
+    assert build_slice_heights(box_tm, 0.0, float("inf")) == []
+    assert build_slice_heights(box_tm, 5.0, 5.0) == []
+    micro = build_slice_heights(box_tm, 0.0, 0.05)
+    assert len(micro) >= 1 and all(0.0 < z < 0.05 for z in micro)
+
+    # Many distinct horizontal steps (>40 unique Z levels) caps cleanly
+    stacked = [
+        trimesh.creation.box(
+            extents=(10.0, 10.0, 0.4),
+            transform=trimesh.transformations.translation_matrix([0, 0, i * 1.0 + 0.2]),
+        )
+        for i in range(50)
+    ]
+    many_steps = trimesh.util.concatenate(stacked)
+    assert isinstance(many_steps, trimesh.Trimesh)
+    heights = build_slice_heights(many_steps, 0.0, 50.0, max_slices=80)
+    assert len(heights) >= 10
+    assert heights == sorted(heights)
+
+    # 3. estimate_min_wall_mm: empty slices, large solid (>32 mm), and thin strip
+    assert estimate_min_wall_mm([]) is None
+    huge_poly = shapely_box(0.0, 0.0, 60.0, 50.0)
+    assert estimate_min_wall_mm([(1.0, huge_poly)]) == pytest.approx(50.0, abs=0.1)
+    thin_poly = shapely_box(0.0, 0.0, 0.6, 20.0)
+    est_thin = estimate_min_wall_mm([(1.0, thin_poly)], warn_geoms=[thin_poly])
+    assert est_thin is not None and 0.45 <= est_thin <= 0.84
+
+    # 4. count_mesh_solids with manifold=None falls back to scipy face adjacency
+    b1 = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    b2 = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    b2.apply_translation([30.0, 0.0, 0.0])
+    two_boxes = trimesh.util.concatenate([b1, b2])
+    assert isinstance(two_boxes, trimesh.Trimesh)
+    assert count_mesh_solids(two_boxes, None) == 2
+
+    # 5. dedupe_points_3d enforces tolerance and limit
+    pts = [(0.0, 0.0, 0.0), (0.5, 0.5, 0.0), (5.0, 0.0, 0.0), (10.0, 0.0, 0.0)]
+    assert len(dedupe_points_3d(pts, tol_mm=2.0, limit=32)) == 3
+    assert len(dedupe_points_3d(pts, tol_mm=0.1, limit=2)) == 2
+
+    # 6. measure_bridges_and_cantilevers: empty/bad dz, bridge, hollow roof, cantilever
+    p_base = shapely_box(-20.0, -10.0, 20.0, 10.0)
+    assert measure_bridges_and_cantilevers(Polygon(), p_base, 0.4, 45.0) == (0.0, 0.0)
+    assert measure_bridges_and_cantilevers(p_base, p_base, 0.0, 45.0) == (0.0, 0.0)
+
+    pillars = shapely_box(-20.0, -6.0, -14.0, 6.0).union(shapely_box(14.0, -6.0, 20.0, 6.0))
+    roof = shapely_box(-20.0, -6.0, 20.0, 6.0)
+    b_span, cant = measure_bridges_and_cantilevers(pillars, roof, 0.4, 45.0)
+    assert b_span == pytest.approx(28.0, abs=3.0)
+    assert cant == pytest.approx(0.0)
+
+    stem = shapely_box(-20.0, -6.0, -10.0, 6.0)
+    arm = shapely_box(-20.0, -6.0, 10.0, 6.0)
+    b_span2, cant2 = measure_bridges_and_cantilevers(stem, arm, 0.4, 45.0)
+    assert b_span2 == pytest.approx(0.0)
+    assert cant2 > 15.0

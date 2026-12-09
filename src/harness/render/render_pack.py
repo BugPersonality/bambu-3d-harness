@@ -38,12 +38,9 @@ from harness.cad_lib.profiles import (
 )
 from harness.config import (
     BED_FOOTPRINT_Z_MAX_MM,
-    NOZZLE_DIAMETER_MM,
     OVERHANG_PLA_SAFE_DEG,
     OVERHANG_PLA_WARN_MAX_DEG,
-    WALL_HARD_FAIL_MM,
     WALL_TARGET_PLA_MM,
-    WALL_WARN_MM,
     IterationFiles,
     ProjectFiles,
     get_studio_html_path,
@@ -79,6 +76,7 @@ from harness.render.panels import (
     render_scale_and_specs_panel,
 )
 from harness.render.playwright_backend import (
+    CAPTURE_SCRIPT_REL_PATH,
     STUDIO_FRONT_RIGHT_AZIMUTH_DEG,
     STUDIO_FRONT_RIGHT_ELEVATION_DEG,
     STUDIO_OVERHANG_AZIMUTH_DEG,
@@ -86,10 +84,10 @@ from harness.render.playwright_backend import (
     try_playwright_captures,
 )
 from harness.render.rasterizer import (
-    RasterViewResult,
     compute_camera_basis,
     rasterize_mesh_view,
 )
+from harness.validators.geometry_checks import resolve_wall_thresholds_mm
 
 RENDER_SHEET_NAMES: Final[tuple[str, str, str, str]] = (
     IterationFiles.SHEET1_ISO,
@@ -101,13 +99,6 @@ RENDER_SHEET_NAMES: Final[tuple[str, str, str, str]] = (
 _SHEET_HEADER_H: Final[int] = 72
 _SHEET_PAD: Final[int] = 16
 
-# Backwards-compatible aliases preserved for Wave 1 regression tests
-_render_bed_footprint_panel = render_bed_footprint_panel
-
-
-def _load_mesh_cad_mm(model_file: Path) -> trimesh.Trimesh:
-    return load_mesh_cad_mm(model_file, process=False)
-
 
 @dataclass(frozen=True)
 class _SheetContext:
@@ -118,6 +109,7 @@ class _SheetContext:
     bmax: np.ndarray
     ext: np.ndarray
     z_min_mm: float
+    vol_cm3: float
     material: str
     profile: CalibrationProfile
     qa_report: GeometryQAReport | None
@@ -176,13 +168,6 @@ def _save_sheet(img: Image.Image, path: Path) -> tuple[int, int, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     img.save(path, format="PNG")
     return img.width, img.height, sha256_file(path)
-
-
-def _resolve_wall_thresholds(profile: CalibrationProfile) -> tuple[float, float]:
-    if abs(profile.nozzle_diameter_mm - NOZZLE_DIAMETER_MM) < 1e-6:
-        return (WALL_HARD_FAIL_MM, WALL_WARN_MM)
-    scale = profile.nozzle_diameter_mm / NOZZLE_DIAMETER_MM
-    return (round(WALL_HARD_FAIL_MM * scale, 3), round(WALL_WARN_MM * scale, 3))
 
 
 def _compose_sheet1_iso(ctx: _SheetContext) -> Image.Image:
@@ -305,6 +290,7 @@ def _compose_sheet2_ortho(ctx: _SheetContext) -> Image.Image:
         scale_px_per_mm=shared_scale,
         material=ctx.material,
         profile=ctx.profile,
+        volume_cm3=ctx.vol_cm3,
         width=ctx.inner_w,
         height=ctx.inner_h,
     )
@@ -542,6 +528,8 @@ def generate_render_pack_for_iteration_dir(
     mesh = load_mesh_cad_mm(model_file, process=False)
     verts = np.asarray(mesh.vertices, dtype=np.float64)
     tris = np.asarray(mesh.faces, dtype=np.int64)
+    if not np.all(np.isfinite(verts)):
+        raise ValueError(f"Mesh contains non-finite (NaN/Inf) vertices: {model_file}")
     bmin = verts.min(axis=0)
     bmax = verts.max(axis=0)
     ext = bmax - bmin
@@ -560,7 +548,7 @@ def generate_render_pack_for_iteration_dir(
     except KeyError:
         safe_deg, warn_deg = (OVERHANG_PLA_SAFE_DEG, OVERHANG_PLA_WARN_MAX_DEG)
         wall_target_mm = WALL_TARGET_PLA_MM
-    wall_hard_fail_mm, wall_warn_mm = _resolve_wall_thresholds(cal)
+    wall_hard_fail_mm, wall_warn_mm = resolve_wall_thresholds_mm(cal)
 
     header_h = _SHEET_HEADER_H
     pad = _SHEET_PAD
@@ -572,34 +560,51 @@ def generate_render_pack_for_iteration_dir(
     inner_h = row_h - 34
 
     pw_captures: dict[str, Image.Image] | None = None
-    if backend in {"auto", "playwright"} and project_id is not None:
-        html_path = (
-            Path(studio_html_path).expanduser().resolve()
-            if studio_html_path is not None
-            else get_studio_html_path(resolved_root)
-        )
-        asset_root = (
-            project_dir.resolve().parent.parent
-            if project_dir is not None and project_dir.resolve().parent.name == "projects"
-            else resolved_root
-        )
-        pw_captures = try_playwright_captures(
-            repo_root=asset_root,
-            studio_dir=resolve_repo_root() / "studio",
-            project_id=project_id,
-            iteration=iteration,
-            material=resolved_mat,
-            asset_base_url=asset_base_url,
-            studio_html_path=html_path,
-            viewport_width=inner_w,
-            viewport_height=inner_h,
-            timeout_s=playwright_timeout_s,
-        )
-        if backend == "playwright" and pw_captures is None:
-            raise RuntimeError(
-                "Playwright render backend requested but studio/dist/index.html or "
-                "Playwright Chromium capture failed."
+    if backend in {"auto", "playwright"}:
+        if project_id is None:
+            if backend == "playwright":
+                raise RuntimeError(
+                    "Playwright render backend requires project_id so 3D Studio can fetch "
+                    "iteration artifacts from the loopback asset server."
+                )
+        else:
+            html_path = (
+                Path(studio_html_path).expanduser().resolve()
+                if studio_html_path is not None
+                else get_studio_html_path(resolved_root)
             )
+            asset_root = resolved_root
+            if project_dir is not None:
+                resolved_proj = project_dir.resolve()
+                if resolved_proj.parent.name == "projects":
+                    asset_root = resolved_proj.parent.parent
+                else:
+                    for anc in resolved_proj.parents:
+                        if anc.name == "projects":
+                            asset_root = anc.parent
+                            break
+            studio_dir = (
+                resolved_root / "studio"
+                if (resolved_root / "studio" / CAPTURE_SCRIPT_REL_PATH).is_file()
+                else resolve_repo_root() / "studio"
+            )
+            pw_captures = try_playwright_captures(
+                repo_root=asset_root,
+                studio_dir=studio_dir,
+                project_id=project_id,
+                iteration=iteration,
+                material=resolved_mat,
+                asset_base_url=asset_base_url,
+                studio_html_path=html_path,
+                viewport_width=inner_w,
+                viewport_height=inner_h,
+                timeout_s=playwright_timeout_s,
+            )
+            if backend == "playwright" and pw_captures is None:
+                raise RuntimeError(
+                    "Playwright render backend requested but studio/dist/index.html or "
+                    "Playwright Chromium capture failed."
+                )
 
     renderer_tag: Literal["playwright_studio", "python_fallback"] = (
         "playwright_studio" if pw_captures is not None else "python_fallback"
@@ -620,12 +625,16 @@ def generate_render_pack_for_iteration_dir(
         ),
     )
 
+    manifold = build_manifold_safe(mesh)
     proj_label = project_id or resolved_iter.name
-    vol_cm3 = (
-        resolved_qa.volume_cm3
-        if resolved_qa is not None
-        else (abs(float(mesh.volume)) / 1000.0 if mesh.is_watertight else 0.0)
-    )
+    if resolved_qa is not None:
+        vol_cm3 = resolved_qa.volume_cm3
+    elif manifold is not None:
+        vol_cm3 = round(max(0.0, float(manifold.volume())) / 1000.0, 4)
+    elif mesh.is_watertight:
+        vol_cm3 = round(abs(float(mesh.volume)) / 1000.0, 4)
+    else:
+        vol_cm3 = 0.0
     meta_sub = (
         f"Project: {proj_label}  |  Iter: {iteration}  |  Material: {resolved_mat}  |  "
         f"BBox: {ext[0]:.1f}×{ext[1]:.1f}×{ext[2]:.1f} mm  |  Vol: {vol_cm3:.2f} cm³  |  "
@@ -640,6 +649,7 @@ def generate_render_pack_for_iteration_dir(
         bmax=bmax,
         ext=ext,
         z_min_mm=z_min_mm,
+        vol_cm3=vol_cm3,
         material=resolved_mat,
         profile=cal,
         qa_report=resolved_qa,
@@ -658,7 +668,6 @@ def generate_render_pack_for_iteration_dir(
         pw_captures=pw_captures,
     )
 
-    manifold = build_manifold_safe(mesh)
     sheets_to_save: Sequence[tuple[str, Image.Image]] = (
         (IterationFiles.SHEET1_ISO, _compose_sheet1_iso(ctx)),
         (IterationFiles.SHEET2_ORTHO_DIMS, _compose_sheet2_ortho(ctx)),
@@ -726,7 +735,6 @@ def generate_render_pack(
 
 __all__ = [
     "RENDER_SHEET_NAMES",
-    "RasterViewResult",
     "generate_render_pack",
     "generate_render_pack_for_iteration_dir",
 ]

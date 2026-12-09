@@ -16,7 +16,7 @@ from typing import Final
 from pydantic import Field
 
 from harness.config import ProjectFiles
-from harness.contracts import HarnessModel, Sha256Hex
+from harness.contracts import HarnessModel, ProjectState, Sha256Hex
 from harness.io_atomic import atomic_write_text, flock_directory
 
 _HEADING_RE: Final[re.Pattern[str]] = re.compile(
@@ -380,16 +380,18 @@ def compile_design_log(
 
     active_path = project_dir / ProjectFiles.DESIGN_ACTIVE
     if write:
-        with flock_directory(project_dir):
-            atomic_write_text(active_path, result.markdown)
         state_path = project_dir / ProjectFiles.STATE
         if update_state and state_path.is_file():
             from harness.project import update_project_state
 
-            update_project_state(
-                project_dir,
-                lambda st: st.model_copy(update={"design_active_source_hash": exact_hash}),
-            )
+            def _write_active_and_update_state(st: ProjectState) -> ProjectState:
+                atomic_write_text(active_path, result.markdown)
+                return st.model_copy(update={"design_active_source_hash": exact_hash})
+
+            update_project_state(project_dir, _write_active_and_update_state)
+        else:
+            with flock_directory(project_dir):
+                atomic_write_text(active_path, result.markdown)
         result = result.model_copy(update={"output_path": str(active_path)})
 
     return result

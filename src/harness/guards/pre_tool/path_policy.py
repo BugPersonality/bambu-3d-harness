@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
 from urllib.parse import unquote, urlparse
 
+from harness.config import get_workshop_dir
 from harness.guards.lock_guard import check_path_lock
 
 PATH_ARG_KEYS: Final[tuple[str, ...]] = (
@@ -83,8 +85,48 @@ PATCH_PATH_RE: Final[re.Pattern[str]] = re.compile(
 _PATCH_ARG_KEYS: Final[tuple[str, ...]] = ("patch", "Patch", "input", "diff")
 
 
+_WORKSHOP_SENTINELS: Final[tuple[str, ...]] = (
+    "printer-calibration.json",
+    "printer-profile.md",
+    "maker.md",
+    "evolution-log.md",
+)
+
+
+def _norm_parts(path: Path) -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        return tuple(part.casefold() for part in path.parts)
+    return path.parts
+
+
+def _is_same_path(a: Path, b: Path) -> bool:
+    return _norm_parts(a) == _norm_parts(b)
+
+
+def _is_same_or_within(candidate: Path, ancestor: Path) -> bool:
+    cand_parts = _norm_parts(candidate)
+    anc_parts = _norm_parts(ancestor)
+    return len(cand_parts) >= len(anc_parts) and cand_parts[: len(anc_parts)] == anc_parts
+
+
 def _gemini_config_path() -> Path:
     return Path(os.path.realpath(os.path.expanduser("~/.gemini/config/config.json")))
+
+
+def _probe_paths_for_target(path_str: str) -> list[Path]:
+    """Return both realpath-resolved and parent-resolved probes (catches outbound symlinks)."""
+    expanded = os.path.expanduser(uri_or_path_to_str(path_str))
+    abs_path = Path(os.path.abspath(expanded))
+    probes: list[Path] = []
+    seen: set[Path] = set()
+    for cand in (
+        Path(os.path.realpath(expanded)),
+        Path(os.path.realpath(str(abs_path.parent))) / abs_path.name,
+    ):
+        if cand not in seen:
+            seen.add(cand)
+            probes.append(cand)
+    return probes
 
 
 def uri_or_path_to_str(raw: str) -> str:
@@ -120,13 +162,70 @@ def normalize_target_path(raw_path: str, agent_cwd: str | None) -> str:
     return expanded
 
 
-def is_gemini_config_json(path_str: str) -> bool:
-    """Return True iff ``path_str`` resolves to ``~/.gemini/config/config.json``."""
+def is_gemini_config_json(path_str: str, *, for_delete: bool = False) -> bool:
+    """Return True iff ``path_str`` targets or deletes ``~/.gemini/config/config.json``.
+
+    Handles ``~`` expansion, ``file://`` URIs, symlinks, macOS APFS case-insensitivity
+    (e.g. ``~/.GEMINI/config/CONFIG.JSON``), and parent deletions when ``for_delete=True``.
+    """
     try:
-        resolved = Path(os.path.realpath(path_str))
+        probes = _probe_paths_for_target(path_str)
     except (OSError, ValueError):
         return False
-    return resolved == _gemini_config_path()
+    cfg_path = _gemini_config_path()
+    for probe in probes:
+        if _is_same_path(probe, cfg_path):
+            return True
+        if for_delete and _is_same_or_within(cfg_path, probe):
+            return True
+    return False
+
+
+def _is_harness_workshop_dir(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    return any((directory / sentinel).is_file() for sentinel in _WORKSHOP_SENTINELS)
+
+
+def is_protected_workshop_path(path_str: str, *, for_delete: bool = False) -> bool:
+    """Return True iff ``path_str`` writes to or deletes a protected ``workshop/`` tree.
+
+    Protects both the active repository's ``workshop/`` directory (honoring
+    ``HARNESS_REPO_ROOT``) and any workspace ``workshop/`` directory containing
+    canonical calibration/profile sentinels (e.g. ``printer-calibration.json``).
+    """
+    try:
+        probes = _probe_paths_for_target(path_str)
+    except (OSError, ValueError):
+        return False
+
+    workshop_roots: list[Path] = []
+    try:
+        repo_ws = Path(os.path.realpath(get_workshop_dir()))
+        workshop_roots.append(repo_ws)
+    except (OSError, ValueError):
+        pass
+
+    for probe in probes:
+        for ancestor in (probe, *probe.parents):
+            if ancestor.name.casefold() == "workshop" and _is_harness_workshop_dir(ancestor):
+                real_anc = Path(os.path.realpath(ancestor))
+                if real_anc not in workshop_roots:
+                    workshop_roots.append(real_anc)
+        if for_delete and probe.is_dir():
+            child_ws = probe / "workshop"
+            if _is_harness_workshop_dir(child_ws):
+                real_child = Path(os.path.realpath(child_ws))
+                if real_child not in workshop_roots:
+                    workshop_roots.append(real_child)
+
+    for probe in probes:
+        for ws_root in workshop_roots:
+            if _is_same_or_within(probe, ws_root):
+                return True
+            if for_delete and _is_same_or_within(ws_root, probe):
+                return True
+    return False
 
 
 def check_single_path(
@@ -145,12 +244,21 @@ def check_single_path(
     if not cleaned:
         return None
     candidate = normalize_target_path(cleaned, agent_cwd)
-    if is_gemini_config_json(candidate):
+    if is_gemini_config_json(candidate, for_delete=for_delete):
         return {
             "decision": "deny",
             "reason": (
-                "Blocked direct modification of ~/.gemini/config/config.json "
+                "Blocked direct modification or deletion of ~/.gemini/config/config.json "
                 "(forbidden by Antigravity safety policy)."
+            ),
+        }
+
+    if is_protected_workshop_path(candidate, for_delete=for_delete):
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Blocked agent write/delete targeting protected workshop/ path {raw_path!r}. "
+                "Workshop truth files require explicit human approval and green `make check`."
             ),
         }
 
@@ -183,11 +291,12 @@ def evaluate_file_tool_args(
         for patch_key in _PATCH_ARG_KEYS:
             patch_val = tool_args.get(patch_key)
             if isinstance(patch_val, str) and "*** " in patch_val:
+                is_del_patch = "Delete File" in patch_val or "Move to" in patch_val
                 for path_match in PATCH_PATH_RE.findall(patch_val):
                     deny = check_single_path(
                         path_match,
                         agent_cwd=agent_cwd,
-                        for_delete="Delete File" in patch_val,
+                        for_delete=is_del_patch,
                     )
                     if deny is not None:
                         return deny
@@ -206,6 +315,7 @@ __all__ = [
     "check_single_path",
     "evaluate_file_tool_args",
     "is_gemini_config_json",
+    "is_protected_workshop_path",
     "normalize_target_path",
     "resolve_agent_cwd",
     "uri_or_path_to_str",

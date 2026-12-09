@@ -64,7 +64,7 @@ from harness.project import (
     next_iteration,
     update_project_state,
 )
-from harness.render.render_pack import _load_mesh_cad_mm, _render_bed_footprint_panel
+from harness.render.panels import render_bed_footprint_panel
 from harness.validators.slicer_qa import parse_sliced_3mf
 
 _FIXTURE_NORMAL_PLATE = (
@@ -298,12 +298,10 @@ def test_gltf_loading_xxe_hardening_tpu_filament_and_custom_flush_ratio(tmp_path
     box_gltf.export(str(gltf_path))
 
     cad_mesh = load_mesh_cad_mm(gltf_path, process=False)
-    rp_mesh = _load_mesh_cad_mm(gltf_path)
-    for m in (cad_mesh, rp_mesh):
-        extents = m.bounds[1] - m.bounds[0]
-        assert extents[0] == pytest.approx(20.0, abs=1e-2)
-        assert extents[1] == pytest.approx(30.0, abs=1e-2)
-        assert extents[2] == pytest.approx(10.0, abs=1e-2)
+    extents = cad_mesh.bounds[1] - cad_mesh.bounds[0]
+    assert extents[0] == pytest.approx(20.0, abs=1e-2)
+    assert extents[1] == pytest.approx(30.0, abs=1e-2)
+    assert extents[2] == pytest.approx(10.0, abs=1e-2)
 
     # 2. XXE DOCTYPE rejection in inject_bambu_3mf_metadata
     xxe_3mf = tmp_path / "xxe.3mf"
@@ -377,7 +375,7 @@ def test_thin_wall_overlay_and_floating_bed_parity() -> None:
     bed_green = np.array([20, 140, 102], dtype=np.uint8)
     floating_box = trimesh.creation.box(extents=[40.0, 40.0, 10.0])
     floating_box.apply_translation([0.0, 0.0, 15.0])  # Z in [10, 20]
-    img_float = _render_bed_footprint_panel(
+    img_float = render_bed_footprint_panel(
         floating_box, build_manifold_safe(floating_box), None, width=480, height=360
     )
     arr_float = np.asarray(img_float, dtype=np.uint8)
@@ -386,7 +384,7 @@ def test_thin_wall_overlay_and_floating_bed_parity() -> None:
     # Seated box at Z = [0, 10] mm MUST render green bed-contact fill (20, 140, 102)
     seated_box = trimesh.creation.box(extents=[40.0, 40.0, 10.0])
     seated_box.apply_translation([0.0, 0.0, 5.0])  # Z in [0, 10]
-    img_seated = _render_bed_footprint_panel(
+    img_seated = render_bed_footprint_panel(
         seated_box, build_manifold_safe(seated_box), None, width=480, height=360
     )
     arr_seated = np.asarray(img_seated, dtype=np.uint8)

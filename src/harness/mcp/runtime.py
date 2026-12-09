@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
@@ -203,6 +204,34 @@ def build_default_adapter() -> PrinterAdapter:
     return MockP2SAdapter()
 
 
+def staged_ams_dry_matches(
+    ticket: StagedAmsDryTicket,
+    *,
+    ams_id: int | None = None,
+    temp_c: float | None = None,
+    duration_h: float | None = None,
+) -> bool:
+    """Return True if ``ticket`` matches all supplied ``(ams_id, temp_c, duration_h)`` params."""
+    if ams_id is not None and ticket.ams_id != ams_id:
+        return False
+    if temp_c is not None and (
+        isinstance(temp_c, bool)
+        or not isinstance(temp_c, (int, float))
+        or not math.isfinite(temp_c)
+        or abs(ticket.temp_c - temp_c) > 1e-6
+    ):
+        return False
+    return not (
+        duration_h is not None
+        and (
+            isinstance(duration_h, bool)
+            or not isinstance(duration_h, (int, float))
+            or not math.isfinite(duration_h)
+            or abs(ticket.duration_h - duration_h) > 1e-6
+        )
+    )
+
+
 class HarnessFastMCP(FastMCP):
     """``FastMCP`` server owning the companion loopback asset server and printer adapter."""
 
@@ -223,39 +252,78 @@ class HarnessFastMCP(FastMCP):
         self.studio_html_path: Path | None = studio_html_path
         self.allow_missing_studio_html: bool = allow_missing_studio_html
         self._staged_ams_dry_lock = threading.Lock()
-        self._staged_ams_dry: StagedAmsDryTicket | None = None
+        self._staged_ams_dry_by_project: dict[str | None, StagedAmsDryTicket] = {}
+        self._last_staged_ams_dry_key: str | None = None
 
     @property
     def mcp_server(self) -> LowLevelMCPServer[Any, Any]:
         """Public accessor for the underlying low-level MCP server instance."""
         return self._mcp_server
 
+    def get_staged_ams_dry(self, project_id: str | None = None) -> StagedAmsDryTicket | None:
+        """Return the thread-safe staged AMS drying ticket scoped to ``project_id``."""
+        with self._staged_ams_dry_lock:
+            if project_id is not None:
+                ticket = self._staged_ams_dry_by_project.get(project_id)
+                if ticket is not None:
+                    return ticket
+                return self._staged_ams_dry_by_project.get(None)
+            ticket = self._staged_ams_dry_by_project.get(None)
+            if ticket is not None:
+                return ticket
+            return self._staged_ams_dry_by_project.get(self._last_staged_ams_dry_key)
+
+    def set_staged_ams_dry(self, ticket: StagedAmsDryTicket) -> None:
+        """Store a staged AMS drying ticket under its project scope (thread-safe)."""
+        with self._staged_ams_dry_lock:
+            self._staged_ams_dry_by_project[ticket.project_id] = ticket
+            self._last_staged_ams_dry_key = ticket.project_id
+
     @property
     def staged_ams_dry(self) -> StagedAmsDryTicket | None:
         """Thread-safe snapshot of the most recently staged AMS drying ticket."""
         with self._staged_ams_dry_lock:
-            return self._staged_ams_dry
+            return self._staged_ams_dry_by_project.get(self._last_staged_ams_dry_key)
 
     @staged_ams_dry.setter
     def staged_ams_dry(self, ticket: StagedAmsDryTicket | None) -> None:
         with self._staged_ams_dry_lock:
-            self._staged_ams_dry = ticket
+            if ticket is None:
+                self._staged_ams_dry_by_project.clear()
+                self._last_staged_ams_dry_key = None
+            else:
+                self._staged_ams_dry_by_project[ticket.project_id] = ticket
+                self._last_staged_ams_dry_key = ticket.project_id
 
     def update_staged_ams_dry_status(
         self,
         new_status: Literal["started", "blocked"],
         *,
         human_pla_removed_confirmed: bool,
-    ) -> None:
-        """Atomically update the in-memory staged AMS drying ticket under lock."""
+        project_id: str | None = None,
+        ams_id: int | None = None,
+        temp_c: float | None = None,
+        duration_h: float | None = None,
+    ) -> bool:
+        """Atomically update a matching project-scoped in-memory staged AMS dry ticket."""
         with self._staged_ams_dry_lock:
-            if self._staged_ams_dry is not None:
-                self._staged_ams_dry = self._staged_ams_dry.model_copy(
-                    update={
-                        "status": new_status,
-                        "human_pla_removed_confirmed": human_pla_removed_confirmed,
-                    }
-                )
+            existing = self._staged_ams_dry_by_project.get(project_id)
+            if existing is None:
+                return False
+            if not staged_ams_dry_matches(
+                existing,
+                ams_id=ams_id,
+                temp_c=temp_c,
+                duration_h=duration_h,
+            ):
+                return False
+            self._staged_ams_dry_by_project[project_id] = existing.model_copy(
+                update={
+                    "status": new_status,
+                    "human_pla_removed_confirmed": human_pla_removed_confirmed,
+                }
+            )
+            return True
 
     def resolve_studio_html_path(self) -> Path:
         """Resolve 3D Studio HTML path (explicit -> ``HARNESS_STUDIO_HTML`` -> ``studio/dist``)."""
@@ -271,13 +339,14 @@ class HarnessFastMCP(FastMCP):
     ) -> dict[str, Any]:
         """Build the canonical ``StudioStatePayload`` using live adapter telemetry."""
         origin = asset_base_url if asset_base_url is not None else self.asset_server.base_url
+        clean_pid = project_id.strip() if project_id is not None and project_id.strip() else None
         return build_studio_state_payload(
             self.repo_root,
             origin,
             project_id=project_id,
             iteration=iteration,
             telemetry=self.adapter.get_telemetry(),
-            staged_ams_dry=self.staged_ams_dry,
+            staged_ams_dry=self.get_staged_ams_dry(clean_pid),
         )
 
     def close(self) -> None:
@@ -339,8 +408,6 @@ def register_studio_resource(server: HarnessFastMCP, asset_origin: str) -> None:
         return read_studio_html_bundle(server)
 
 
-_build_default_adapter = build_default_adapter
-
 __all__ = [
     "APP_ONLY_META",
     "APP_ONLY_TOOL_NAMES",
@@ -350,12 +417,12 @@ __all__ = [
     "MODEL_VISIBLE_TOOL_NAMES",
     "STUDIO_PANE_META",
     "HarnessFastMCP",
-    "_build_default_adapter",
     "build_default_adapter",
     "error_result",
     "read_studio_html_bundle",
     "register_studio_resource",
     "resolve_active_or_explicit_iteration",
+    "staged_ams_dry_matches",
     "tool_result",
     "update_iteration_ref",
 ]

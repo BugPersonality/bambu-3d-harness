@@ -49,6 +49,7 @@ from harness.topopt.spec import (
     FixedRegion,
     LoadCase,
     MeshRegion,
+    PostprocessOptions,
     RegionSpec,
     TopOptDependencyError,
     TopOptSpec,
@@ -314,6 +315,152 @@ def _upsample_bool_mask(mask: np.ndarray, up_factor: int) -> np.ndarray:
     )
 
 
+def _rasterize_keep_in_meshes_to_grid(
+    keep_in_meshes: Sequence[trimesh.Trimesh | manifold3d.Manifold],
+    *,
+    origin_mm: np.ndarray,
+    pitch_mm: np.ndarray,
+    shape: tuple[int, int, int],
+) -> np.ndarray:
+    """Rasterize CAD ``keep_in_meshes`` into an exact boolean mask on the upsampled grid."""
+    nx, ny, nz = shape
+    dx, dy, dz = float(pitch_mm[0]), float(pitch_mm[1]), float(pitch_mm[2])
+    ox, oy, oz = float(origin_mm[0]), float(origin_mm[1]), float(origin_mm[2])
+    xs = ox + (np.arange(nx, dtype=np.float64) + 0.5) * dx
+    ys = oy + (np.arange(ny, dtype=np.float64) + 0.5) * dy
+    zs = oz + (np.arange(nz, dtype=np.float64) + 0.5) * dz
+
+    cad_mask = np.zeros(shape, dtype=bool)
+    for item in keep_in_meshes:
+        mf = _to_manifold(item)
+        bb = mf.bounding_box()
+        x_lo, y_lo, z_lo = float(bb[0]), float(bb[1]), float(bb[2])
+        x_hi, y_hi, z_hi = float(bb[3]), float(bb[4]), float(bb[5])
+        if z_hi <= z_lo + 1e-9:
+            continue
+
+        i_idx = np.flatnonzero((xs >= x_lo - 1e-6) & (xs <= x_hi + 1e-6))
+        j_idx = np.flatnonzero((ys >= y_lo - 1e-6) & (ys <= y_hi + 1e-6))
+        k_idx = np.flatnonzero((zs >= z_lo - 1e-6) & (zs <= z_hi + 1e-6))
+        if len(k_idx) == 0:
+            z_mid = 0.5 * (z_lo + z_hi)
+            nearest_k = int(np.argmin(np.abs(zs - z_mid)))
+            if abs(float(zs[nearest_k]) - z_mid) <= 0.5 * dz + 1e-6:
+                k_idx = np.array([nearest_k], dtype=np.intp)
+        if len(i_idx) == 0 or len(j_idx) == 0 or len(k_idx) == 0:
+            continue
+
+        i0, i1 = int(i_idx[0]), int(i_idx[-1]) + 1
+        j0, j1 = int(j_idx[0]), int(j_idx[-1]) + 1
+        gx2, gy2 = np.meshgrid(xs[i0:i1], ys[j0:j1], indexing="ij")
+        gx_flat = gx2.ravel()
+        gy_flat = gy2.ravel()
+
+        z_eps = min(1e-4, 0.25 * (z_hi - z_lo))
+        for k_raw in k_idx:
+            iz = int(k_raw)
+            zc = min(max(float(zs[iz]), z_lo + z_eps), z_hi - z_eps)
+            poly = cross_section_to_shapely(mf.slice(zc), simplify_tol=0.005)
+            if poly.is_empty:
+                continue
+            poly_buf = poly.buffer(1e-4)
+            if poly_buf.is_empty:
+                continue
+            inside = shapely.contains_xy(poly_buf, gx_flat, gy_flat).reshape(i1 - i0, j1 - j0)
+            cad_mask[i0:i1, j0:j1, iz] |= inside
+
+    return cad_mask
+
+
+def apply_sdf_interface_collar(
+    conditioned: np.ndarray,
+    *,
+    pitch_mm: tuple[float, float, float] | np.ndarray,
+    iso_level: float,
+    smooth_interface_transition_mm: float,
+    cad_mask: np.ndarray,
+    void_mask: np.ndarray | None = None,
+    raw_field: np.ndarray | None = None,
+) -> np.ndarray:
+    """Blend organic density field into CAD keep-in mounts with a polynomial ``smin`` SDF collar.
+
+    Computes physical-mm signed distance fields ``d_org`` (strictly from organic-only voxels
+    outside ``cad_mask``, using unblurred ``raw_field`` when supplied so Gaussian bleed inside
+    CAD bores cannot masquerade as organic material) and ``d_cad`` via Euclidean distance
+    transforms, applies Inigo Quilez's C¹ quadratic polynomial smooth-minimum union with radius
+    ``k = smooth_interface_transition_mm`` strictly in the concave junction collar
+    (``|d_cad - d_org| < k``), and maps back to ``[0, 1]`` preserving exact ``iso_level`` zero
+    crossing while honoring ``void_mask`` keep-out cavities.
+    """
+    k = float(smooth_interface_transition_mm)
+    if k <= 1e-6 or not np.any(cad_mask):
+        return conditioned
+
+    org_src = conditioned if raw_field is None else raw_field
+    org_inside = org_src >= float(iso_level)
+    org_only = org_inside & (~cad_mask)
+    if not np.any(org_only):
+        return conditioned
+
+    pitch_arr = np.asarray(pitch_mm, dtype=np.float64)
+    sampling = (float(pitch_arr[0]), float(pitch_arr[1]), float(pitch_arr[2]))
+    h_char = float(np.cbrt(sampling[0] * sampling[1] * sampling[2]))
+    half_h = 0.5 * h_char
+
+    d_cad_out = np.asarray(
+        ndi.distance_transform_edt(~cad_mask, sampling=sampling), dtype=np.float64
+    )
+    d_cad_in = np.asarray(
+        ndi.distance_transform_edt(cad_mask, sampling=sampling), dtype=np.float64
+    )
+    d_cad = np.where(cad_mask, -(d_cad_in - half_h), d_cad_out - half_h)
+
+    # Reject coarse-grid staircase fringes clinging to curved CAD mount walls/bores while
+    # keeping genuine protruding organic struts intact all the way to the CAD interface.
+    fringe_tol = max(2.2 * h_char, 1.5)
+    org_seed = org_only & (d_cad_out > fringe_tol)
+    if not np.any(org_seed):
+        return conditioned
+    d_to_seed = np.asarray(
+        ndi.distance_transform_edt(~org_seed, sampling=sampling), dtype=np.float64
+    )
+    org_clean = org_only & (d_to_seed <= fringe_tol + 0.75 * h_char)
+    if not np.any(org_clean):
+        return conditioned
+
+    d_org_out = np.asarray(
+        ndi.distance_transform_edt(~org_clean, sampling=sampling), dtype=np.float64
+    )
+    d_org_in = np.asarray(
+        ndi.distance_transform_edt(org_clean, sampling=sampling), dtype=np.float64
+    )
+    d_org = np.where(org_clean, -(d_org_in - half_h), d_org_out - half_h)
+
+    # Quadratic polynomial smooth-minimum union between organic-only field and CAD keep-in mount:
+    # identical to min(d_org, d_cad) wherever |d_cad - d_org| >= k (zero bloat on exposed CAD faces)
+    h_blend = np.clip(0.5 + 0.5 * (d_cad - d_org) / k, 0.0, 1.0)
+    d_smin = d_cad * (1.0 - h_blend) + d_org * h_blend - k * h_blend * (1.0 - h_blend)
+    collar_gain = np.minimum(d_org, d_cad) - d_smin
+
+    # Map smooth-minimum SDF back to [0, 1] with exact d_smin == 0 -> iso_level
+    sigma_w = max(0.75 * h_char, 0.25)
+    t = -np.tanh(d_smin / sigma_w)
+    iso = float(iso_level)
+    collar_density = np.where(
+        t >= 0.0,
+        iso + (1.0 - iso) * t,
+        iso * (1.0 + t),
+    )
+
+    # Apply collar strictly inside the smooth-min transition zone (zero global bloat)
+    collar_active = collar_gain > 1e-6
+    out = np.where(collar_active, np.maximum(conditioned, collar_density), conditioned)
+    out = np.clip(out, 0.0, 1.0)
+    if void_mask is not None:
+        out[void_mask] = 0.0
+    return out
+
+
 def _component_touches_region(
     comp: trimesh.Trimesh,
     region: RegionSpec,
@@ -369,6 +516,8 @@ def extract_isosurface_mesh(
     fixed_regions: Sequence[FixedRegion | RegionSpec] | None = None,
     load_cases: Sequence[LoadCase | RegionSpec] | None = None,
     base_trim_mm: float = 0.0,
+    keep_in_meshes: Sequence[trimesh.Trimesh | manifold3d.Manifold] = (),
+    smooth_interface_transition_mm: float = 0.0,
     diagnostics: dict[str, Any] | None = None,
 ) -> trimesh.Trimesh:
     """Extract watertight outward-wound Z-up mm isosurface from conditioned density field ``xi``.
@@ -437,6 +586,32 @@ def extract_isosurface_mesh(
         if void_up is not None:
             conditioned[void_up] = 0.0
 
+    # Optional polynomial smooth-min SDF root fillet collar into CAD keep_in mounts
+    pitch_up = np.array([grid.dx_mm, grid.dy_mm, grid.dz_mm], dtype=np.float64) / float(up_factor)
+    origin = np.array(grid.origin_mm, dtype=np.float64)
+    collar_mm = float(smooth_interface_transition_mm)
+    if collar_mm > 1e-6:
+        cad_mask: np.ndarray | None = None
+        if keep_in_meshes:
+            cad_mask = _rasterize_keep_in_meshes_to_grid(
+                keep_in_meshes,
+                origin_mm=origin,
+                pitch_mm=pitch_up,
+                shape=(conditioned.shape[0], conditioned.shape[1], conditioned.shape[2]),
+            )
+        elif solid_up is not None:
+            cad_mask = solid_up
+        if cad_mask is not None and np.any(cad_mask):
+            conditioned = apply_sdf_interface_collar(
+                conditioned,
+                pitch_mm=pitch_up,
+                iso_level=float(iso_level),
+                smooth_interface_transition_mm=collar_mm,
+                cad_mask=cad_mask,
+                void_mask=void_up,
+                raw_field=xi_up_raw,
+            )
+
     if reproject_overhang and grid.overhang_filter:
         from harness.topopt.solver import langelaar_overhang_forward
 
@@ -472,12 +647,10 @@ def extract_isosurface_mesh(
         )
 
     # Exact coordinate map: transverse 0.5 -> origin; build-axis 0.5+rep_pad -> origin
-    pitch_up = np.array([grid.dx_mm, grid.dy_mm, grid.dz_mm], dtype=np.float64) / float(up_factor)
     offsets = np.array(
         [0.5 + rep_pad if ax == build_axis else 0.5 for ax in range(3)],
         dtype=np.float64,
     )
-    origin = np.array(grid.origin_mm, dtype=np.float64)
     verts_mm = (np.asarray(raw_verts, dtype=np.float64) - offsets) * pitch_up + origin
     faces = np.asarray(raw_faces, dtype=np.int64)
 
@@ -814,6 +987,8 @@ def postprocess_topopt_result(
     void_mask: np.ndarray | None = None,
     solid_mask: np.ndarray | None = None,
     base_trim_mm: float | None = None,
+    smooth_interface_transition_mm: float | None = None,
+    options: PostprocessOptions | None = None,
 ) -> PostprocessResult:
     """Convert density field ``xi`` to watertight ``topopt_organic.stl`` (and optional 3MF/GLB).
 
@@ -827,21 +1002,42 @@ def postprocess_topopt_result(
     resolved_void, resolved_solid = _rasterize_spec_masks_if_needed(
         spec, grid, void_mask, solid_mask
     )
-    eff_base_trim = float(spec.base_trim_mm if base_trim_mm is None else base_trim_mm)
+    eff_iso_level = float(options.iso_level if options is not None else spec.iso_level)
+    eff_base_trim = float(
+        base_trim_mm
+        if base_trim_mm is not None
+        else (options.base_trim_mm if options is not None else spec.base_trim_mm)
+    )
+    eff_taubin_iters = (
+        int(options.taubin_iterations) if options is not None else int(spec.taubin_iterations)
+    )
+    eff_smooth_collar = float(
+        smooth_interface_transition_mm
+        if smooth_interface_transition_mm is not None
+        else (
+            options.smooth_interface_transition_mm
+            if options is not None
+            else spec.smooth_interface_transition_mm
+        )
+    )
     iso_diag: dict[str, Any] = {}
 
     raw_iso = extract_isosurface_mesh(
         xi,
         grid,
-        iso_level=spec.iso_level,
+        iso_level=eff_iso_level,
         void_mask=resolved_void,
         solid_mask=resolved_solid,
         fixed_regions=spec.fixed_regions,
         load_cases=spec.load_cases,
         base_trim_mm=eff_base_trim,
+        keep_in_meshes=keep_in_meshes,
+        smooth_interface_transition_mm=eff_smooth_collar,
         diagnostics=iso_diag,
     )
-    smoothed = taubin_smooth_pinned(raw_iso, spec=spec, grid=grid)
+    smoothed = taubin_smooth_pinned(
+        raw_iso, spec=spec, grid=grid, iterations=eff_taubin_iters
+    )
 
     _repaired_tm, organic_mf, is_wt, is_mf, repairs = build_manifold_with_repair(smoothed)
     if organic_mf is None or not is_mf:
@@ -947,6 +1143,7 @@ __all__ = [
     "DEFAULT_UPSAMPLE_FACTOR",
     "TOPOPT_ORGANIC_STL",
     "PostprocessResult",
+    "apply_sdf_interface_collar",
     "boolean_merge_with_interfaces",
     "compute_mesh_overhang_metrics",
     "extract_isosurface_mesh",

@@ -28,6 +28,7 @@ import scipy.sparse as sp
 from scipy.sparse.linalg import cg as scipy_cg
 from scipy.spatial import cKDTree
 
+from harness.cad_lib.mechanics import get_material_mechanics
 from harness.contracts import CalibrationProfile, Vec3
 from harness.topopt.spec import (
     _RBM_MODE_NAMES,
@@ -205,6 +206,196 @@ def hex8_element_stiffness(
 
     ke = 0.5 * (ke + ke.T)
     return ke
+
+
+def hex8_center_b_matrix(dx: float, dy: float, dz: float) -> np.ndarray:
+    """Return exact ``(6, 24)`` H8 strain-displacement matrix ``B`` at element center ``(0,0,0)``.
+
+    Voigt strain ordering matches :func:`orthotropic_constitutive_matrix`:
+    ``[eps_xx, eps_yy, eps_zz, gamma_yz, gamma_xz, gamma_xy]``.
+    """
+    b_mat = np.zeros((6, 24), dtype=np.float64)
+    inv_jx = 2.0 / float(dx)
+    inv_jy = 2.0 / float(dy)
+    inv_jz = 2.0 / float(dz)
+
+    for a, (xa, ya, za) in enumerate(_H8_NAT_COORDS):
+        dn_dx = 0.125 * xa * inv_jx
+        dn_dy = 0.125 * ya * inv_jy
+        dn_dz = 0.125 * za * inv_jz
+
+        col = 3 * a
+        b_mat[0, col] = dn_dx
+        b_mat[1, col + 1] = dn_dy
+        b_mat[2, col + 2] = dn_dz
+        b_mat[3, col + 1] = dn_dz
+        b_mat[3, col + 2] = dn_dy
+        b_mat[4, col] = dn_dz
+        b_mat[4, col + 2] = dn_dx
+        b_mat[5, col] = dn_dy
+        b_mat[5, col + 1] = dn_dx
+
+    return b_mat
+
+
+def hex8_gauss_b_matrices(dx: float, dy: float, dz: float) -> np.ndarray:
+    """Return ``(8, 6, 24)`` H8 strain-displacement matrices ``B`` at all 2x2x2 Gauss points."""
+    b_all = np.zeros((8, 6, 24), dtype=np.float64)
+    inv_jx = 2.0 / float(dx)
+    inv_jy = 2.0 / float(dy)
+    inv_jz = 2.0 / float(dz)
+
+    gp_idx = 0
+    for xi in _GAUSS_PTS:
+        for eta in _GAUSS_PTS:
+            for zeta in _GAUSS_PTS:
+                b_mat = b_all[gp_idx]
+                for a, (xa, ya, za) in enumerate(_H8_NAT_COORDS):
+                    dn_dx = 0.125 * xa * (1.0 + ya * eta) * (1.0 + za * zeta) * inv_jx
+                    dn_dy = 0.125 * ya * (1.0 + xa * xi) * (1.0 + za * zeta) * inv_jy
+                    dn_dz = 0.125 * za * (1.0 + xa * xi) * (1.0 + ya * eta) * inv_jz
+
+                    col = 3 * a
+                    b_mat[0, col] = dn_dx
+                    b_mat[1, col + 1] = dn_dy
+                    b_mat[2, col + 2] = dn_dz
+                    b_mat[3, col + 1] = dn_dz
+                    b_mat[3, col + 2] = dn_dy
+                    b_mat[4, col] = dn_dz
+                    b_mat[4, col + 2] = dn_dx
+                    b_mat[5, col] = dn_dy
+                    b_mat[5, col + 1] = dn_dx
+                gp_idx += 1
+
+    return b_all
+
+
+FAILURE_MODE_NAMES: Final[tuple[str, ...]] = (
+    "z_interlayer_tension",
+    "xy_inplane",
+    "interlayer_shear",
+    "z_compression",
+)
+MAX_REPORTED_FOS: Final[float] = 999.9
+
+
+@dataclass(frozen=True)
+class ElementStressSummary:
+    """Vectorized per-active-element Cauchy stress & orthotropic FoS evaluation."""
+
+    sigma_voigt_mpa: np.ndarray  # (n_active_elem, 6) [xx, yy, zz, yz, xz, xy]
+    sigma_build_tension_mpa: np.ndarray  # (n_active_elem,) >= 0
+    sigma_inplane_mpa: np.ndarray  # (n_active_elem,) >= 0
+    tau_interlayer_mpa: np.ndarray  # (n_active_elem,) >= 0
+    von_mises_mpa: np.ndarray  # (n_active_elem,) >= 0
+    utilization: np.ndarray  # (n_active_elem,) >= 0
+    fos: np.ndarray  # (n_active_elem,) in (0, MAX_REPORTED_FOS]
+    failure_mode_idx: np.ndarray  # (n_active_elem,) int8 indexing FAILURE_MODE_NAMES
+
+
+def evaluate_orthotropic_element_stress(
+    u_active: np.ndarray,
+    assembler: PreindexedBSRAssembler,
+    c_mat: np.ndarray,
+    *,
+    build_direction: BuildDirection = "+Z",
+    sigma_xy_allow_mpa: float,
+    sigma_z_allow_mpa: float,
+    tau_xz_allow_mpa: float,
+    stress_scale_active: np.ndarray | None = None,
+    b_center: np.ndarray | None = None,
+) -> ElementStressSummary:
+    """Compute element-center Cauchy stresses and orthotropic FDM safety factors.
+
+    Aligns interlayer tension (``sigma_z_allow_mpa``), in-plane equivalent stress
+    (``sigma_xy_allow_mpa``), and interlayer shear (``tau_xz_allow_mpa``) strictly with
+    ``build_direction``.
+    """
+    u_arr = np.asarray(u_active, dtype=np.float64).ravel()
+    if assembler._has_inactive and len(u_arr) == assembler.n_dofs:
+        u_act = u_arr[assembler.active_dof_ids]
+    else:
+        u_act = u_arr
+
+    b_mat = (
+        b_center
+        if b_center is not None
+        else hex8_center_b_matrix(assembler.grid.dx_mm, assembler.grid.dy_mm, assembler.grid.dz_mm)
+    )
+    db = np.asarray(c_mat, dtype=np.float64) @ b_mat  # (6, 24)
+    ue = u_act[assembler.active_elem_dofs]  # (n_active_elem, 24)
+    sigma = ue @ db.T  # (n_active_elem, 6) in MPa
+
+    if stress_scale_active is not None:
+        scale = np.asarray(stress_scale_active, dtype=np.float64).ravel()
+        if len(scale) == assembler.n_elem and assembler._has_inactive:
+            scale = scale[assembler.active_elem_indices]
+        sigma = sigma * scale[:, None]
+
+    build_axis = build_direction[1]
+    if build_axis == "Z":
+        s_build = sigma[:, 2]
+        s_p1, s_p2, t_ip = sigma[:, 0], sigma[:, 1], sigma[:, 5]
+        t_il1, t_il2 = sigma[:, 4], sigma[:, 3]
+    elif build_axis == "X":
+        s_build = sigma[:, 0]
+        s_p1, s_p2, t_ip = sigma[:, 1], sigma[:, 2], sigma[:, 3]
+        t_il1, t_il2 = sigma[:, 4], sigma[:, 5]
+    else:
+        s_build = sigma[:, 1]
+        s_p1, s_p2, t_ip = sigma[:, 0], sigma[:, 2], sigma[:, 4]
+        t_il1, t_il2 = sigma[:, 3], sigma[:, 5]
+
+    s_build_tens = np.maximum(0.0, s_build)
+    s_build_comp = np.maximum(0.0, -s_build)
+    s_inplane = np.sqrt(
+        np.maximum(0.0, s_p1 * s_p1 - s_p1 * s_p2 + s_p2 * s_p2 + 3.0 * t_ip * t_ip)
+    )
+    t_interlayer = np.sqrt(t_il1 * t_il1 + t_il2 * t_il2)
+
+    s_vm = np.sqrt(
+        np.maximum(
+            0.0,
+            0.5
+            * (
+                (sigma[:, 0] - sigma[:, 1]) ** 2
+                + (sigma[:, 1] - sigma[:, 2]) ** 2
+                + (sigma[:, 2] - sigma[:, 0]) ** 2
+            )
+            + 3.0 * (sigma[:, 3] ** 2 + sigma[:, 4] ** 2 + sigma[:, 5] ** 2),
+        )
+    )
+
+    allow_z = max(float(sigma_z_allow_mpa), 1e-9)
+    allow_xy = max(float(sigma_xy_allow_mpa), 1e-9)
+    allow_tau = max(float(tau_xz_allow_mpa), 1e-9)
+
+    u_stack = np.vstack(
+        [
+            s_build_tens / allow_z,
+            s_inplane / allow_xy,
+            t_interlayer / allow_tau,
+            s_build_comp / allow_xy,
+        ]
+    )  # (4, n_active_elem)
+    mode_idx = np.argmax(u_stack, axis=0).astype(np.int8)
+    util = np.max(u_stack, axis=0)
+    fos = np.where(
+        util > 1.0 / MAX_REPORTED_FOS,
+        1.0 / np.maximum(util, 1e-12),
+        MAX_REPORTED_FOS,
+    )
+
+    return ElementStressSummary(
+        sigma_voigt_mpa=sigma,
+        sigma_build_tension_mpa=s_build_tens,
+        sigma_inplane_mpa=s_inplane,
+        tau_interlayer_mpa=t_interlayer,
+        von_mises_mpa=s_vm,
+        utilization=util,
+        fos=fos,
+        failure_mode_idx=mode_idx,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1414,6 +1605,116 @@ def _build_parity_fem_groups(
     return groups
 
 
+def _backfill_topopt_stress_and_displacement(
+    *,
+    spec: TopOptSpec,
+    fem_groups: list[_ParityFemGroup],
+    c_mat: np.ndarray,
+    xi_solved_sub: np.ndarray,
+    e_scale_solved_sub: np.ndarray,
+    reduce_x: bool,
+    reduce_y: bool,
+    profile: CalibrationProfile | None,
+) -> tuple[float | None, float | None, float | None]:
+    """Compute ``(min_fos, max_displacement_mm, max_sigma_z_mpa)`` from converged ``u``."""
+    if not fem_groups:
+        return (None, None, None)
+
+    assembler = fem_groups[0].assembler
+    mech = get_material_mechanics(spec.material_id, profile=profile)
+    b_center = hex8_center_b_matrix(
+        assembler.grid.dx_mm, assembler.grid.dy_mm, assembler.grid.dz_mm
+    )
+
+    xi_act = (
+        xi_solved_sub[assembler.active_elem_indices]
+        if assembler._has_inactive
+        else xi_solved_sub
+    )
+    e_scale_act = (
+        e_scale_solved_sub[assembler.active_elem_indices]
+        if assembler._has_inactive
+        else e_scale_solved_sub
+    )
+    solid_eval = xi_act >= float(spec.iso_level)
+    if not np.any(solid_eval):
+        peak_xi = float(np.max(xi_act)) if len(xi_act) > 0 else 0.0
+        solid_eval = xi_act >= max(0.1, 0.5 * peak_xi)
+    if not np.any(solid_eval):
+        return (None, None, None)
+
+    solid_nodes = np.zeros(assembler.n_active_nodes, dtype=bool)
+    solid_nodes[assembler.active_elem_nodes[solid_eval]] = True
+
+    u_cases: list[np.ndarray] = []
+    if not reduce_x and not reduce_y:
+        grp = fem_groups[0]
+        primary_indices = [i for i, ch in enumerate(grp.channels) if not ch.is_perturbation]
+        if not primary_indices:
+            primary_indices = list(range(len(grp.channels)))
+        for idx in primary_indices:
+            u_cases.append(grp.u_prev[idx])
+    else:
+        by_base: dict[str, list[tuple[tuple[int, int], np.ndarray]]] = {}
+        for grp in fem_groups:
+            for ch_idx, ch in enumerate(grp.channels):
+                if ch.is_perturbation:
+                    continue
+                base_name = ch.name.rsplit("__p", 1)[0]
+                by_base.setdefault(base_name, []).append((grp.parity, grp.u_prev[ch_idx]))
+        if not by_base:
+            for grp in fem_groups:
+                for ch_idx, ch in enumerate(grp.channels):
+                    base_name = ch.name.rsplit("__p", 1)[0]
+                    by_base.setdefault(base_name, []).append((grp.parity, grp.u_prev[ch_idx]))
+
+        for items in by_base.values():
+            has_odd_x = any(p[0] == -1 for p, _ in items)
+            has_odd_y = any(p[1] == -1 for p, _ in items)
+            sx_opts = (1.0, -1.0) if (reduce_x and has_odd_x) else (1.0,)
+            sy_opts = (1.0, -1.0) if (reduce_y and has_odd_y) else (1.0,)
+            for sx in sx_opts:
+                for sy in sy_opts:
+                    u_comb = np.zeros(assembler.n_active_dofs, dtype=np.float64)
+                    for (px, py), u_vec in items:
+                        sign = (sx if px == -1 else 1.0) * (sy if py == -1 else 1.0)
+                        u_comb += sign * u_vec
+                    u_cases.append(u_comb)
+
+    if not u_cases:
+        return (None, None, None)
+
+    best_min_fos = MAX_REPORTED_FOS
+    best_max_disp = 0.0
+    best_max_sigma_z = 0.0
+    for u_vec in u_cases:
+        u_nodes = u_vec.reshape(assembler.n_active_nodes, 3)
+        if np.any(solid_nodes):
+            disp_mag = np.linalg.norm(u_nodes[solid_nodes], axis=1)
+            best_max_disp = max(best_max_disp, float(np.max(disp_mag)))
+        st = evaluate_orthotropic_element_stress(
+            u_vec,
+            assembler,
+            c_mat,
+            build_direction=spec.build_direction,
+            sigma_xy_allow_mpa=mech.sigma_xy_allow_mpa,
+            sigma_z_allow_mpa=mech.sigma_z_allow_mpa,
+            tau_xz_allow_mpa=mech.tau_xz_allow_mpa,
+            stress_scale_active=e_scale_act,
+            b_center=b_center,
+        )
+        best_min_fos = min(best_min_fos, float(np.min(st.fos[solid_eval])))
+        best_max_sigma_z = max(
+            best_max_sigma_z, float(np.max(st.sigma_build_tension_mpa[solid_eval]))
+        )
+
+    return (
+        round(float(best_min_fos), 4),
+        round(float(best_max_disp), 6),
+        round(float(best_max_sigma_z), 4),
+    )
+
+
 def solve_topology_optimization(
     spec: TopOptSpec,
     *,
@@ -1668,6 +1969,8 @@ def solve_topology_optimization(
     void_active_mask = ~void_mask_flat
 
     xi = np.zeros(n_elem, dtype=np.float64)
+    last_xi_clamped = np.zeros(n_elem, dtype=np.float64)
+    last_e_scale = np.ones(n_elem, dtype=np.float64)
     final_compliance = 0.0
 
     def _run_pcg(
@@ -1720,6 +2023,8 @@ def solve_topology_optimization(
         xi, dxi_hat, l_cache = _eval_physical_density(rho, beta)
         xi_clamped = np.clip(xi, 0.0, 1.0)
         e_scale = SIMP_E_MIN + e_contrast * (xi_clamped**p_exp)
+        last_xi_clamped = xi_clamped
+        last_e_scale = e_scale
 
         # Decide whether to build/rebuild SA-AMG hierarchy across active parity groups.
         # Under adaptive default reuse (interval <= 2), also rebuild immediately while the
@@ -1998,6 +2303,18 @@ def solve_topology_optimization(
         xi_final_clamped.reshape(sub_shape), reduce_x=reduce_x, reduce_y=reduce_y
     )
 
+    # Backfill min_fos, max_displacement_mm, max_sigma_z_mpa from final u (zero extra solves)
+    min_fos_val, max_disp_val, max_sig_z_val = _backfill_topopt_stress_and_displacement(
+        spec=spec,
+        fem_groups=fem_groups,
+        c_mat=c_mat,
+        xi_solved_sub=last_xi_clamped,
+        e_scale_solved_sub=last_e_scale,
+        reduce_x=reduce_x,
+        reduce_y=reduce_y,
+        profile=profile,
+    )
+
     elapsed_solve = time.perf_counter() - t_start
     init_c = initial_compliance if initial_compliance is not None else final_compliance
     comp_ratio = final_compliance / max(init_c, 1e-12)
@@ -2022,6 +2339,9 @@ def solve_topology_optimization(
         free_design_fraction=round(free_vf, 6),
         stopped_early_wall_budget=stopped_early_wall_budget,
         fgmres_fallbacks=fgmres_fallbacks,
+        min_fos=min_fos_val,
+        max_displacement_mm=max_disp_val,
+        max_sigma_z_mpa=max_sig_z_val,
     )
 
     return SolverOutput(
@@ -2042,19 +2362,25 @@ def solve_topology_optimization(
 
 
 __all__ = [
+    "FAILURE_MODE_NAMES",
     "LANGELAAR_EPS",
     "LANGELAAR_NS",
     "LANGELAAR_P",
     "LANGELAAR_Q",
     "LANGELAAR_XI0",
+    "MAX_REPORTED_FOS",
     "SIMP_E_MIN",
+    "ElementStressSummary",
     "LangelaarCache",
     "PreindexedBSRAssembler",
     "SolverOutput",
     "build_cone_filter",
     "build_rigid_body_modes",
+    "evaluate_orthotropic_element_stress",
     "heaviside_project",
+    "hex8_center_b_matrix",
     "hex8_element_stiffness",
+    "hex8_gauss_b_matrices",
     "langelaar_overhang_adjoint",
     "langelaar_overhang_forward",
     "orthotropic_constitutive_matrix",

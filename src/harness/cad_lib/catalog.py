@@ -8,7 +8,7 @@ Strict import invariant:
 Extensibility:
 - Built-in entries cover all current ``cad_lib`` modules (``fasteners``, ``hinges``,
   ``brackets``, ``joints``, ``inserts``, ``magnets``, ``closures``, ``mounts``,
-  ``coupons``, ``plate``, ``profiles``).
+  ``coupons``, ``plate``, ``profiles``, ``mechanics``, ``rails``, ``gears``).
 - Future modules (e.g. ``mechanics``, ``rails``, ``gears``) can register specs via
   :func:`register_component` without altering catalog search internals.
 """
@@ -2743,6 +2743,874 @@ _BUILTIN_SPECS: Final[tuple[LibraryComponentSpec, ...]] = (
             "assert res.ok, res.summary\n"
             "result = bd.Box(12.0, 6.0, 0.6, align=(bd.Align.CENTER, bd.Align.CENTER, "
             "bd.Align.MIN))"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # joints — lever play & tolerance stackup helper
+    # ------------------------------------------------------------------
+    LibraryComponentSpec(
+        name="compute_lever_play",
+        module="harness.cad_lib.joints",
+        category="joints",
+        kind="helper",
+        summary_en=(
+            "Compute pivot angular play, radial/axial clearance stackup, and tip wobble "
+            "at a lever tip using the exact pin-bore cocking equation and P2S tolerances."
+        ),
+        summary_ru=(
+            "Рассчитывает угловой люфт шарнира, суммарный радиально-осевой зазор и "
+            "биение конца рычага по точной модели перекоса оси в отверстии под допуски P2S."
+        ),
+        signature=(
+            "compute_lever_play(pin_diameter_mm, engagement_length_mm, lever_length_mm, *, "
+            "bore_diameter_mm=None, axial_clearance_mm=None, manufacturing_tolerance_mm=0.0, "
+            "material='pla_basic', fit='sliding', max_tip_wobble_mm=1.5, profile=None) "
+            "-> LeverPlayResult"
+        ),
+        parameters=(
+            _p("pin_diameter_mm", "float", None, "Nominal pivot pin diameter (mm)."),
+            _p("engagement_length_mm", "float", None, "Bearing boss engagement length (mm)."),
+            _p("lever_length_mm", "float", None, "Distance from pivot axis to lever tip (mm)."),
+            _p("bore_diameter_mm", "float | None", "None", "Explicit bore diameter override (mm)."),
+            _p("axial_clearance_mm", "float | None", "None", "Axial end-float override (mm)."),
+            _p("manufacturing_tolerance_mm", "float", "0.0", "Extra printer wear/stackup (mm)."),
+            _p("fit", "FitClass | str", "'sliding'", "P2S calibration fit class."),
+            _p("max_tip_wobble_mm", "float", "1.5", "Target tip wobble budget (mm)."),
+        ),
+        tags_en=(
+            "lever play",
+            "tip wobble",
+            "pivot wobble",
+            "angular play",
+            "hinge slop",
+            "tolerance stackup",
+            "cocking",
+            "pin bore",
+        ),
+        tags_ru=(
+            "люфт рычага",
+            "люфт шарнира",
+            "угловой люфт",
+            "биение рычага",
+            "расчет люфта",
+            "перекос оси",
+            "допуски",
+            "шарнир",
+        ),
+        dfam_notes=(
+            (
+                "Long levers amplify pin-bore clearance; lengthen engagement_length_mm or add "
+                "a clevis."
+            ),
+            (
+                "Pulls calibrated per-side clearances automatically from "
+                "workshop/printer-calibration.json."
+            ),
+        ),
+        calibration_rules=(
+            "[CAL-04] Uses calibrated press/snug/sliding clearances from printer-calibration.json.",
+        ),
+        usage_snippet=(
+            "from library import compute_lever_play\n"
+            "play = compute_lever_play(4.0, 14.0, 45.0, fit='snug', max_tip_wobble_mm=2.5)\n"
+            "assert play.within_tolerance, play.warnings\n"
+            "result = bd.Box(45.0, 10.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, "
+            "bd.Align.MIN))"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # rails — Picatinny, Arca-Swiss, DIN TS35, and 2020 V-slot hardware
+    # ------------------------------------------------------------------
+    LibraryComponentSpec(
+        name="picatinny_rail",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "MIL-STD-1913 Picatinny rail segment (21.2 mm 45-deg dovetail, 5.23 mm recoil "
+            "slots on 10 mm pitch), support-free and seated flat at Z=0."
+        ),
+        summary_ru=(
+            "Планка Пикатинни MIL-STD-1913 (ласточкин хвост 21.2 мм 45°, поперечные слоты "
+            "5.23 мм с шагом 10 мм) для печати без поддержек на Z=0."
+        ),
+        signature=(
+            "picatinny_rail(slots=5, *, length_mm=None, base_height_mm=3.4, "
+            "slot_width_mm=5.23, slot_pitch_mm=10.0, slot_depth_mm=3.0, "
+            "bottom_chamfer_mm=0.4, mounting_hole_diameter_mm=None, "
+            "material='pla_basic', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("slots", "int", "5", "Number of MIL-STD-1913 recoil cross-slots (>= 1)."),
+            _p(
+                "length_mm",
+                "float | None",
+                "None",
+                "Total rail length along Y (default slots*10).",
+            ),
+            _p("base_height_mm", "float", "3.4", "Base pedestal height below dovetail neck (mm)."),
+            _p("mounting_hole_diameter_mm", "float | None", "None", "Optional Z through-holes."),
+            _p("material", "str | MaterialId", "'pla_basic'", "P2S calibration material."),
+        ),
+        tags_en=(
+            "picatinny",
+            "mil-std-1913",
+            "weaver rail",
+            "accessory rail",
+            "dovetail rail",
+            "recoil slot",
+            "rail",
+        ),
+        tags_ru=(
+            "пикатинни",
+            "планка пикатинни",
+            "вивер",
+            "рельса",
+            "направляющая",
+            "ласточкин хвост",
+            "кронштейн",
+        ),
+        dfam_notes=(
+            (
+                "45-degree hexagonal dovetail prints cleanly without supports; add 0.4 mm "
+                "bottom chamfer."
+            ),
+            "Set mounting_hole_diameter_mm for calibrated vertical M3/M4 mounting bores.",
+        ),
+        calibration_rules=(
+            "[CAL-03] 45-degree dovetail bevels stay inside P2S support-free overhang budget.",
+            "[CAL-04] Optional mounting bores automatically apply P2S snug clearance.",
+        ),
+        usage_snippet=(
+            "from library import picatinny_rail\n"
+            "result = picatinny_rail(slots=4, mounting_hole_diameter_mm=3.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="picatinny_clamp",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "P2S-calibrated MIL-STD-1913 Picatinny receiver clamp with 45-deg dovetail jaws, "
+            "recoil-slot locking lug, and optional split pinch kerf + teardrop cross-bolt."
+        ),
+        summary_ru=(
+            "Ответный зажим на планку Пикатинни с откалиброванным зазором P2S, стопорным "
+            "упором в слот отдачи и зажимным винтом через каплевидное отверстие."
+        ),
+        signature=(
+            "picatinny_clamp(length_mm=24.0, *, wall_thickness_mm=4.0, top_thickness_mm=4.0, "
+            "jaw_lip_mm=1.8, recoil_lug=True, split_pinch=True, bolt_diameter_mm=4.0, "
+            "material='pla_basic', fit='snug', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("length_mm", "float", "24.0", "Clamp body length along rail Y axis (mm)."),
+            _p("wall_thickness_mm", "float", "4.0", "Side jaw wall thickness (mm)."),
+            _p("recoil_lug", "bool", "True", "Add central 5.23 mm recoil-slot locking lug."),
+            _p("split_pinch", "bool", "True", "Add top pinch flex kerf + transverse cross-bolt."),
+            _p("bolt_diameter_mm", "float", "4.0", "Pinch bolt nominal diameter (mm)."),
+            _p("fit", "FitClass | str", "'snug'", "P2S mating clearance class."),
+        ),
+        tags_en=(
+            "picatinny clamp",
+            "picatinny mount",
+            "rail clamp",
+            "mil-std-1913",
+            "dovetail receiver",
+            "recoil lug",
+            "rail",
+        ),
+        tags_ru=(
+            "зажим пикатинни",
+            "крепление пикатинни",
+            "кронштейн на планку",
+            "рельсовый зажим",
+            "пикатинни",
+            "рельса",
+        ),
+        dfam_notes=(
+            "Applies perpendicular c*sqrt(2) clearance along 45-deg dovetail flanks for clean fit.",
+            (
+                "Transverse pinch bolt uses a 45-deg teardrop bore so horizontal printing needs "
+                "no supports."
+            ),
+        ),
+        calibration_rules=(
+            "[CAL-04] Mates cleanly with picatinny_rail using P2S snug/sliding clearance.",
+        ),
+        usage_snippet=(
+            "from library import picatinny_clamp\n"
+            "result = picatinny_clamp(length_mm=24.0, recoil_lug=True, split_pinch=True)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="arca_swiss_plate",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "38 mm 45-degree dovetail Arca-Swiss tripod quick-release camera plate with "
+            "optional 1/4-20 tripod mounting slot, printed flat on Z=0 without supports."
+        ),
+        summary_ru=(
+            "Быстросъёмная штативная площадка Arca-Swiss 38 мм (ласточкин хвост 45°) с "
+            "пазом под винт 1/4-20 для печати без поддержек на Z=0."
+        ),
+        signature=(
+            "arca_swiss_plate(length_mm=50.0, *, width_mm=38.0, height_mm=9.0, "
+            "dovetail_angle_deg=45.0, lower_lip_mm=1.6, dovetail_height_mm=5.0, "
+            "bottom_chamfer_mm=0.4, include_quarter_inch_slot=True, "
+            "material='pla_basic', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("length_mm", "float", "50.0", "Plate length along Y axis (mm)."),
+            _p("width_mm", "float", "38.0", "Nominal Arca-Swiss dovetail width (38.0 mm)."),
+            _p("height_mm", "float", "9.0", "Total plate thickness (mm)."),
+            _p("include_quarter_inch_slot", "bool", "True", "Cut 1/4-20 camera screw slot."),
+            _p("material", "str | MaterialId", "'pla_basic'", "P2S calibration material."),
+        ),
+        tags_en=(
+            "arca swiss",
+            "arca-swiss",
+            "tripod plate",
+            "quick release",
+            "camera plate",
+            "dovetail plate",
+            "38mm",
+            "rail",
+        ),
+        tags_ru=(
+            "арка свисс",
+            "arca swiss",
+            "штативная площадка",
+            "быстросъемная площадка",
+            "камера",
+            "штатив",
+            "ласточкин хвост",
+        ),
+        dfam_notes=(
+            "Dovetail tapers inward toward +Z so zero supports are needed on P2S.",
+            "Use PETG-CF with 4 wall loops for heavier DSLR/mirrorless camera rigs.",
+        ),
+        calibration_rules=(
+            "[CAL-04] 1/4-20 tripod slot includes calibrated P2S snug clearance.",
+        ),
+        usage_snippet=(
+            "from library import arca_swiss_plate\n"
+            "result = arca_swiss_plate(length_mm=48.0, include_quarter_inch_slot=True)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="arca_swiss_clamp",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "Mating 38 mm 45-degree Arca-Swiss dovetail receiver clamp with calibrated "
+            "sliding clearance, base tripod bore, and teardrop side lock-bolt hole."
+        ),
+        summary_ru=(
+            "Ответный зажим Arca-Swiss 38 мм под ласточкин хвост 45° со скользящим зазором "
+            "P2S, центральным креплением к штативу и боковым винтом фиксации."
+        ),
+        signature=(
+            "arca_swiss_clamp(length_mm=42.0, *, width_mm=38.0, base_thickness_mm=5.0, "
+            "lower_lip_mm=1.6, dovetail_height_mm=5.0, dovetail_angle_deg=45.0, "
+            "jaw_wall_mm=7.0, base_mount_hole_mm=6.5, lock_bolt_diameter_mm=4.0, "
+            "material='pla_basic', fit='sliding', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("length_mm", "float", "42.0", "Clamp receiver length along Y axis (mm)."),
+            _p("width_mm", "float", "38.0", "Nominal Arca-Swiss width (38.0 mm)."),
+            _p("base_thickness_mm", "float", "5.0", "Base floor thickness (mm)."),
+            _p("jaw_wall_mm", "float", "7.0", "Side jaw wall width (mm)."),
+            _p("lock_bolt_diameter_mm", "float | None", "4.0", "Side lock bolt bore diameter."),
+            _p("fit", "FitClass | str", "'sliding'", "P2S dovetail mating fit class."),
+        ),
+        tags_en=(
+            "arca swiss clamp",
+            "arca-swiss",
+            "tripod clamp",
+            "quick release clamp",
+            "camera clamp",
+            "dovetail receiver",
+            "rail",
+        ),
+        tags_ru=(
+            "зажим арка свисс",
+            "штативный зажим",
+            "держатель камеры",
+            "быстросъемный зажим",
+            "ласточкин хвост",
+            "штатив",
+        ),
+        dfam_notes=(
+            (
+                "Perpendicular sliding clearance on 45-deg jaws gives zero interference with "
+                "arca_swiss_plate."
+            ),
+            "Side lock bolt bore uses a support-free horizontal teardrop profile.",
+        ),
+        calibration_rules=(
+            "[CAL-04] Uses P2S sliding clearance perpendicular to the 45-degree dovetail jaws.",
+        ),
+        usage_snippet=(
+            "from library import arca_swiss_clamp\n"
+            "result = arca_swiss_clamp(length_mm=40.0, lock_bolt_diameter_mm=4.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="din_rail_clip",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "35 mm EN 60715 TS35 DIN rail snap-on clip printed flat in XY with compliant "
+            "flex latch arm, >= 2.2 mm open deflection pocket, and extended release tab."
+        ),
+        summary_ru=(
+            "Клипса-защёлка на DIN-рейку 35 мм (EN 60715 TS35) с пружинным рычагом в "
+            "плоскости XY, открытым карманом прогиба >= 2.2 мм и язычком снятия."
+        ),
+        signature=(
+            "din_rail_clip(width_mm=15.0, *, rail_width_mm=35.0, "
+            "rail_flange_thickness_mm=1.5, back_thickness_mm=5.0, "
+            "flex_arm_thickness_mm=2.4, release_tab_length_mm=10.0, "
+            "mounting_hole_diameter_mm=3.2, material='pla_basic', fit='snug', "
+            "profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("width_mm", "float", "15.0", "Clip extrusion width along DIN rail (Z height, mm)."),
+            _p("rail_width_mm", "float", "35.0", "DIN rail width (35.0 mm standard TS35)."),
+            _p("back_thickness_mm", "float", "5.0", "Rigid back spine thickness (mm)."),
+            _p("flex_arm_thickness_mm", "float", "2.4", "Compliant XY snap-arm thickness (mm)."),
+            _p("release_tab_length_mm", "float", "10.0", "Finger/screwdriver release tab (mm)."),
+            _p("mounting_hole_diameter_mm", "float | None", "3.2", "Optional M3 teardrop bores."),
+        ),
+        tags_en=(
+            "din rail",
+            "ts35",
+            "en 60715",
+            "din clip",
+            "snap clip",
+            "electrical cabinet",
+            "plc mount",
+            "rail",
+        ),
+        tags_ru=(
+            "дин рейка",
+            "din рейка",
+            "клипса din",
+            "крепление на din рейку",
+            "электрощит",
+            "щиток",
+            "защелка на рейку",
+            "ts35",
+        ),
+        dfam_notes=(
+            "Printed flat in XY so continuous perimeter loops carry latch bending without Z peel.",
+            "Leaves >= 2.2 mm open deflection space behind the latch arm even when bolted flush.",
+        ),
+        calibration_rules=(
+            "[CAL-04] Flange pocket and M3 mounting bores use P2S calibrated snug clearance.",
+            "[CAL-05] Flex arm bends strictly in XY plane to avoid Z-layer delamination.",
+        ),
+        usage_snippet=(
+            "from library import din_rail_clip\n"
+            "result = din_rail_clip(width_mm=15.0, mounting_hole_diameter_mm=3.2)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="vslot_2020_t_nut",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "Support-free drop-in / slide-in T-nut for 2020 aluminum extrusion (6 mm V-slot "
+            "/ T-slot) with 45-degree chamfered shoulder and calibrated bolt bore."
+        ),
+        summary_ru=(
+            "Сухарь / Т-гайка для алюминиевого профиля 2020 (паз 6 мм V-slot / T-slot) "
+            "с фасками 45° без поддержек и откалиброванным отверстием под винт."
+        ),
+        signature=(
+            "vslot_2020_t_nut(length_mm=12.0, *, bolt_diameter_mm=4.0, "
+            "flange_width_mm=10.2, neck_width_mm=6.0, flange_height_mm=2.4, "
+            "total_height_mm=4.6, material='pla_basic', fit='snug', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("length_mm", "float", "12.0", "T-nut length along extrusion slot (mm)."),
+            _p("bolt_diameter_mm", "float", "4.0", "Center M3/M4/M5 screw bore diameter (mm)."),
+            _p("flange_width_mm", "float", "10.2", "Internal T-cavity flange width (mm)."),
+            _p("neck_width_mm", "float", "6.0", "Extrusion slot mouth width (6.0 mm)."),
+            _p("fit", "FitClass | str", "'snug'", "P2S sliding/snug clearance class."),
+        ),
+        tags_en=(
+            "2020",
+            "v-slot",
+            "vslot",
+            "t-slot",
+            "t-nut",
+            "aluminum extrusion",
+            "extrusion nut",
+            "rail",
+        ),
+        tags_ru=(
+            "профиль 2020",
+            "алюминиевый профиль",
+            "сухарь 2020",
+            "т гайка",
+            "паз 6 мм",
+            "станочный профиль",
+            "крепеж профиля",
+        ),
+        dfam_notes=(
+            "45-degree shoulder transitions from internal cavity to 6 mm slot neck support-free.",
+            "For high clamping load, pair with a captive steel hex/square nut or heat-set insert.",
+        ),
+        calibration_rules=(
+            "[CAL-04] Deducts 2*clearance from flange/neck widths for smooth slide-in fit on P2S.",
+        ),
+        usage_snippet=(
+            "from library import vslot_2020_t_nut\n"
+            "result = vslot_2020_t_nut(length_mm=12.0, bolt_diameter_mm=4.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="vslot_2020_bracket",
+        module="harness.cad_lib.rails",
+        category="rails",
+        kind="solid",
+        summary_en=(
+            "90-degree corner L-bracket for 2020 V-slot/T-slot extrusion printed flat on its "
+            "side with flush gusset rib, M5 teardrop bores, and 45-deg anti-rotation slot keys."
+        ),
+        summary_ru=(
+            "Уголок 90° для алюминиевого профиля 2020 с косынкой жёсткости, каплевидными "
+            "отверстиями M5 и направляющими выступами в паз 6 мм против проворота."
+        ),
+        signature=(
+            "vslot_2020_bracket(leg_length_mm=28.0, *, width_mm=20.0, "
+            "plate_thickness_mm=4.5, gusset_thickness_mm=4.0, bolt_diameter_mm=5.0, "
+            "include_slot_keys=True, material='pla_basic', fit='snug', "
+            "profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("leg_length_mm", "float", "28.0", "Outer length of each 90-degree leg (mm)."),
+            _p("width_mm", "float", "20.0", "Bracket width matching 2020 profile (mm)."),
+            _p("plate_thickness_mm", "float", "4.5", "Leg flange wall thickness (mm)."),
+            _p("gusset_thickness_mm", "float", "4.0", "Corner reinforcing gusset thickness (mm)."),
+            _p("bolt_diameter_mm", "float", "5.0", "Mounting bolt nominal diameter (M5)."),
+            _p("include_slot_keys", "bool", "True", "Add 6 mm anti-rotation slot alignment keys."),
+        ),
+        tags_en=(
+            "2020 bracket",
+            "v-slot bracket",
+            "vslot",
+            "t-slot",
+            "corner bracket",
+            "l-bracket",
+            "aluminum extrusion",
+            "gusset",
+            "rail",
+        ),
+        tags_ru=(
+            "уголок 2020",
+            "кронштейн 2020",
+            "профиль 2020",
+            "угловой кронштейн",
+            "алюминиевый профиль",
+            "косынка",
+            "крепеж профиля",
+        ),
+        dfam_notes=(
+            "Printed on its side so continuous XY layers wrap around the 90-deg corner & gusset.",
+            "Slot alignment keys include 45-deg bottom ramps for 100% support-free printing.",
+        ),
+        calibration_rules=(
+            "[CAL-03] 45-deg slot key ramps and teardrop bolt holes stay support-free.",
+            "[CAL-04] Slot keys and bolt bores use calibrated P2S snug clearance.",
+        ),
+        usage_snippet=(
+            "from library import vslot_2020_bracket\n"
+            "result = vslot_2020_bracket(leg_length_mm=28.0, include_slot_keys=True)"
+        ),
+    ),
+    # ------------------------------------------------------------------
+    # gears — py_gearworks P2S-calibrated involute gears & helpers
+    # ------------------------------------------------------------------
+    LibraryComponentSpec(
+        name="printable_spur_gear",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="solid",
+        summary_en=(
+            "P2S-calibrated involute spur gear via py_gearworks with automatic pair backlash, "
+            "optional raised hub, calibrated shaft bore, and canonical Z=0 seating."
+        ),
+        summary_ru=(
+            "Откалиброванная под P2S прямозубая эвольвентная шестерня (py_gearworks) с "
+            "автоматическим боковым зазором, опциональной ступицей и посадкой на вал."
+        ),
+        signature=(
+            "printable_spur_gear(teeth=20, module_mm=2.0, face_width_mm=8.0, *, "
+            "pressure_angle_deg=20.0, backlash_mm=None, profile_shift=0.0, "
+            "bore_diameter_mm=5.0, hub_diameter_mm=None, hub_height_mm=0.0, "
+            "root_fillet_coeff=0.2, enable_undercut=None, angle_deg=0.0, "
+            "material='pla_basic', bore_fit='snug', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("teeth", "int", "20", "Tooth count (>= 6; auto-undercut below 17 teeth)."),
+            _p(
+                "module_mm",
+                "float",
+                "2.0",
+                "Gear module in mm (>= 0.5; recommend >= 1.0 on 0.4 mm).",
+            ),
+            _p("face_width_mm", "float", "8.0", "Gear face width / thickness in Z (mm)."),
+            _p(
+                "backlash_mm",
+                "float | None",
+                "None",
+                "Total pair backlash (defaults P2S sliding).",
+            ),
+            _p("bore_diameter_mm", "float | None", "5.0", "Nominal shaft bore diameter (mm)."),
+            _p("hub_diameter_mm", "float | None", "None", "Optional raised hub outer diameter."),
+            _p("angle_deg", "float", "0.0", "Z rotation phase angle (use gear_mesh_phase_deg)."),
+        ),
+        tags_en=(
+            "gear",
+            "spur gear",
+            "involute gear",
+            "cog",
+            "pinion",
+            "gearbox",
+            "drive gear",
+            "py_gearworks",
+        ),
+        tags_ru=(
+            "шестерня",
+            "прямозубая шестерня",
+            "зубчатое колесо",
+            "эвольвентная шестерня",
+            "редуктор",
+            "передача",
+            "привод",
+        ),
+        dfam_notes=(
+            "Splits total pair backlash evenly across both meshing gears for zero interference.",
+            "Use module_mm >= 1.0 mm on a 0.4 mm nozzle for crisp tooth profiles.",
+        ),
+        calibration_rules=(
+            "[CAL-02] xy_hole_compensation_mm = 0.0 (shaft bore & backlash compensated in CAD).",
+            "[CAL-04] Default backlash = P2S sliding clearance; bore uses snug clearance.",
+        ),
+        usage_snippet=(
+            "from library import printable_spur_gear\n"
+            "result = printable_spur_gear(teeth=18, module_mm=2.0, face_width_mm=8.0, "
+            "bore_diameter_mm=5.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="printable_helical_gear",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="solid",
+        summary_en=(
+            "P2S-calibrated involute helical gear (normal module, |helix_angle_deg| <= 45°) "
+            "for quieter smooth-meshing drives; pair with opposite-sign helix angles."
+        ),
+        summary_ru=(
+            "Откалиброванная под P2S косозубая эвольвентная шестерня (угол наклона <= 45° "
+            "без поддержек) для тихой плавной передачи; в паре используйте противоположные знаки."
+        ),
+        signature=(
+            "printable_helical_gear(teeth=20, module_mm=2.0, face_width_mm=10.0, *, "
+            "helix_angle_deg=20.0, pressure_angle_deg=20.0, backlash_mm=None, "
+            "profile_shift=0.0, bore_diameter_mm=5.0, hub_diameter_mm=None, "
+            "hub_height_mm=0.0, root_fillet_coeff=0.2, enable_undercut=None, "
+            "angle_deg=0.0, material='pla_basic', bore_fit='snug', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("teeth", "int", "20", "Tooth count (>= 6)."),
+            _p("module_mm", "float", "2.0", "Normal module in mm (>= 0.5)."),
+            _p("face_width_mm", "float", "10.0", "Gear face width in Z (mm)."),
+            _p(
+                "helix_angle_deg",
+                "float",
+                "20.0",
+                "Helix angle in 1..45 deg (+/- for mating pair).",
+            ),
+            _p("bore_diameter_mm", "float | None", "5.0", "Nominal shaft bore diameter (mm)."),
+            _p("angle_deg", "float", "0.0", "Meshing Z-phase angle from gear_mesh_phase_deg."),
+        ),
+        tags_en=(
+            "helical gear",
+            "gear",
+            "quiet gear",
+            "angled teeth",
+            "involute",
+            "gearbox",
+            "py_gearworks",
+        ),
+        tags_ru=(
+            "косозубая шестерня",
+            "шестерня",
+            "зубчатое колесо",
+            "тихая передача",
+            "редуктор",
+            "винтовой зуб",
+        ),
+        dfam_notes=(
+            "Helix angle is capped at 45 deg to stay self-supporting on P2S without supports.",
+            (
+                "Pair +beta and -beta helical gears at gear_center_distance(z1, z2, m, "
+                "helix_angle_deg=beta)."
+            ),
+        ),
+        calibration_rules=(
+            "[CAL-03] |helix_angle_deg| <= 45 deg respects P2S overhang budget.",
+            "[CAL-04] Transverse pair backlash derived automatically from P2S sliding clearance.",
+        ),
+        usage_snippet=(
+            "from library import printable_helical_gear\n"
+            "result = printable_helical_gear(teeth=18, module_mm=2.0, face_width_mm=10.0, "
+            "helix_angle_deg=20.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="printable_herringbone_gear",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="solid",
+        summary_en=(
+            "P2S-calibrated double-helical herringbone gear cancelling axial thrust, "
+            "support-free up to 45° helix angle with automatic pair backlash."
+        ),
+        summary_ru=(
+            "Откалиброванная шевронная шестерня (двойная косозубая, без осевой нагрузки) "
+            "с автоматическим зазором P2S и печатью без поддержек до угла 45°."
+        ),
+        signature=(
+            "printable_herringbone_gear(teeth=20, module_mm=2.0, face_width_mm=12.0, *, "
+            "helix_angle_deg=20.0, pressure_angle_deg=20.0, backlash_mm=None, "
+            "profile_shift=0.0, bore_diameter_mm=5.0, hub_diameter_mm=None, "
+            "hub_height_mm=0.0, root_fillet_coeff=0.2, enable_undercut=None, "
+            "angle_deg=0.0, material='pla_basic', bore_fit='snug', profile=None) -> bd.Part"
+        ),
+        parameters=(
+            _p("teeth", "int", "20", "Tooth count (>= 6)."),
+            _p("module_mm", "float", "2.0", "Normal module in mm (>= 0.5)."),
+            _p("face_width_mm", "float", "12.0", "Total double-helical face width in Z (mm)."),
+            _p(
+                "helix_angle_deg",
+                "float",
+                "20.0",
+                "Helix angle in 1..45 deg (+/- for mating pair).",
+            ),
+            _p("bore_diameter_mm", "float | None", "5.0", "Nominal shaft bore diameter (mm)."),
+            _p("angle_deg", "float", "0.0", "Meshing Z-phase angle from gear_mesh_phase_deg."),
+        ),
+        tags_en=(
+            "herringbone gear",
+            "double helical",
+            "chevron gear",
+            "gear",
+            "zero axial thrust",
+            "extruder gear",
+            "gearbox",
+        ),
+        tags_ru=(
+            "шевронная шестерня",
+            "шеврон",
+            "двойная косозубая",
+            "шестерня",
+            "зубчатое колесо",
+            "без осевой нагрузки",
+            "редуктор",
+        ),
+        dfam_notes=(
+            "Self-centers axially with zero thrust load; ideal for planetary & extruder drives.",
+            (
+                "Pair opposite-sign helix_angle_deg (+20/-20) with gear_center_distance & "
+                "gear_mesh_phase_deg."
+            ),
+        ),
+        calibration_rules=(
+            "[CAL-03] |helix_angle_deg| <= 45 deg prints cleanly without supports.",
+            "[CAL-04] Uses calibrated P2S pair backlash and snug shaft bore.",
+        ),
+        usage_snippet=(
+            "from library import printable_herringbone_gear\n"
+            "result = printable_herringbone_gear(teeth=18, module_mm=2.0, face_width_mm=12.0, "
+            "helix_angle_deg=20.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="gear_center_distance",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="helper",
+        summary_en=(
+            "Compute exact shaft center-to-center distance (mm) for a meshing spur, helical, "
+            "or herringbone external gear pair (normal-module helical convention)."
+        ),
+        summary_ru=(
+            "Вычисляет точное межосевое расстояние (мм) для зацепления пары прямозубых, "
+            "косозубых или шевронных шестерён с учётом угла наклона и смещения профиля."
+        ),
+        signature=(
+            "gear_center_distance(teeth_1, teeth_2, module_mm=2.0, *, helix_angle_deg=0.0, "
+            "profile_shift_1=0.0, profile_shift_2=0.0, extra_clearance_mm=0.0) -> float"
+        ),
+        parameters=(
+            _p("teeth_1", "int", None, "Tooth count of gear 1 (>= 6)."),
+            _p("teeth_2", "int", None, "Tooth count of gear 2 (>= 6)."),
+            _p("module_mm", "float", "2.0", "Normal module in mm (>= 0.5)."),
+            _p("helix_angle_deg", "float", "0.0", "Helix angle magnitude (0 for spur, <= 45 deg)."),
+            _p(
+                "extra_clearance_mm",
+                "float",
+                "0.0",
+                "Optional extra radial center clearance (mm).",
+            ),
+        ),
+        tags_en=(
+            "gear center distance",
+            "shaft spacing",
+            "axle distance",
+            "gear pair",
+            "meshing",
+            "gear helper",
+        ),
+        tags_ru=(
+            "межосевое расстояние",
+            "расстояние между осями",
+            "зацепление шестерен",
+            "пара шестерен",
+            "расчет шестерен",
+        ),
+        dfam_notes=(
+            "Matches py_gearworks normal-module helical geometry exactly.",
+            "Combine with gear_mesh_phase_deg to verify zero tooth interference in CAD assemblies.",
+        ),
+        calibration_rules=(
+            (
+                "[CAL-04] Keep extra_clearance_mm=0.0 when using default_gear_backlash_mm "
+                "tooth thinning."
+            ),
+        ),
+        usage_snippet=(
+            "from library import gear_center_distance, gear_mesh_phase_deg, printable_spur_gear\n"
+            "cd = gear_center_distance(12, 20, module_mm=2.0)\n"
+            "g1 = printable_spur_gear(12, 2.0, 6.0)\n"
+            "g2 = bd.Pos(cd, 0.0, 0.0) * printable_spur_gear(20, 2.0, 6.0, "
+            "angle_deg=gear_mesh_phase_deg(12, 20))\n"
+            "result = bd.Compound(children=[g1, g2])"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="gear_pitch_diameter",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="helper",
+        summary_en=(
+            "Compute transverse pitch diameter (mm) for spur, helical, or herringbone gears."
+        ),
+        summary_ru=(
+            "Вычисляет делительный диаметр (мм) прямозубой, косозубой или шевронной шестерни."
+        ),
+        signature=(
+            "gear_pitch_diameter(teeth, module_mm=2.0, *, helix_angle_deg=0.0) -> float"
+        ),
+        parameters=(
+            _p("teeth", "int", None, "Tooth count (>= 6)."),
+            _p("module_mm", "float", "2.0", "Normal module in mm (>= 0.5)."),
+            _p("helix_angle_deg", "float", "0.0", "Helix angle in degrees (0 for spur)."),
+        ),
+        tags_en=("pitch diameter", "gear diameter", "gear sizing", "gear helper"),
+        tags_ru=("делительный диаметр", "диаметр шестерни", "размер шестерни", "расчет шестерен"),
+        dfam_notes=("Tip OD is approximately pitch_diameter + 2 * module_mm.",),
+        calibration_rules=("[CAL-04] Use pitch diameter to size housings and radial clearances.",),
+        usage_snippet=(
+            "from library import gear_pitch_diameter, printable_spur_gear\n"
+            "d_p = gear_pitch_diameter(16, module_mm=2.0)\n"
+            "assert abs(d_p - 32.0) < 1e-6\n"
+            "result = printable_spur_gear(16, 2.0, 6.0)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="gear_mesh_phase_deg",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="helper",
+        summary_en=(
+            "Compute exact Z-rotation meshing phase angle (deg) for gear 2 placed at "
+            "(+center_distance, 0, 0) to align tooth tips into mating tooth valleys."
+        ),
+        summary_ru=(
+            "Вычисляет точный угол фазы поворота Z (в градусах) для второй шестерни на "
+            "расстоянии межосевого шага, чтобы зубья входили во впадины без пересечения."
+        ),
+        signature=(
+            "gear_mesh_phase_deg(teeth_1, teeth_2, *, gear1_angle_deg=0.0) -> float"
+        ),
+        parameters=(
+            _p("teeth_1", "int", None, "Tooth count of gear 1 at origin."),
+            _p("teeth_2", "int", None, "Tooth count of gear 2 at (+center_distance, 0, 0)."),
+            _p("gear1_angle_deg", "float", "0.0", "Z rotation angle of gear 1 (deg)."),
+        ),
+        tags_en=("gear phase", "mesh phase", "tooth alignment", "gear assembly", "gear helper"),
+        tags_ru=("фаза зацепления", "совмещение зубьев", "сборка шестерен", "расчет шестерен"),
+        dfam_notes=(
+            "Matches py_gearworks convention where angle=0 centers a tooth tip along +X.",
+        ),
+        calibration_rules=(
+            "[CAL-04] Enables zero-overlap B-Rep meshing checks in CAD assemblies.",
+        ),
+        usage_snippet=(
+            "from library import gear_center_distance, gear_mesh_phase_deg, printable_spur_gear\n"
+            "phase = gear_mesh_phase_deg(14, 21)\n"
+            "result = printable_spur_gear(21, 2.0, 6.0, angle_deg=phase)"
+        ),
+    ),
+    LibraryComponentSpec(
+        name="default_gear_backlash_mm",
+        module="harness.cad_lib.gears",
+        category="gears",
+        kind="helper",
+        summary_en=(
+            "Return P2S-calibrated total meshing pair backlash (mm) for a filament material "
+            "from workshop/printer-calibration.json."
+        ),
+        summary_ru=(
+            "Возвращает откалиброванный под P2S суммарный боковой зазор зацепления (мм) "
+            "для выбранного пластика из workshop/printer-calibration.json."
+        ),
+        signature=(
+            "default_gear_backlash_mm(material='pla_basic', *, profile=None) -> float"
+        ),
+        parameters=(
+            _p("material", "str | MaterialId", "'pla_basic'", "Filament material identifier."),
+            _p("profile", "CalibrationProfile | None", "None", "Optional profile override."),
+        ),
+        tags_en=("gear backlash", "backlash", "gear clearance", "p2s calibration", "gear helper"),
+        tags_ru=("боковой зазор", "люфт шестерни", "зазор зацепления", "калибровка шестерен"),
+        dfam_notes=(
+            (
+                "Defaults to P2S sliding clearance (0.28 mm PLA Basic / 0.30 mm PETG-CF), "
+                "split 50/50 per gear."
+            ),
+        ),
+        calibration_rules=(
+            "[CAL-04] Sourced directly from workshop/printer-calibration.json sliding clearance.",
+        ),
+        usage_snippet=(
+            "from library import default_gear_backlash_mm, printable_spur_gear\n"
+            "bl = default_gear_backlash_mm('pla_basic')\n"
+            "assert 0.1 <= bl <= 0.6\n"
+            "result = printable_spur_gear(16, 2.0, 6.0, backlash_mm=bl)"
         ),
     ),
 )

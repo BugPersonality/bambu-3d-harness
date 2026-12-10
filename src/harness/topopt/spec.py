@@ -954,6 +954,9 @@ class TopOptSpec(HarnessModel):
     iso_level: float = Field(default=0.5, gt=0.1, lt=0.9, allow_inf_nan=False)
     base_trim_mm: float = Field(default=0.0, ge=0.0, le=5.0, allow_inf_nan=False)
     taubin_iterations: int = Field(default=0, ge=0, le=30)
+    smooth_interface_transition_mm: float = Field(
+        default=0.0, ge=0.0, le=10.0, allow_inf_nan=False
+    )
     symmetry_x: bool = False
     symmetry_y: bool = False
 
@@ -1533,6 +1536,17 @@ def estimate_solve_time_s(spec: TopOptSpec, grid: VoxelGrid) -> float:
     return round(max(0.5, per_iter * spec.max_iterations), 1)
 
 
+class PostprocessOptions(HarnessModel):
+    """Configurable isosurface extraction, smoothing, and CAD interface collar options."""
+
+    iso_level: float = Field(default=0.5, gt=0.1, lt=0.9, allow_inf_nan=False)
+    base_trim_mm: float = Field(default=0.0, ge=0.0, le=5.0, allow_inf_nan=False)
+    taubin_iterations: int = Field(default=0, ge=0, le=30)
+    smooth_interface_transition_mm: float = Field(
+        default=0.0, ge=0.0, le=10.0, allow_inf_nan=False
+    )
+
+
 class TopOptIterationHistory(HarnessModel):
     """Per-iteration convergence telemetry emitted in ``topopt_report.json``."""
 
@@ -1579,6 +1593,9 @@ class TopOptMetrics(HarnessModel):
     component_count: int | None = Field(default=None, ge=0)
     dropped_island_count: int = Field(default=0, ge=0)
     bc_connected: bool | None = None
+    min_fos: float | None = Field(default=None, ge=0.0)
+    max_displacement_mm: float | None = Field(default=None, ge=0.0)
+    max_sigma_z_mpa: float | None = Field(default=None, ge=0.0)
 
 
 class TopOptReport(HarnessModel):
@@ -1620,6 +1637,7 @@ __all__ = [
     "MaterialElasticity",
     "MeshRegion",
     "NamedRegion",
+    "PostprocessOptions",
     "RegionSpec",
     "TopOptDependencyError",
     "TopOptIterationHistory",

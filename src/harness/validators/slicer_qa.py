@@ -35,6 +35,7 @@ from harness.config import (
     get_p2s_template_path,
 )
 from harness.contracts import (
+    VT_TRAY_SLOT,
     CalibrationProfile,
     FilamentUsage,
     PlateObjectInfo,
@@ -74,6 +75,7 @@ from harness.validators.bambu_profiles import (
     _resolve_bambu_profile_chain,
     _select_bambu_filament_profile,
     _set_profile_value,
+    build_merged_project_settings_config,
 )
 from harness.validators.bambu_profiles import (
     normalize_hex_color as _normalize_hex_color,
@@ -1923,24 +1925,82 @@ def _register_xml_namespaces(raw_xml: bytes) -> None:
             ET.register_namespace(prefix_s, uri_s)
 
 
+def _is_bbs_3mf_model_xml(raw_xml: bytes) -> bool:
+    """Return True if ``3D/3dmodel.model`` declares Bambu Studio BBS project headers."""
+    try:
+        root = _safe_xml_fromstring(raw_xml)
+    except (ET.ParseError, ValueError):
+        return False
+    for child in root:
+        if _local_tag(child.tag) != "metadata":
+            continue
+        m_name = (child.attrib.get("name") or "").strip()
+        m_val = (child.text or "").strip()
+        if m_name == "BambuStudio:3mfVersion":
+            return True
+        if m_name == "Application" and m_val.lower().startswith("bambustudio"):
+            return True
+    return False
+
+
+def _strip_bbs_3mf_headers(root: ET.Element) -> bool:
+    """Remove ``BambuStudio:3mfVersion`` / ``Application: BambuStudio*`` metadata nodes."""
+    removed = False
+    for child in list(root):
+        if _local_tag(child.tag) != "metadata":
+            continue
+        m_name = (child.attrib.get("name") or "").strip()
+        m_val = (child.text or "").strip()
+        if m_name == "BambuStudio:3mfVersion" or (
+            m_name == "Application" and m_val.lower().startswith("bambustudio")
+        ):
+            root.remove(child)
+            removed = True
+    return removed
+
+
+def _normalize_vt_tray_extruder_in_model_settings(raw_xml: bytes) -> tuple[bytes, bool]:
+    """Remap external ``vt_tray`` ``extruder="254"`` -> ``"1"`` in temp ``working.3mf``."""
+    try:
+        root = _safe_xml_fromstring(raw_xml)
+    except (ET.ParseError, ValueError):
+        return raw_xml, False
+    changed = False
+    for meta in root.iter("metadata"):
+        if (meta.attrib.get("key") or "").strip().lower() == "extruder":
+            raw_val = (meta.attrib.get("value") or "").strip()
+            if raw_val == str(VT_TRAY_SLOT):
+                meta.attrib["value"] = "1"
+                changed = True
+    if not changed:
+        return raw_xml, False
+    return b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="utf-8"), True
+
+
 def _translate_3mf_to_plate_frame(
     src_3mf: Path,
     dst_3mf: Path,
     *,
     build_volume_mm: tuple[float, float, float] = BUILD_VOLUME_MM,
     strip_project_settings: bool = False,
+    replacement_project_settings: bytes | None = None,
 ) -> tuple[Path, bool]:
     """Translate centered CAD ``[-bx/2, +bx/2]`` 3MF into Bambu ``[0, bx]`` plate coords.
 
-    Never mutates ``src_3mf``. When ``strip_project_settings=True``, removes any embedded
-    ``Metadata/project_settings.config`` from the temporary ``dst_3mf`` copy so partial or
-    legacy embedded configs (missing ``printer_settings_id``, ``print_settings_id``,
-    ``printable_height``, or ``filament_extruder_variant``) cannot crash Bambu Studio
-    ``02.09.02.62`` (``Slic3r::CLI::run`` SIGSEGV) before ``--load-settings`` is applied.
-
-    Returns ``(out_path, was_shifted)``, where ``out_path`` is ``dst_3mf`` whenever the
-    mesh was translated or ``Metadata/project_settings.config`` was stripped, else
-    ``src_3mf``.
+    Never mutates ``src_3mf``. Protects Bambu Studio ``02.09.02.62`` from ``Slic3r::CLI::run``
+    NULL-pointer SIGSEGV on partial or missing ``Metadata/project_settings.config``:
+    - When ``src_3mf`` is a BBS Project 3MF (``BambuStudio:3mfVersion`` or
+      ``Application: BambuStudio*``) and ``replacement_project_settings`` is supplied,
+      replaces/injects ``Metadata/project_settings.config`` with the complete flattened P2S
+      config (preserving ``3D/Objects/*.model``, ``model_settings.config``, and
+      ``custom_gcode_per_layer.xml`` Z-swaps).
+    - When ``strip_project_settings=True`` without replacement on a BBS 3MF, strips both
+      ``Metadata/project_settings.config`` and the BBS header tags so ``load_bbs_3mf`` never
+      runs on an empty config.
+    - When ``strip_project_settings=True`` on a non-BBS 3MF, removes
+      ``Metadata/project_settings.config`` cleanly.
+    - Remaps external ``vt_tray`` ``extruder="254"`` -> ``"1"`` inside temporary
+      ``Metadata/model_settings.config`` so Bambu CLI never indexes filament #254 out-of-bounds.
     """
     bounds = _inspect_3mf_xy_bounds(src_3mf)
     bx, by, _bz = build_volume_mm
@@ -1959,60 +2019,103 @@ def _translate_3mf_to_plate_frame(
         )
         needs_shift = is_centered_cad and fits_centered_bed
 
-    needs_strip = False
-    if strip_project_settings and src_3mf.is_file() and zipfile.is_zipfile(src_3mf):
+    has_project_settings = False
+    is_bbs_3mf = False
+    has_vt_tray_extruder = False
+    if src_3mf.is_file() and zipfile.is_zipfile(src_3mf):
         with zipfile.ZipFile(src_3mf, "r") as zchk:
-            needs_strip = any(
-                n.lower() == "metadata/project_settings.config" for n in zchk.namelist()
+            names = zchk.namelist()
+            has_project_settings = any(
+                n.lower() == "metadata/project_settings.config" for n in names
             )
+            model_entry = next((n for n in names if n.lower() == "3d/3dmodel.model"), None)
+            if model_entry is not None and _is_safe_zip_member(model_entry):
+                is_bbs_3mf = _is_bbs_3mf_model_xml(
+                    _read_zip_member_bounded(zchk, model_entry, _MAX_XML_BYTES)
+                )
+            ms_entry = next(
+                (n for n in names if n.lower() == "metadata/model_settings.config"), None
+            )
+            if ms_entry is not None and _is_safe_zip_member(ms_entry):
+                ms_raw = _read_zip_member_bounded(zchk, ms_entry, _MAX_XML_BYTES)
+                has_vt_tray_extruder = f'"{VT_TRAY_SLOT}"'.encode() in ms_raw
 
-    if not needs_shift and not needs_strip:
+    replace_ps = bool(is_bbs_3mf and replacement_project_settings is not None)
+    needs_strip = bool(strip_project_settings and has_project_settings and not replace_ps)
+    strip_bbs_headers = bool(needs_strip and is_bbs_3mf)
+
+    if not needs_shift and not replace_ps and not needs_strip and not has_vt_tray_extruder:
         return src_3mf, False
 
     with zipfile.ZipFile(src_3mf, "r") as zin:
         entries: dict[str, bytes] = {}
         model_key: str | None = None
+        ps_key: str | None = None
+        ms_key: str | None = None
         for name in zin.namelist():
             if not _is_safe_zip_member(name):
                 raise ValueError(f"Unsafe ZIP entry path in 3MF archive: {name!r}")
-            if needs_strip and name.lower() == "metadata/project_settings.config":
+            low = name.lower()
+            if needs_strip and low == "metadata/project_settings.config":
+                continue
+            if replace_ps and low == "metadata/project_settings.config":
+                ps_key = name
                 continue
             data = _read_zip_member_bounded(zin, name, _MAX_GCODE_BYTES)
             entries[name] = data
-            if name.lower() == "3d/3dmodel.model":
+            if low == "3d/3dmodel.model":
                 model_key = name
+            elif low == "metadata/model_settings.config":
+                ms_key = name
 
-    if needs_shift and model_key is not None:
+    if replace_ps and replacement_project_settings is not None:
+        entries[ps_key or "Metadata/project_settings.config"] = replacement_project_settings
+
+    ms_changed = False
+    if ms_key is not None and has_vt_tray_extruder:
+        entries[ms_key], ms_changed = _normalize_vt_tray_extruder_in_model_settings(entries[ms_key])
+
+    if (needs_shift or strip_bbs_headers) and model_key is not None:
         raw_model_xml = entries[model_key]
         _register_xml_namespaces(raw_model_xml)
         root = _safe_xml_fromstring(raw_model_xml)
 
-        shifted_items = 0
-        for child in root:
-            if _local_tag(child.tag) == "build":
-                for item in child:
-                    if _local_tag(item.tag) == "item":
-                        mat = list(_parse_3mf_transform(item.attrib.get("transform")))
-                        mat[9] += half_x
-                        mat[10] += half_y
-                        item.attrib["transform"] = _format_3mf_transform(tuple(mat))
-                        shifted_items += 1
+        if strip_bbs_headers:
+            _strip_bbs_3mf_headers(root)
 
-        if shifted_items == 0:
-            for el in root.iter():
-                if _local_tag(el.tag) == "vertex" and "x" in el.attrib and "y" in el.attrib:
-                    try:
-                        vx = float(el.attrib["x"]) + half_x
-                        vy = float(el.attrib["y"]) + half_y
-                    except ValueError:
-                        continue
-                    el.attrib["x"] = f"{vx:.6f}"
-                    el.attrib["y"] = f"{vy:.6f}"
+        if needs_shift:
+            shifted_items = 0
+            for child in root:
+                if _local_tag(child.tag) == "build":
+                    for item in child:
+                        if _local_tag(item.tag) == "item":
+                            mat = list(_parse_3mf_transform(item.attrib.get("transform")))
+                            mat[9] += half_x
+                            mat[10] += half_y
+                            item.attrib["transform"] = _format_3mf_transform(tuple(mat))
+                            shifted_items += 1
+
+            if shifted_items == 0:
+                for el in root.iter():
+                    if _local_tag(el.tag) == "vertex" and "x" in el.attrib and "y" in el.attrib:
+                        try:
+                            vx = float(el.attrib["x"]) + half_x
+                            vy = float(el.attrib["y"]) + half_y
+                        except ValueError:
+                            continue
+                        el.attrib["x"] = f"{vx:.6f}"
+                        el.attrib["y"] = f"{vy:.6f}"
 
         entries[model_key] = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(
             root, encoding="utf-8"
         )
-    elif needs_shift and model_key is None and not needs_strip:
+    elif (
+        needs_shift
+        and model_key is None
+        and not replace_ps
+        and not needs_strip
+        and not ms_changed
+    ):
         return src_3mf, False
 
     dst_3mf.parent.mkdir(parents=True, exist_ok=True)
@@ -2205,16 +2308,26 @@ def run_slicer_qa(
                 overrides=overrides,
             )
 
-        # Auto-translate canonical centered [-128, +128] CAD 3MF into Bambu [0, 256] plate coords
-        # and strip any embedded Metadata/project_settings.config when --load-settings supplies
-        # complete P2S profiles (defense-in-depth against Bambu Studio 02.09.02.62 SIGSEGV on
-        # partial third-party/legacy project_settings.config). Never mutates canonical model.3mf.
+        # Auto-translate canonical centered [-128, +128] CAD 3MF into Bambu [0, 256] plate coords.
+        # For BBS 3MFs (BambuStudio:3mfVersion), replace Metadata/project_settings.config with the
+        # complete flattened P2S JSON merged from p2s_machine + p2s_process + p2s_filament_slot_*
+        # so Bambu Studio 02.09.02.62 load_bbs_3mf never crashes on empty/partial configs; for
+        # non-BBS 3MFs, strip any legacy partial project_settings.config. Never mutates model.3mf.
         if staged_input.suffix.lower() == ".3mf":
+            replacement_ps = (
+                build_merged_project_settings_config(
+                    tmp_root / "profiles",
+                    build_height_mm=build_vol[2],
+                )
+                if profile_args
+                else None
+            )
             slice_input, _was_shifted = _translate_3mf_to_plate_frame(
                 staged_input,
                 tmp_root / "working.3mf",
                 build_volume_mm=build_vol,
                 strip_project_settings=bool(profile_args),
+                replacement_project_settings=replacement_ps,
             )
         else:
             slice_input = staged_input

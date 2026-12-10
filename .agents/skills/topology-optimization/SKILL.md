@@ -19,7 +19,7 @@ Generate lightweight, `self-supporting`, organic bone-like structural brackets a
 | Weight/filament reduction or organic ribbed stiffness-to-weight matters | Flat plates or simple gussets faster and cleaner in `build123d` |
 | Envelope fits calibrated P2S volume | Decorative sculptures or figurines (`organic-and-hybrid-3d`) |
 
-**Rule of thumb:** If you cannot point to where the part anchors **and** which way a real force pushes or pulls on it, build a clean Track A part in `build123d`.
+**Rule of thumb:** If you cannot point to where the part anchors **and** which way a real force pushes or pulls on it, build a clean Track A part in `build123d`. For complex Track A load-bearing parts that do not need full SIMP redesign, run a fast 1-step static orthotropic sanity-check via `run_structural_fea` (reuses the H8 solver without SIMP to report interlayer `sigma_z`, `min_fos`, `max_displacement_mm`, and `fea_heatmap.png`).
 
 ## 2. Physical Well-Posedness, Free Design Space & Organic Form Bar
 

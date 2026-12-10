@@ -26,7 +26,12 @@ from harness.config import (
     EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
     EXTRUDER_CLEARANCE_RADIUS_MM,
 )
-from harness.contracts import CalibrationProfile, MaterialCalibration, normalize_material_id
+from harness.contracts import (
+    MAX_AMS_SLOT,
+    CalibrationProfile,
+    MaterialCalibration,
+    normalize_material_id,
+)
 from harness.mesh.threemf import MAX_XML_BYTES as _MAX_XML_BYTES
 from harness.mesh.threemf import is_safe_zip_member as _is_safe_zip_member
 from harness.mesh.threemf import read_zip_member_bounded as _read_zip_member_bounded
@@ -87,6 +92,23 @@ _M900_K_LINE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)|\[[^\]]+\]|\{[^}]+\})"
 )
 
+_M620_SLOT_RE: Final[re.Pattern[str]] = re.compile(r"\bM620\s+S(\d+)A\b", re.IGNORECASE)
+_PROJECT_SETTINGS_EXCLUDED_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "type",
+        "name",
+        "from",
+        "instantiation",
+        "inherits",
+        "include",
+        "setting_id",
+        "compatible_printers",
+        "compatible_printers_condition",
+        "description",
+        "filament_id",
+    }
+)
+_FILAMENT_SLOT_FILE_RE: Final[re.Pattern[str]] = re.compile(r"^p2s_filament_slot_(\d+)\.json$")
 # Cache indexed bundled BBL profile roots (only used for large directories > 100 files
 # so small unit-test temp directories always reflect in-place file mutations immediately).
 _PROFILE_INDEX_CACHE: dict[tuple[Path, tuple[int, ...]], BambuProfileIndex] = {}
@@ -629,8 +651,21 @@ def inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list
                             slot = round(float(raw_val.strip())) if raw_val is not None else 0
                         except ValueError:
                             slot = 0
-                        if slot > max_slot:
+                        # Only multi-AMS slots 1..16 expand filament profile counts;
+                        # external vt_tray=254 maps onto filament index 1 inside Bambu Studio.
+                        if 1 <= slot <= MAX_AMS_SLOT and slot > max_slot:
                             max_slot = slot
+            cg_name = next(
+                (n for n in names if n.lower() == "metadata/custom_gcode_per_layer.xml"), None
+            )
+            if cg_name is not None:
+                cg_text = _read_zip_member_bounded(zf, cg_name, _MAX_XML_BYTES).decode(
+                    "utf-8", errors="ignore"
+                )
+                for match in _M620_SLOT_RE.finditer(cg_text):
+                    slot_zero = int(match.group(1))
+                    if 0 <= slot_zero < MAX_AMS_SLOT and (slot_zero + 1) > max_slot:
+                        max_slot = slot_zero + 1
             if ps_name is not None:
                 ps_data = json.loads(
                     _read_zip_member_bounded(zf, ps_name, _MAX_XML_BYTES).decode("utf-8")
@@ -638,10 +673,14 @@ def inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list
                 if isinstance(ps_data, dict):
                     raw_types = ps_data.get("filament_type")
                     if isinstance(raw_types, list):
-                        fil_types = [str(v).strip() for v in raw_types if str(v).strip()]
+                        fil_types = [
+                            str(v).strip() for v in raw_types[:MAX_AMS_SLOT] if str(v).strip()
+                        ]
                     raw_colors = ps_data.get("filament_colour")
                     if isinstance(raw_colors, list):
-                        fil_colors = [str(v).strip() for v in raw_colors if str(v).strip()]
+                        fil_colors = [
+                            str(v).strip() for v in raw_colors[:MAX_AMS_SLOT] if str(v).strip()
+                        ]
     except (
         ET.ParseError,
         zipfile.BadZipFile,
@@ -853,7 +892,8 @@ def prepare_bambu_p2s_profile_args(
         if profile is not None and profile.ams_slots
         else {i + 1: pair for i, pair in enumerate(DEFAULT_AMS_SLOTS)}
     )
-    slot_count = max(max_slot, len(model_types), len(profile_slots), 1)
+    max_profile_slot = max((s for s in profile_slots if 1 <= s <= MAX_AMS_SLOT), default=1)
+    slot_count = min(MAX_AMS_SLOT, max(max_slot, len(model_types), max_profile_slot, 1))
 
     filament_cfgs: list[dict[str, Any]] = []
     for slot_idx in range(1, slot_count + 1):
@@ -967,6 +1007,123 @@ def prepare_bambu_p2s_profile_args(
     ]
 
 
+def merge_bambu_project_settings(
+    machine_cfg: dict[str, Any],
+    process_cfg: dict[str, Any],
+    filament_cfgs: list[dict[str, Any]],
+    *,
+    build_height_mm: float = BUILD_VOLUME_MM[2],
+) -> dict[str, Any]:
+    """Merge flattened machine, process, and filament JSONs into a complete BBS project config.
+
+    Guarantees non-null ``printer_settings_id``, ``print_settings_id``, ``printable_height``,
+    and per-slot filament arrays (collapsing P2S multi-variant lists to index 0) so Bambu
+    Studio ``02.09.02.62`` ``load_bbs_3mf`` never hits a NULL-pointer SIGSEGV on BBS 3MFs.
+    """
+    merged: dict[str, Any] = {}
+    for src in (machine_cfg, process_cfg):
+        for key, val in src.items():
+            if key in _PROJECT_SETTINGS_EXCLUDED_KEYS:
+                continue
+            merged[key] = val
+
+    if filament_cfgs:
+        fil_keys: set[str] = set()
+        for fcfg in filament_cfgs:
+            fil_keys.update(k for k in fcfg if k not in _PROJECT_SETTINGS_EXCLUDED_KEYS)
+
+        for key in sorted(fil_keys):
+            fallback_val: Any = ""
+            for fcfg in filament_cfgs:
+                raw_fb = fcfg.get(key)
+                if isinstance(raw_fb, list) and raw_fb:
+                    fallback_val = raw_fb[0]
+                    break
+                if raw_fb is not None and not isinstance(raw_fb, list):
+                    fallback_val = str(raw_fb)
+                    break
+
+            slot_vals: list[Any] = []
+            for fcfg in filament_cfgs:
+                raw_v = fcfg.get(key)
+                if isinstance(raw_v, list):
+                    slot_vals.append(raw_v[0] if raw_v else fallback_val)
+                elif raw_v is None:
+                    slot_vals.append(fallback_val)
+                else:
+                    slot_vals.append(str(raw_v))
+            merged[key] = slot_vals
+
+        merged["filament_settings_id"] = [
+            str(fcfg.get("name") or f"Bambu PLA Basic @BBL P2S [Slot {idx}]")
+            for idx, fcfg in enumerate(filament_cfgs, start=1)
+        ]
+        merged["filament_ids"] = [
+            str(fcfg.get("filament_id") or "GFA00") for fcfg in filament_cfgs
+        ]
+        merged["filament_extruder_variant"] = [
+            str(fcfg["filament_extruder_variant"][0])
+            if isinstance(fcfg.get("filament_extruder_variant"), list)
+            and fcfg["filament_extruder_variant"]
+            else "Direct Drive Standard"
+            for fcfg in filament_cfgs
+        ]
+        merged["filament_colour"] = [
+            str(fcfg["filament_colour"][0])
+            if isinstance(fcfg.get("filament_colour"), list) and fcfg["filament_colour"]
+            else "#D9DEE6"
+            for fcfg in filament_cfgs
+        ]
+
+    merged["from"] = "project"
+    merged["name"] = "project_settings"
+    merged["printer_settings_id"] = str(
+        machine_cfg.get("printer_settings_id") or machine_cfg.get("name") or P2S_MACHINE_PROFILE
+    )
+    merged["print_settings_id"] = str(
+        process_cfg.get("print_settings_id") or process_cfg.get("name") or P2S_PROCESS_PROFILE
+    )
+    merged["printable_height"] = str(
+        machine_cfg.get("printable_height") or round(build_height_mm)
+    )
+    return merged
+
+
+def build_merged_project_settings_config(
+    profiles_dir: Path,
+    *,
+    build_height_mm: float = BUILD_VOLUME_MM[2],
+) -> bytes | None:
+    """Build complete UTF-8 ``Metadata/project_settings.config`` bytes from ``profiles_dir``."""
+    machine_path = profiles_dir / "p2s_machine.json"
+    process_path = profiles_dir / "p2s_process.json"
+    if not machine_path.is_file() or not process_path.is_file():
+        return None
+    try:
+        machine_cfg = json.loads(machine_path.read_text(encoding="utf-8"))
+        process_cfg = json.loads(process_path.read_text(encoding="utf-8"))
+        numbered: list[tuple[int, Path]] = []
+        for cand in profiles_dir.iterdir():
+            match = _FILAMENT_SLOT_FILE_RE.match(cand.name)
+            if match and cand.is_file():
+                numbered.append((int(match.group(1)), cand))
+        numbered.sort(key=lambda item: item[0])
+        filament_cfgs = [
+            json.loads(path.read_text(encoding="utf-8")) for _, path in numbered
+        ]
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(machine_cfg, dict) or not isinstance(process_cfg, dict):
+        return None
+    merged = merge_bambu_project_settings(
+        machine_cfg,
+        process_cfg,
+        [fc for fc in filament_cfgs if isinstance(fc, dict)],
+        build_height_mm=build_height_mm,
+    )
+    return (json.dumps(merged, indent=2) + "\n").encode("utf-8")
+
+
 # Backwards-compatible internal aliases
 _find_bambu_profiles_dir = find_bambu_profiles_dir
 _resolve_bambu_profile_chain = resolve_bambu_profile_chain
@@ -994,11 +1151,13 @@ __all__ = [
     "SlicerProfileOverrides",
     "_set_profile_value",
     "apply_pressure_advance_to_filament",
+    "build_merged_project_settings_config",
     "clear_bambu_profile_index_cache",
     "find_bambu_profiles_dir",
     "index_bambu_profiles",
     "inject_pressure_advance_gcode",
     "inspect_3mf_filament_hints",
+    "merge_bambu_project_settings",
     "normalize_hex_color",
     "prepare_bambu_p2s_profile_args",
     "resolve_bambu_bed_type",

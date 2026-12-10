@@ -9,6 +9,7 @@ standalone Touch-ID 3D Studio, and live watchdog monitor commands:
 - ``harness printer setup|status|forget|smoke-test|execute`` (Keychain, probes & Touch-ID execute)
 - ``harness studio serve`` (loopback 127.0.0.1 Touch-ID standalone 3D Studio server)
 - ``harness library search|show|list`` (bilingual EN+RU FTS5 CAD component catalog)
+- ``harness calibrate pa|flow1|flow2|record`` (stage-only P2S PA & Flow calibration CLI)
 - ``harness adapters sync [--check]`` (canonical ``.agents/`` mirror sync & parity check)
 """
 
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.adapter_sync import sync_adapters
+from harness.cli_calibrate import handle_calibrate_command, register_calibrate_subparsers
 from harness.cli_library import handle_library_command, register_library_subparsers
 from harness.cli_printer import (
     handle_printer_command,
@@ -232,6 +234,11 @@ def _build_parser() -> argparse.ArgumentParser:
     register_library_subparsers(sub)
 
     # ------------------------------------------------------------------
+    # harness calibrate pa|flow1|flow2|record (strictly stage-only)
+    # ------------------------------------------------------------------
+    register_calibrate_subparsers(sub)
+
+    # ------------------------------------------------------------------
     # harness adapters sync [--check]
     # ------------------------------------------------------------------
     p_adapters = sub.add_parser(
@@ -279,6 +286,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return handle_studio_command(args, repo_root)
         if args.command == "library":
             return handle_library_command(args, repo_root)
+        if args.command == "calibrate":
+            return handle_calibrate_command(args, repo_root)
         if args.command == "adapters":
             return _handle_adapters(args, repo_root)
     except (

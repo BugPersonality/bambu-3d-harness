@@ -13,7 +13,14 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from harness.config import (
     AMS_FLUSH_WARN_RATIO,
@@ -58,6 +65,16 @@ Sha256Hex = Annotated[
 HexColor = Annotated[str, Field(pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")]
 VersionTag = Annotated[str, Field(pattern=r"^v\d{3}$")]
 Vec3 = tuple[float, float, float]
+
+MAX_AMS_SLOT: int = 16
+VT_TRAY_SLOT: int = 254
+
+
+def is_valid_ams_slot(slot: int) -> bool:
+    """Return True iff ``slot`` is a valid multi-AMS slot (``1..16``) or ``vt_tray`` (``254``)."""
+    if isinstance(slot, bool) or not isinstance(slot, int):
+        return False
+    return (1 <= slot <= MAX_AMS_SLOT) or slot == VT_TRAY_SLOT
 
 
 class HarnessModel(BaseModel):
@@ -353,13 +370,23 @@ class MaterialCalibration(HarnessModel):
 
 
 class AmsSpoolSlotConfig(HarnessModel):
-    """Baseline configured spool in one of the 4 AMS 2 Pro slots."""
+    """Baseline configured spool in a multi-AMS slot (1..16) or external ``vt_tray`` (254)."""
 
-    slot: int = Field(ge=1, le=4)
+    slot: int = Field(ge=1, le=VT_TRAY_SLOT)
     material_id: str = Field(min_length=1)
     color_name: str = Field(min_length=1)
     color_hex: HexColor
     finish: Literal["satin", "matte_carbon", "gloss", "matte"] = "satin"
+
+    @field_validator("slot")
+    @classmethod
+    def _validate_slot_bounds(cls, value: int) -> int:
+        if not is_valid_ams_slot(value):
+            raise ValueError(
+                f"AMS slot must be in 1..{MAX_AMS_SLOT} (or {VT_TRAY_SLOT} for external vt_tray), "
+                f"got {value}"
+            )
+        return value
 
 
 class CalibrationProfile(HarnessModel):
@@ -620,12 +647,22 @@ class GeometryQAReport(HarnessModel):
 class FilamentUsage(HarnessModel):
     """Per-slot filament & purge consumption parsed from ``slice_info.config``."""
 
-    slot: int = Field(ge=1)
+    slot: int = Field(ge=1, le=VT_TRAY_SLOT)
     material: str = ""
     color_hex: HexColor | None = None
     used_g: float = Field(ge=0.0)
     used_m: float = Field(default=0.0, ge=0.0)
     flush_g: float = Field(default=0.0, ge=0.0)
+
+    @field_validator("slot")
+    @classmethod
+    def _validate_slot_bounds(cls, value: int) -> int:
+        if not is_valid_ams_slot(value):
+            raise ValueError(
+                f"Filament slot must be in 1..{MAX_AMS_SLOT} (or {VT_TRAY_SLOT} for external "
+                f"vt_tray), got {value}"
+            )
+        return value
 
 
 class SlicerWarning(HarnessModel):
@@ -673,6 +710,17 @@ class SlicerQAReport(HarnessModel):
     has_floating_region_warning: bool = False
     warnings: list[SlicerWarning] = Field(default_factory=list)
     message: str = ""
+
+    @field_validator("filament_slots")
+    @classmethod
+    def _validate_filament_slots(cls, value: list[int]) -> list[int]:
+        for slot in value:
+            if not is_valid_ams_slot(slot):
+                raise ValueError(
+                    f"filament_slots entry must be in 1..{MAX_AMS_SLOT} "
+                    f"(or {VT_TRAY_SLOT} for external vt_tray), got {slot}"
+                )
+        return value
 
     @model_validator(mode="after")
     def _validate_slicer_invariants(self) -> SlicerQAReport:
@@ -871,11 +919,11 @@ class EscalationPacket(HarnessModel):
 # Hardware Telemetry, AMS Trays, Pre-Flight Safety Tickets & Ledger
 # ---------------------------------------------------------------------------
 class AmsTrayInfo(HarnessModel):
-    """State of a single AMS tray (slots 1..4; MQTT tray_id 0..3) or external ``vt_tray`` (254)."""
+    """State of a single AMS tray (slots 1..16 across AMS 0..3) or external ``vt_tray`` (254)."""
 
     ams_id: int = Field(default=0, ge=0)
-    slot: int = Field(ge=1, le=254)
-    tray_id: int | None = Field(default=None, ge=0, le=254)
+    slot: int = Field(ge=1, le=VT_TRAY_SLOT)
+    tray_id: int | None = Field(default=None, ge=0, le=VT_TRAY_SLOT)
     present: bool = True
     material_type: str = ""
     tray_sub_brands: str = ""
@@ -891,25 +939,49 @@ class AmsTrayInfo(HarnessModel):
     @model_validator(mode="after")
     def _sync_slot_and_tray_id(self) -> AmsTrayInfo:
         # External virtual spool holder (MQTT vt_tray) uses tray_id=254
-        if self.tray_id == 254:
-            if self.slot not in {1, 254}:
+        if self.tray_id == VT_TRAY_SLOT:
+            if self.slot not in {1, VT_TRAY_SLOT}:
                 raise ValueError(
                     f"External spool (tray_id=254) requires slot=254 (or 1), got {self.slot}"
                 )
             return self
-        if self.slot == 254 and self.tray_id is None:
-            self.tray_id = 254
-            return self
-        if not (1 <= self.slot <= 4):
+        if self.slot == VT_TRAY_SLOT:
+            if self.tray_id is None:
+                self.tray_id = VT_TRAY_SLOT
+                return self
             raise ValueError(
-                f"AMS slot must be in 1..4 (or 254 for external vt_tray), got {self.slot}"
+                f"External spool (slot=254) requires tray_id=254, got {self.tray_id}"
             )
-        expected_tray_id = self.slot - 1
+        if not (1 <= self.slot <= MAX_AMS_SLOT):
+            raise ValueError(
+                f"AMS slot must be in 1..{MAX_AMS_SLOT} (or {VT_TRAY_SLOT} for external vt_tray), "
+                f"got {self.slot}"
+            )
+        if self.slot <= 4:
+            expected_tray_id = self.slot - 1
+            if self.tray_id is None:
+                self.tray_id = expected_tray_id
+            elif self.tray_id != expected_tray_id:
+                raise ValueError(
+                    f"tray_id ({self.tray_id}) must equal slot - 1 ({expected_tray_id})"
+                )
+            return self
+
+        derived_ams_id = (self.slot - 1) // 4
+        expected_tray_id = (self.slot - 1) % 4
+        if "ams_id" not in self.model_fields_set:
+            self.ams_id = derived_ams_id
+        elif self.ams_id != derived_ams_id:
+            raise ValueError(
+                f"ams_id ({self.ams_id}) conflicts with global slot {self.slot} "
+                f"(expected ams_id={derived_ams_id})"
+            )
         if self.tray_id is None:
             self.tray_id = expected_tray_id
         elif self.tray_id != expected_tray_id:
             raise ValueError(
-                f"tray_id ({self.tray_id}) must equal slot - 1 ({expected_tray_id})"
+                f"tray_id ({self.tray_id}) must equal (slot - 1) % 4 ({expected_tray_id}) "
+                f"for global slot {self.slot}"
             )
         return self
 
@@ -1055,6 +1127,17 @@ class StagedPrintTicket(HarnessModel):
     air_quality_advisory: str = Field(min_length=1)
     warnings: list[str] = Field(default_factory=list)
     status: Literal["staged", "started", "completed", "cancelled", "rejected"] = "staged"
+
+    @field_validator("required_ams_slots", "filament_slots")
+    @classmethod
+    def _validate_ticket_slots(cls, value: list[int]) -> list[int]:
+        for slot in value:
+            if not is_valid_ams_slot(slot):
+                raise ValueError(
+                    f"AMS slot must be in 1..{MAX_AMS_SLOT} "
+                    f"(or {VT_TRAY_SLOT} for external vt_tray), got {slot}"
+                )
+        return value
 
 
 class StagedAmsDryTicket(HarnessModel):
@@ -1413,6 +1496,8 @@ class StudioStatePayload(HarnessModel):
 
 
 __all__ = [
+    "MAX_AMS_SLOT",
+    "VT_TRAY_SLOT",
     "AirQualityTimerState",
     "AmsSpoolSlotConfig",
     "AmsTrayInfo",
@@ -1485,6 +1570,7 @@ __all__ = [
     "WatchdogHealth",
     "WatchdogMilestoneSnapshot",
     "has_incompatible_monolithic_materials",
+    "is_valid_ams_slot",
     "normalize_material_id",
     "utc_now",
 ]

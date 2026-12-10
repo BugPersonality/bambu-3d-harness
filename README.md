@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Printer-Bambu%20Lab%20P2S%20%2B%20AMS%202%20Pro-00AE42?style=flat-square" alt="Bambu Lab P2S + AMS 2 Pro" />
   <img src="https://img.shields.io/badge/Agents-Antigravity%20%C2%B7%20Codex%20%C2%B7%20Claude%20Code-6366F1?style=flat-square" alt="Antigravity, Codex, Claude Code" />
   <img src="https://img.shields.io/badge/3D%20Studio-MCP%20App%20(React%20%2B%20R3F)-0EA5E9?style=flat-square" alt="3D Studio MCP App" />
-  <img src="https://img.shields.io/badge/Skills%20%26%20MCP-7%20%D1%81%D0%BA%D0%B8%D0%BB%D0%BB%D0%BE%D0%B2%20%C2%B7%2031%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82-F59E0B?style=flat-square" alt="7 skills and 31 MCP tools" />
+  <img src="https://img.shields.io/badge/Skills%20%26%20MCP-7%20%D1%81%D0%BA%D0%B8%D0%BB%D0%BB%D0%BE%D0%B2%20%C2%B7%2036%20%D0%B8%D0%BD%D1%81%D1%82%D1%80%D1%83%D0%BC%D0%B5%D0%BD%D1%82%D0%BE%D0%B2-F59E0B?style=flat-square" alt="7 skills and 36 MCP tools" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-2563EB?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -25,7 +25,7 @@
 
 > [!IMPORTANT]
 > **Кросс-клиентская граница «нулевого самоодобрения» (Antigravity + Codex App + Codex CLI + Claude Code).**
-> Все `14` инструментов управления железом (`app_start_print`, `app_start_ams_drying`, `app_pause_print`, `app_resume_print`, `app_stop_print`, `app_skip_objects` и др.) имеют `visibility: ["app"]`:
+> Все `15` инструментов управления железом (`app_start_print`, `app_start_ams_drying`, `app_pause_print`, `app_resume_print`, `app_stop_print`, `app_skip_objects`, `app_waive_tier3_review` и др.) имеют `visibility: ["app"]`:
 > - **Non-UI клиенты (Codex CLI, Codex App, Claude Code):** сервер проверяет MCP-capability `io.modelcontextprotocol/ui`, полностью скрывает все `app_*` из `list_tools()` и жёстко отклоняет прямые вызовы (`ui_session_required`).
 > - **Antigravity IDE (встроенный 3D Studio):** на каждую UI-сессию выпускается одноразовый 256-битный `ui_session_token`, который встраивается строго в `ui://3d-harness/studio.html` и сверяется через `hmac.compare_digest` (никогда не утекает в ответы LLM или логи).
 > - **Автономный 3D Studio и CLI (`harness studio serve`, `harness printer execute`):** локальный loopback-сервер `127.0.0.1` с проверкой `Origin`, `Sec-Fetch-Site: same-origin`, `HttpOnly; SameSite=Strict` cookie и нативным подтверждением **macOS Touch ID / системного пароля (`LocalAuthentication`)** на разблокировку сессии и на каждое физическое действие принтера.
@@ -42,10 +42,10 @@ flowchart LR
 ```
 
 - **1. Бриф без инженерного жаргона** — агент ищет готовые аналоги, уточняет только реально важные компромиссы через понятные вилки `A / B` с бытовыми ориентирами (монета €1, банковская карта, батарейка AA) и фиксирует неизменяемый раздел `## Original User Request` в `projects/`.
-- **2. Сборка геометрии в песочнице** — параметрический `build123d`, органические гибриды на `manifold3d` или FDM-оптимизированные силовые кронштейны (`topology-optimization`) собираются в изолированном подпроцессе с экспортом Z-up `.step`, `.3mf`, `.stl` и `preview.glb`.
-- **3. 3-уровневая верификация и Circuit Breaker** — детерминированный Tier 1 Geometry QA (стенки, свесы, островки, зона резака, устойчивость по каждому телу), Tier 2 безголовый Bambu Studio CLI и независимый `fresh-context` визуальный критик по диагностическому Render Pack. Автономные правки останавливаются после 3 попыток, осцилляции или 2 ухудшений подряд.
+- **2. Сборка геометрии в песочнице** — параметрический `build123d` с поисковой библиотекой крепежей, шарниров, рельсов (Picatinny/Arca/DIN/2020) и шестерён (`py_gearworks`), органические гибриды на `manifold3d`, 1-шаговый ортотропный FEA sanity-check (`run_structural_fea`) и FDM-оптимизация (`topology-optimization`) собираются в изолированном подпроцессе с экспортом Z-up `.step`, `.3mf`, `.stl` и `preview.glb`.
+- **3. 3-уровневая верификация и Circuit Breaker** — детерминированный Tier 1 Geometry QA (стенки, свесы, островки, хрупкие выступы, узкие flex-слоты, кинематический `escape-sweep`, зона резака, устойчивость по каждому телу), Tier 2 безголовый Bambu Studio CLI (включая опциональную послойную G-code PIP-проверку) и независимый `fresh-context` визуальный критик по диагностическому Render Pack (плюс опциональная пост-QA витрина и взрыв-схемы в **Blender 5.x** Cycles + AgX). Автономные правки останавливаются после 3 попыток, осцилляции или 2 ухудшений подряд.
 - **4. Pre-Flight в 3D Studio** — осмотр модели на виртуальном столе P2S с картой свесов, сечениями X/Y/Z, 3D-штангенциркулем, переключателем `Assembly / Plate` и пространственными пинами правок, после чего вы сами запускаете печать или сушку.
-- **5. Мониторинг P5 и калибровочное ретро P6** — детерминированный watchdog (`0` LLM-токенов, по умолчанию в режиме `advisory-only` без автономных пауз) фиксирует телеметрию и снимки камеры, а после печати фото и замеры штангенциркулем разделяют правку конкретной детали (`v+1`) от подтверждённых человеком обновлений `workshop/`.
+- **5. Мониторинг P5, учёт катушек и калибровочное ретро P6** — детерминированный watchdog (`0` LLM-токенов, по умолчанию `advisory-only`), учёт расхода катушек (**Spoolman HTTP** или локальный `~/.local/share/3d-harness/spools.json` для мульти-AMS `1..16` + внешнего держателя `254`), stage-only CLI-калибровка PA/Flow (`harness calibrate pa|flow1|flow2|record`) и разбор после печати в подтверждаемые человеком патчи `workshop/`.
 
 > [!TIP]
 > **Быстрые черновики без потери качества:** для простых измеренных деталей выбирается быстрый поток `T1_express`, одновызовная сборка `build_cad_iteration(..., run_qa=True, render_on_pass="python")` пропускает тяжёлый рендер Playwright на черновиках и 10-минутных **Fit-Test Coupon**, а на релизных кандидатах включается полный `render_on_pass="auto"` и сильный `fresh-context` критик.
@@ -76,7 +76,8 @@ flowchart LR
 - **Node.js 22+** и **pnpm**
 - **`ffmpeg`** (`brew install ffmpeg`) — для захвата кадров с камеры P2S по RTSPS `:322`
 - Опционально для локального Tier 2 слайсинга: `brew install --cask bambu-studio`
-- Опционально для Track C топологической оптимизации (SIMP + Langelaar): `make sync-topopt` (`uv sync --extra topopt`)
+- Опционально для Track C топологической оптимизации (SIMP + Langelaar) и 1-шагового FEA (`run_structural_fea`): `make sync-topopt` (`uv sync --extra topopt`)
+- Опционально для пост-QA витринных рендеров и взрыв-схем (`renders/showcase/`): **Blender 5.x** (при отсутствии мягко деградирует в `blender_unavailable`)
 
 ### Установка и полная проверка
 
@@ -117,7 +118,7 @@ make check
   uv run harness studio serve
   ```
 
-  MCP-сервер поднимает **17 модельных** и **14 аппаратных (`app`-only)** инструментов (**31 всего**) плюс UI-ресурс **3D Studio** поверх `stdio`. После обновления исходников проверьте перезапуск MCP-сервера через `make restart-mcp`.
+  MCP-сервер поднимает **21 модельный** и **15 аппаратных (`app`-only)** инструментов (**36 всего**) плюс UI-ресурс **3D Studio** поверх `stdio`. После обновления исходников проверьте перезапуск MCP-сервера через `make restart-mcp`.
 
 ### Подключение принтера P2S и основные CLI-утилиты
 
@@ -127,8 +128,10 @@ uv run harness printer setup
 uv run harness printer status
 uv run harness printer smoke-test    # read-only проверка MQTT / FTPS / камеры без запуска печати
 
-# Проекты, память, блокировки и мониторинг P5
+# Проекты, библиотека CAD, калибровка PA/Flow (stage-only), память и мониторинг P5
 uv run harness project --help
+uv run harness library search "<запрос>"
+uv run harness calibrate pa|flow1|flow2|record --help
 uv run harness memory search "<запрос>"
 uv run harness print watch --project <project_id>
 uv run harness check-lock <путь>
@@ -172,10 +175,10 @@ uv run harness check-lock <путь>
 </details>
 
 <details>
-<summary><strong>MCP-инструменты и безопасность (17 модельных + 14 аппаратных = 31)</strong></summary>
+<summary><strong>MCP-инструменты и безопасность (21 модельный + 15 аппаратных = 36)</strong></summary>
 
-- **17 модельных инструментов** *(видны агентам)*: управление проектами (`list_projects`, `create_project`, `get_project_state`, `log_decision`, `open_studio`), моделирование и QA (`build_cad_iteration`, `run_topology_optimization`, `run_geometry_qa`, `run_slicer_qa`, `generate_render_pack`, `get_iteration_evidence`, `log_critic_review`), подготовка печати и мониторинг (`stage_print_job`, `stage_ams_dry`, `get_printer_telemetry`, `get_print_monitor_status`, `pause_print` — строго по подтверждённому алерту watchdog).
-- **14 аппаратных инструментов** *(`visibility: ["app"]`, доступны только человеку в 3D Studio / под Touch ID)*: запуск и управление печатью/сушкой (`app_start_print`, `app_start_ams_drying`, `app_pause_print`, `app_resume_print`, `app_stop_print`, `app_skip_objects`, `app_set_chamber_light`, `app_capture_bed_snapshot`, `app_acknowledge_watchdog_alert`) и интерактивные действия Studio (`app_get_studio_state`, `app_get_artifact_b64`, `app_save_feedback_pin`, `app_open_in_bambu_studio`, `app_select_concept`).
+- **21 модельный инструмент** *(видны агентам)*: управление проектами и базой знаний (`list_projects`, `create_project`, `get_project_state`, `log_decision`, `open_studio`, `search_cad_library`, `get_cad_component`, `search_workshop_memory`), моделирование, FEA и QA (`build_cad_iteration`, `run_topology_optimization`, `run_structural_fea`, `run_geometry_qa`, `run_slicer_qa`, `generate_render_pack`, `get_iteration_evidence`, `log_critic_review`), подготовка печати и мониторинг (`stage_print_job`, `stage_ams_dry`, `get_printer_telemetry`, `get_print_monitor_status`, `pause_print` — строго по подтверждённому алерту watchdog).
+- **15 аппаратных инструментов** *(`visibility: ["app"]`, доступны только человеку в 3D Studio / под Touch ID)*: запуск и управление печатью/сушкой (`app_start_print`, `app_start_ams_drying`, `app_pause_print`, `app_resume_print`, `app_stop_print`, `app_skip_objects`, `app_set_chamber_light`, `app_capture_bed_snapshot`, `app_acknowledge_watchdog_alert`, `app_waive_tier3_review`) и интерактивные действия Studio (`app_get_studio_state`, `app_get_artifact_b64`, `app_save_feedback_pin`, `app_open_in_bambu_studio`, `app_select_concept`).
 
 </details>
 

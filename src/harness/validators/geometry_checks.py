@@ -72,6 +72,13 @@ DEFAULT_WRAPPING_EXCLUDE_RECT_MM: tuple[float, float, float, float] = (
     216.0,
     256.0,
 )
+DEFAULT_MIN_SLOT_GAP_MM: float = 0.45
+MIN_SLOT_AREA_MM2: float = 0.12
+MIN_SLOT_CORE_AREA_MM2: float = 0.03
+SLOT_CORE_EROSION_MM: float = 0.02
+MIN_SLOT_CONTACT_RATIO: float = 0.70
+MIN_SLOT_LONG_DIM_MM: float = 1.0
+SLOT_GAP_EPS_MM: float = 0.005
 
 
 @dataclass(frozen=True)
@@ -124,8 +131,18 @@ class OverhangCheckResult:
 
 
 @dataclass(frozen=True)
+class NarrowSlotSummary:
+    """Detected narrow 2D air slot / compliant flex gap below minimum FDM clearance."""
+
+    z_mm: float
+    estimated_width_mm: float
+    area_mm2: float
+    location_cad_mm: Vec3
+
+
+@dataclass(frozen=True)
 class ZSliceCheckResult:
-    """Layered 2D Z-slice analysis: walls, floating islands, bridges, and cantilevers."""
+    """Layered 2D Z-slice analysis: walls, floating islands, bridges, cantilevers, and slots."""
 
     slices: list[tuple[float, BaseGeometry]]
     walls: WallThicknessSummary
@@ -133,6 +150,7 @@ class ZSliceCheckResult:
     max_bridge_span_mm: float
     max_cantilever_mm: float
     findings: list[QAFinding] = field(default_factory=list)
+    narrow_slots: list[NarrowSlotSummary] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -151,6 +169,119 @@ def resolve_wall_thresholds_mm(profile: CalibrationProfile) -> tuple[float, floa
         return (WALL_HARD_FAIL_MM, WALL_WARN_MM)
     scale = profile.nozzle_diameter_mm / NOZZLE_DIAMETER_MM
     return (round(WALL_HARD_FAIL_MM * scale, 3), round(WALL_WARN_MM * scale, 3))
+
+
+def resolve_min_slot_gap_mm(
+    material: str,
+    profile: CalibrationProfile,
+) -> float:
+    """Return minimum safe 2D air-slot / flex-gap width (mm) below which beads may fuse."""
+    mat_id = normalize_material_id(material)
+    mat_cal = profile.materials.get(mat_id)
+    for owner in (mat_cal, profile):
+        if owner is None:
+            continue
+        raw = getattr(owner, "print_in_place_gap_mm", None)
+        if (
+            isinstance(raw, (int, float))
+            and not isinstance(raw, bool)
+            and math.isfinite(raw)
+            and raw > 0.05
+        ):
+            return round(float(raw), 3)
+    if abs(profile.nozzle_diameter_mm - NOZZLE_DIAMETER_MM) < 1e-6:
+        return DEFAULT_MIN_SLOT_GAP_MM
+    scale = profile.nozzle_diameter_mm / NOZZLE_DIAMETER_MM
+    return round(DEFAULT_MIN_SLOT_GAP_MM * scale, 3)
+
+
+def _estimate_slot_width_mm(slot_poly: Polygon, upper_width_mm: float) -> float:
+    """Estimate maximum inscribed width (mm) of a 2D slot polygon via erosion binary search."""
+    lo = 0.01
+    hi = max(lo, 0.5 * upper_width_mm)
+    for _ in range(9):
+        mid = 0.5 * (lo + hi)
+        if slot_poly.buffer(-mid).is_empty:
+            hi = mid
+        else:
+            lo = mid
+    return round(2.0 * hi, 3)
+
+
+def _slice_signature(
+    geom: BaseGeometry,
+) -> tuple[float, float, float, float, float, float, int, int] | None:
+    if geom.is_empty:
+        return None
+    polys = iter_polygons(geom)
+    if not polys:
+        return None
+    b = geom.bounds
+    return (
+        round(float(geom.area), 3),
+        round(float(geom.length), 3),
+        round(float(b[0]), 2),
+        round(float(b[1]), 2),
+        round(float(b[2]), 2),
+        round(float(b[3]), 2),
+        len(polys),
+        sum(len(p.interiors) for p in polys),
+    )
+
+
+def detect_narrow_slots_2d(
+    geom: BaseGeometry,
+    min_slot_gap_mm: float = DEFAULT_MIN_SLOT_GAP_MM,
+) -> list[Polygon]:
+    """Detect narrow 2D air slots / flex gaps (width < ``min_slot_gap_mm``) via mitre closing.
+
+    Computes ``geom.buffer(+r).buffer(-r).difference(geom)`` with mitre joins (which
+    eliminates 90-degree concave L-bracket corner spandrels) and filters out exterior
+    rounded fillets, tessellation slivers, and tiny acute V-notch apexes by requiring:
+    - Non-degenerate area (``>= MIN_SLOT_AREA_MM2``) and eroded core area
+    - High solid-wall boundary contact ratio (``>= MIN_SLOT_CONTACT_RATIO``)
+    - Minimum longitudinal span (``>= MIN_SLOT_LONG_DIM_MM``)
+    """
+    if geom.is_empty or min_slot_gap_mm <= 0.05:
+        return []
+    radius = max(0.01, (min_slot_gap_mm - SLOT_GAP_EPS_MM) / 2.0)
+    try:
+        closed = geom.buffer(radius, join_style="mitre", mitre_limit=2.0).buffer(
+            -radius, join_style="mitre", mitre_limit=2.0
+        )
+        gap_diff = closed.difference(geom)
+    except Exception:
+        return []
+    if gap_diff.is_empty:
+        return []
+
+    solid_boundary_band = geom.boundary.buffer(0.03)
+    slots: list[Polygon] = []
+    for comp in iter_polygons(gap_diff):
+        if comp.area < MIN_SLOT_AREA_MM2:
+            continue
+        core = comp.buffer(-SLOT_CORE_EROSION_MM)
+        if core.is_empty or core.area < MIN_SLOT_CORE_AREA_MM2:
+            continue
+        perim = float(comp.boundary.length)
+        if perim <= 1e-6:
+            continue
+        contact_len = float(comp.boundary.intersection(solid_boundary_band).length)
+        if (contact_len / perim) < MIN_SLOT_CONTACT_RATIO:
+            continue
+        mrr = comp.minimum_rotated_rectangle
+        if isinstance(mrr, Polygon) and len(mrr.exterior.coords) >= 4:
+            coords = list(mrr.exterior.coords)
+            e1 = float(Point(coords[0]).distance(Point(coords[1])))
+            e2 = float(Point(coords[1]).distance(Point(coords[2])))
+            long_dim = max(e1, e2)
+        else:
+            bx0, by0, bx1, by1 = comp.bounds
+            long_dim = max(bx1 - bx0, by1 - by0)
+        if long_dim < MIN_SLOT_LONG_DIM_MM:
+            continue
+        slots.append(comp)
+    return slots
 
 
 def resolve_purge_exclusion_y_mm(profile: CalibrationProfile | None = None) -> float:
@@ -1427,6 +1558,7 @@ def analyze_z_slices(
     wall_target_mm = get_min_wall_mm(mat_id, profile=profile)
     bridge_limit_mm = get_bridge_limit_mm(mat_id, profile=profile)
     wall_hard_fail_mm, wall_warn_mm = resolve_wall_thresholds_mm(profile)
+    min_slot_gap_mm = resolve_min_slot_gap_mm(mat_id, profile)
 
     slices: list[tuple[float, BaseGeometry]] = []
     if manifold is not None:
@@ -1439,6 +1571,7 @@ def analyze_z_slices(
     raw_fail: list[tuple[float, Polygon]] = []
     raw_warn: list[tuple[float, Polygon]] = []
     raw_target: list[tuple[float, Polygon]] = []
+    raw_narrow_slots: list[tuple[float, Polygon]] = []
     slice_geom_by_z: dict[float, BaseGeometry] = {}
     floating_islands: list[FloatingIsland] = []
     max_bridge_span_mm = 0.0
@@ -1465,6 +1598,9 @@ def analyze_z_slices(
 
     prev_z: float | None = None
     prev_geom: BaseGeometry | None = None
+    prev_slot_sig: tuple[float, float, float, float, float, float, int, int] | None = None
+    prev_slot_geom: BaseGeometry | None = None
+    prev_slot_polys: list[Polygon] = []
     for z, geom in slices:
         if not geom.is_empty:
             slice_geom_by_z[z] = geom
@@ -1474,6 +1610,25 @@ def analyze_z_slices(
                 raw_warn.append((z, p))
             for p in morphological_thin_regions(geom, wall_target_mm):
                 raw_target.append((z, p))
+
+            # Reuse existing Z-slice polygons for 2D narrow flex-slot detection (cache prismatic)
+            sig = _slice_signature(geom)
+            reuse_prev_slots = False
+            if sig is not None and sig == prev_slot_sig and prev_slot_geom is not None:
+                try:
+                    if float(geom.symmetric_difference(prev_slot_geom).area) <= 1e-4:
+                        reuse_prev_slots = True
+                except Exception:
+                    reuse_prev_slots = False
+            if reuse_prev_slots:
+                slot_polys = prev_slot_polys
+            else:
+                slot_polys = detect_narrow_slots_2d(geom, min_slot_gap_mm)
+                prev_slot_sig = sig
+                prev_slot_geom = geom
+                prev_slot_polys = slot_polys
+            for sp in slot_polys:
+                raw_narrow_slots.append((z, sp))
 
         if prev_geom is not None and prev_z is not None and not geom.is_empty:
             if z > z_min_mm + bed_band_z_mm:
@@ -1526,6 +1681,14 @@ def analyze_z_slices(
     )
     kept_target = filter_persistent_thin_regions(
         raw_target, min_z_span_mm=eff_min_z_span, max_z_gap_mm=max_z_gap
+    )
+    # Narrow 2D flex slots must persist vertically across >= 2 slices (min_single_area_mm2=inf
+    # prevents single-slice 43-45 deg roof-ridge peaks of teardrops/keyholes/vaults from firing).
+    kept_slots = filter_persistent_thin_regions(
+        raw_narrow_slots,
+        min_single_area_mm2=math.inf,
+        min_z_span_mm=eff_min_z_span,
+        max_z_gap_mm=max_z_gap,
     )
 
     def _ordered_candidate_geoms(kept: list[tuple[float, Polygon]]) -> list[BaseGeometry]:
@@ -1671,6 +1834,55 @@ def analyze_z_slices(
             )
         )
 
+    narrow_slot_summaries: list[NarrowSlotSummary] = []
+    if kept_slots:
+        # Deduplicate spatially across Z while preserving the narrowest slot diagnostics
+        slot_candidates: list[NarrowSlotSummary] = []
+        for z_slot, sp in kept_slots:
+            est_w = _estimate_slot_width_mm(sp, min_slot_gap_mm)
+            if est_w >= min_slot_gap_mm:
+                continue
+            rp = sp.representative_point()
+            slot_candidates.append(
+                NarrowSlotSummary(
+                    z_mm=round(float(z_slot), 3),
+                    estimated_width_mm=est_w,
+                    area_mm2=round(float(sp.area), 3),
+                    location_cad_mm=(
+                        round(float(rp.x), 3),
+                        round(float(rp.y), 3),
+                        round(float(z_slot), 3),
+                    ),
+                )
+            )
+        if slot_candidates:
+            slot_candidates.sort(
+                key=lambda s: (s.estimated_width_mm, -s.area_mm2, s.z_mm)
+            )
+            narrow_slot_summaries = slot_candidates[:32]
+            worst = narrow_slot_summaries[0]
+            findings.append(
+                QAFinding(
+                    code="NARROW_SLOT_FUSION_RISK",
+                    severity=Severity.WARN,
+                    message=(
+                        f"Detected {len(slot_candidates)} narrow 2D air slot/flex gap region(s) "
+                        f"below {min_slot_gap_mm:.2f} mm FDM clearance "
+                        f"(narrowest ~{worst.estimated_width_mm:.2f} mm at Z={worst.z_mm:.2f} mm, "
+                        f"XY=({worst.location_cad_mm[0]:.1f}, {worst.location_cad_mm[1]:.1f}) mm); "
+                        f"risk of bead fusion on {profile.nozzle_diameter_mm:g} mm nozzle."
+                    ),
+                    location_cad_mm=worst.location_cad_mm,
+                    metric_value=worst.estimated_width_mm,
+                    threshold_value=min_slot_gap_mm,
+                    suggestion=(
+                        f"Widen compliant flex slots / air gaps to >= {min_slot_gap_mm:.2f} mm "
+                        f"(>= 0.50 mm recommended for {profile.nozzle_diameter_mm:g} mm nozzle) "
+                        "or verify sliced toolpaths with G-code PIP QA."
+                    ),
+                )
+            )
+
     return ZSliceCheckResult(
         slices=slices,
         walls=walls,
@@ -1678,6 +1890,7 @@ def analyze_z_slices(
         max_bridge_span_mm=max_bridge_span_mm,
         max_cantilever_mm=max_cantilever_mm,
         findings=findings,
+        narrow_slots=narrow_slot_summaries,
     )
 
 
@@ -2137,17 +2350,25 @@ def analyze_stability(
 
 __all__ = [
     "DEFAULT_MAX_SLICES",
+    "DEFAULT_MIN_SLOT_GAP_MM",
     "DEFAULT_P2S_EXTRUDER_CLEARANCE_RADIUS_MM",
     "DEFAULT_PURGE_EXCLUSION_Y_MM",
     "DEFAULT_SLICE_RESERVE",
     "DEFAULT_WRAPPING_EXCLUDE_RECT_MM",
     "MAX_HORIZONTAL_LEVELS",
+    "MIN_SLOT_AREA_MM2",
+    "MIN_SLOT_CONTACT_RATIO",
+    "MIN_SLOT_CORE_AREA_MM2",
+    "MIN_SLOT_LONG_DIM_MM",
     "OVERHANG_HIGH_RISK_MIN_AREA_MM2",
     "OVERHANG_WARN_MIN_AREA_MM2",
     "PLATE_BOUNDS_TOL_MM",
+    "SLOT_CORE_EROSION_MM",
+    "SLOT_GAP_EPS_MM",
     "BRepStepCheckResult",
     "CutterZoneCheckResult",
     "EnvelopeCheckResult",
+    "NarrowSlotSummary",
     "OverhangCheckResult",
     "StabilityCheckResult",
     "ZSliceCheckResult",
@@ -2163,8 +2384,10 @@ __all__ = [
     "compute_com",
     "count_mesh_solids",
     "dedupe_points_3d",
+    "detect_narrow_slots_2d",
     "estimate_min_wall_mm",
     "measure_bridges_and_cantilevers",
+    "resolve_min_slot_gap_mm",
     "resolve_purge_exclusion_y_mm",
     "resolve_wall_thresholds_mm",
     "resolve_wrapping_exclude_rect_mm",

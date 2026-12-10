@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from pydantic import Field, ValidationError
+from pydantic import Field, ValidationError, model_validator
 
 from harness.config import (
     IterationFiles,
@@ -38,7 +38,12 @@ from harness.contracts import (
     PrintTelemetryLog,
     ProjectState,
     VersionTag,
+    normalize_material_id,
     utc_now,
+)
+from harness.validators.calibration_cli import (
+    CALIBRATION_RECORD_FILENAME,
+    CalibrationMeasurementRecord,
 )
 
 _CAL_RULE_RE: Final[re.Pattern[str]] = re.compile(
@@ -136,16 +141,29 @@ class PrintPostmortemRecord(HarnessModel):
 
 
 class CalibrationPatchProposal(HarnessModel):
-    """Proposed numeric tolerance update for ``workshop/printer-calibration.json``."""
+    """Proposed numeric calibration update for ``workshop/printer-calibration.json``."""
 
     material_id: str
-    fit_class: FitClass
+    fit_class: FitClass | None = None
     field_path: str
-    current_value_mm: float
-    proposed_value_mm: float
-    delta_mm: float
+    parameter: Literal["clearance", "pressure_advance_k", "flow_ratio"] = "clearance"
+    unit: str = "mm"
+    current_value: float | None = None
+    proposed_value: float | None = None
+    delta: float | None = None
+    current_value_mm: float = 0.0
+    proposed_value_mm: float = 0.0
+    delta_mm: float = 0.0
     rationale: str
     evidence_sources: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _sync_clearance_values(self) -> CalibrationPatchProposal:
+        if self.parameter == "clearance" and self.proposed_value is None:
+            self.current_value = self.current_value_mm
+            self.proposed_value = self.proposed_value_mm
+            self.delta = self.delta_mm
+        return self
 
 
 class MechanicsPatchProposal(HarnessModel):
@@ -183,6 +201,7 @@ class RetroHarvestPacket(HarnessModel):
     review_verdict_counts: dict[str, int] = Field(default_factory=dict)
     recurring_defects: dict[str, int] = Field(default_factory=dict)
     postmortems_analyzed: int = Field(default=0, ge=0)
+    calibration_records_analyzed: int = Field(default=0, ge=0)
     telemetry_logs_analyzed: int = Field(default=0, ge=0)
     print_snapshot_paths: list[str] = Field(default_factory=list)
     watchdog_summary: list[dict[str, Any]] = Field(default_factory=list)
@@ -220,10 +239,32 @@ def _load_postmortems(project_dir: Path) -> list[tuple[str, PrintPostmortemRecor
         if not (pdir.is_dir() and pm_dir.is_dir()):
             continue
         for json_file in sorted(pm_dir.glob("*.json")):
+            if json_file.name.lower() == CALIBRATION_RECORD_FILENAME:
+                continue
             rel = str(json_file.relative_to(project_dir))
             raw = json_file.read_text(encoding="utf-8")
             record = PrintPostmortemRecord.model_validate_json(raw)
             records.append((rel, record))
+    return records
+
+
+def _load_calibration_measurements(
+    project_dir: Path,
+) -> list[tuple[str, CalibrationMeasurementRecord]]:
+    """Load PA / Flow ``prints/*/postmortem/calibration.json`` measurements."""
+    records: list[tuple[str, CalibrationMeasurementRecord]] = []
+    prints_dir = project_dir / ProjectFiles.PRINTS_DIR
+    if not prints_dir.is_dir():
+        return records
+
+    for pdir in sorted(prints_dir.iterdir()):
+        cal_file = pdir / PrintFiles.POSTMORTEM_DIR / CALIBRATION_RECORD_FILENAME
+        if not (pdir.is_dir() and cal_file.is_file()):
+            continue
+        rel = str(cal_file.relative_to(project_dir))
+        raw = cal_file.read_text(encoding="utf-8")
+        record = CalibrationMeasurementRecord.model_validate_json(raw)
+        records.append((rel, record))
     return records
 
 
@@ -370,6 +411,118 @@ def _propose_calibration_patches(
                 evidence_sources=[s[1] for s in samples],
             )
         )
+    return proposals
+
+
+def _propose_extrusion_calibration_patches(
+    cal_records: list[tuple[str, CalibrationMeasurementRecord]],
+    calibration: CalibrationProfile | None,
+) -> list[CalibrationPatchProposal]:
+    """Propose human-gated ``pressure_advance_k`` and ``flow_ratio`` workshop updates."""
+    if calibration is None or not cal_records:
+        return []
+
+    pa_samples: dict[str, list[tuple[datetime, int, str, float, CalibrationMeasurementRecord]]] = {}
+    flow_samples: dict[
+        str, list[tuple[datetime, int, str, float, CalibrationMeasurementRecord]]
+    ] = {}
+    pa_mode_rank = {"flow1": 0, "flow2": 1, "combined": 2, "pa": 3}
+    flow_mode_rank = {"pa": 0, "flow1": 1, "combined": 2, "flow2": 3}
+
+    for rel_src, rec in cal_records:
+        mat_id = normalize_material_id(rec.material_id)
+        if mat_id not in calibration.materials:
+            continue
+        if rec.pressure_advance_k is not None:
+            pa_samples.setdefault(mat_id, []).append(
+                (
+                    rec.recorded_at,
+                    pa_mode_rank.get(rec.mode, 0),
+                    rel_src,
+                    round(float(rec.pressure_advance_k), 4),
+                    rec,
+                )
+            )
+        if rec.flow_ratio is not None:
+            flow_samples.setdefault(mat_id, []).append(
+                (
+                    rec.recorded_at,
+                    flow_mode_rank.get(rec.mode, 0),
+                    rel_src,
+                    round(float(rec.flow_ratio), 4),
+                    rec,
+                )
+            )
+
+    proposals: list[CalibrationPatchProposal] = []
+    for mat_id in sorted(set(pa_samples) | set(flow_samples)):
+        mat_cal = calibration.materials[mat_id]
+
+        if mat_id in pa_samples:
+            ordered_pa = sorted(pa_samples[mat_id], key=lambda item: (item[0], item[1], item[2]))
+            latest_pa = ordered_pa[-1]
+            proposed_k = latest_pa[3]
+            current_k = mat_cal.pressure_advance_k
+            if current_k is None or abs(proposed_k - current_k) >= 1e-4:
+                delta_k = round(proposed_k - current_k, 4) if current_k is not None else None
+                rec_latest = latest_pa[4]
+                proposals.append(
+                    CalibrationPatchProposal(
+                        material_id=mat_id,
+                        fit_class=None,
+                        field_path=f"materials.{mat_id}.pressure_advance_k",
+                        parameter="pressure_advance_k",
+                        unit="K",
+                        current_value=current_k,
+                        proposed_value=proposed_k,
+                        delta=delta_k,
+                        rationale=(
+                            f"Recorded PA calibration measurement (K={proposed_k:.4f}, "
+                            f"print {rec_latest.print_id}, mode={rec_latest.mode}) for {mat_id}; "
+                            "human-gated proposal for workshop/printer-calibration.json."
+                        ),
+                        evidence_sources=[item[2] for item in ordered_pa],
+                    )
+                )
+
+        if mat_id in flow_samples:
+            ordered_flow = sorted(
+                flow_samples[mat_id], key=lambda item: (item[0], item[1], item[2])
+            )
+            latest_flow = ordered_flow[-1]
+            proposed_flow = latest_flow[3]
+            current_flow = mat_cal.flow_ratio
+            if current_flow is None or abs(proposed_flow - current_flow) >= 1e-4:
+                delta_flow = (
+                    round(proposed_flow - current_flow, 4) if current_flow is not None else None
+                )
+                rec_latest = latest_flow[4]
+                pass_bits: list[str] = []
+                if rec_latest.pass1_selected_pct is not None:
+                    pass_bits.append(f"pass1={rec_latest.pass1_selected_pct:+g}%")
+                if rec_latest.pass2_selected_pct is not None:
+                    pass_bits.append(f"pass2={rec_latest.pass2_selected_pct:+g}%")
+                pass_detail = f", {', '.join(pass_bits)}" if pass_bits else ""
+                proposals.append(
+                    CalibrationPatchProposal(
+                        material_id=mat_id,
+                        fit_class=None,
+                        field_path=f"materials.{mat_id}.flow_ratio",
+                        parameter="flow_ratio",
+                        unit="ratio",
+                        current_value=current_flow,
+                        proposed_value=proposed_flow,
+                        delta=delta_flow,
+                        rationale=(
+                            f"Recorded Flow calibration measurement (flow_ratio={proposed_flow:.4f}"
+                            f", print {rec_latest.print_id}, mode={rec_latest.mode}{pass_detail}) "
+                            f"for {mat_id}; human-gated proposal for "
+                            "workshop/printer-calibration.json."
+                        ),
+                        evidence_sources=[item[2] for item in ordered_flow],
+                    )
+                )
+
     return proposals
 
 
@@ -570,11 +723,28 @@ def _render_retro_markdown(
         lines.append("- _No numeric tolerance changes proposed._")
     else:
         for patch in cal_proposals:
-            lines.append(
-                f"- `{patch.field_path}`: `{patch.current_value_mm} mm` -> "
-                f"`{patch.proposed_value_mm} mm` (delta `{patch.delta_mm:+.3f} mm`) — "
-                f"{patch.rationale}"
-            )
+            if patch.parameter == "clearance":
+                lines.append(
+                    f"- `{patch.field_path}`: `{patch.current_value_mm} mm` -> "
+                    f"`{patch.proposed_value_mm} mm` (delta `{patch.delta_mm:+.3f} mm`) — "
+                    f"{patch.rationale}"
+                )
+            else:
+                cur_str = (
+                    "unset (null)"
+                    if patch.current_value is None
+                    else f"{patch.current_value:.4f}"
+                )
+                prop_str = (
+                    f"{patch.proposed_value:.4f}"
+                    if patch.proposed_value is not None
+                    else "unset"
+                )
+                delta_str = "" if patch.delta is None else f" (delta `{patch.delta:+.4f}`)"
+                lines.append(
+                    f"- `{patch.field_path}`: `{cur_str}` -> `{prop_str}`{delta_str} — "
+                    f"{patch.rationale}"
+                )
 
     if mechanics_proposals:
         lines.extend(
@@ -633,6 +803,7 @@ def harvest_retro(
     verdict_counts = dict(sorted(Counter(r.verdict.value for _, r in reviews).items()))
 
     postmortems = _load_postmortems(resolved_dir)
+    cal_records = _load_calibration_measurements(resolved_dir)
     telemetry_logs = _load_telemetry_logs(resolved_dir)
     snapshot_paths = _discover_print_snapshots(resolved_dir, telemetry_logs)
     watchdog_summary: list[dict[str, Any]] = [
@@ -685,7 +856,9 @@ def harvest_retro(
 
     existing_rules = _parse_existing_cal_rules(ws_dir / "printer-profile.md")
 
-    cal_proposals = _propose_calibration_patches(postmortems, calibration)
+    cal_proposals = _propose_calibration_patches(
+        postmortems, calibration
+    ) + _propose_extrusion_calibration_patches(cal_records, calibration)
     mech_proposals = _propose_mechanics_patches(postmortems, calibration)
     ace_proposals = _propose_ace_deltas(
         postmortems, reviews, telemetry_logs, existing_rules, date_tag
@@ -708,6 +881,7 @@ def harvest_retro(
         review_verdict_counts=verdict_counts,
         recurring_defects=recurring_defects,
         postmortems_analyzed=len(postmortems),
+        calibration_records_analyzed=len(cal_records),
         telemetry_logs_analyzed=len(telemetry_logs),
         print_snapshot_paths=snapshot_paths,
         watchdog_summary=watchdog_summary,

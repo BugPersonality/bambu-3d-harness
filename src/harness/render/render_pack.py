@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import struct
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Mapping, Sequence
@@ -68,7 +69,7 @@ from harness.guards._artifact_proofs import resolve_contained
 from harness.guards.lock_guard import assert_path_unlocked
 from harness.io_atomic import atomic_write_bytes, atomic_write_text, sha256_bytes, sha256_file
 from harness.mesh.io import load_mesh_cad_mm
-from harness.mesh.slicing import build_manifold_safe, slice_plane_to_shapely
+from harness.mesh.slicing import build_manifold_safe, iter_polygons, slice_plane_to_shapely
 from harness.project import get_iteration_dir
 from harness.render.panels import (
     ACCENT_AMBER,
@@ -77,6 +78,7 @@ from harness.render.panels import (
     ACCENT_EMERALD,
     ACCENT_RED,
     BG_CANVAS,
+    ColoredSectionLayer,
     draw_axes_triad,
     draw_dimension_callouts,
     draw_header,
@@ -167,6 +169,16 @@ def _normalize_extra_slices(
 
 
 @dataclass(frozen=True)
+class _ColorBodySource:
+    """Single color-grouped sub-mesh & manifold for multi-color Sheet 3 / Sheet 5 slicing."""
+
+    rgb: tuple[int, int, int]
+    label: str
+    mesh: trimesh.Trimesh
+    manifold: manifold3d.Manifold | None
+
+
+@dataclass(frozen=True)
 class _SheetContext:
     mesh: trimesh.Trimesh
     verts: np.ndarray
@@ -193,6 +205,8 @@ class _SheetContext:
     boxes: tuple[tuple[int, int, int, int], ...]
     meta_sub: str
     pw_captures: dict[str, Image.Image] | None
+    color_bodies: tuple[_ColorBodySource, ...] = ()
+    color_legend: tuple[tuple[tuple[int, int, int], str], ...] = ()
 
 
 _VIEW_ASSET_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -210,8 +224,133 @@ def _hex_to_rgb_tuple(hex_color: str) -> tuple[int, int, int] | None:
         return None
 
 
+def _extract_glb_color0_face_colors_rgb(
+    model_file: Path, expected_tris: int
+) -> np.ndarray | None:
+    """Directly read glTF 2.0 ``COLOR_0`` vertex colors from a GLB binary chunk.
+
+    Handles the case where ``trimesh`` loads a primitive containing both ``material``
+    and ``COLOR_0`` into ``TextureVisuals`` and drops ``vertex_colors``.
+    """
+    if model_file.suffix.lower() != ".glb":
+        return None
+    try:
+        raw = model_file.read_bytes()
+    except OSError:
+        return None
+    if len(raw) < 28 or raw[:4] != b"glTF":
+        return None
+
+    json_len, json_type = struct.unpack_from("<II", raw, 12)
+    if json_type != 0x4E4F534A or 20 + json_len > len(raw):
+        return None
+    try:
+        doc = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+    bin_off = 20 + json_len
+    if bin_off + 8 > len(raw):
+        return None
+    bin_len, bin_type = struct.unpack_from("<II", raw, bin_off)
+    if bin_type != 0x004E4942 or bin_off + 8 + bin_len > len(raw):
+        return None
+    bin_buf = raw[bin_off + 8 : bin_off + 8 + bin_len]
+
+    accessors = doc.get("accessors", [])
+    views = doc.get("bufferViews", [])
+    comp_dtypes: dict[int, tuple[np.dtype[Any], float]] = {
+        5121: (np.dtype("<u1"), 1.0),
+        5123: (np.dtype("<u2"), 255.0 / 65535.0),
+        5125: (np.dtype("<u4"), 1.0),
+        5126: (np.dtype("<f4"), 255.0),
+    }
+    type_counts = {"SCALAR": 1, "VEC3": 3, "VEC4": 4}
+
+    def _read_accessor(acc_idx: int) -> tuple[np.ndarray, int] | None:
+        if not (0 <= acc_idx < len(accessors)):
+            return None
+        acc = accessors[acc_idx]
+        bv_idx = acc.get("bufferView")
+        if bv_idx is None or not (0 <= bv_idx < len(views)):
+            return None
+        bv = views[bv_idx]
+        comp_type = int(acc.get("componentType", 0))
+        acc_type = str(acc.get("type", ""))
+        if comp_type not in comp_dtypes or acc_type not in type_counts:
+            return None
+        dtype, _scale = comp_dtypes[comp_type]
+        n_comp = type_counts[acc_type]
+        count = int(acc.get("count", 0))
+        if count <= 0:
+            return None
+        byte_off = int(bv.get("byteOffset", 0)) + int(acc.get("byteOffset", 0))
+        stride = int(bv.get("byteStride") or (dtype.itemsize * n_comp))
+        if stride == dtype.itemsize * n_comp:
+            n_bytes = count * stride
+            if byte_off + n_bytes > len(bin_buf):
+                return None
+            arr = np.frombuffer(bin_buf, dtype=dtype, count=count * n_comp, offset=byte_off)
+            return (arr.reshape(count, n_comp) if n_comp > 1 else arr), comp_type
+        return None
+
+    face_chunks: list[np.ndarray] = []
+    for mesh_obj in doc.get("meshes", []):
+        for prim in mesh_obj.get("primitives", []):
+            attrs = prim.get("attributes", {})
+            c_idx = attrs.get("COLOR_0")
+            if c_idx is None:
+                return None
+            c_read = _read_accessor(int(c_idx))
+            if c_read is None:
+                return None
+            vc_raw, c_type = c_read
+            if vc_raw.ndim != 2 or vc_raw.shape[1] < 3:
+                return None
+            vc_f = vc_raw[:, :3].astype(np.float32)
+            if c_type == 5126:
+                if float(vc_f.max()) <= 1.0 + 1e-4:
+                    vc_f = vc_f * 255.0
+            elif c_type == 5123:
+                vc_f = vc_f * (255.0 / 65535.0)
+
+            idx_acc = prim.get("indices")
+            if idx_acc is not None:
+                i_read = _read_accessor(int(idx_acc))
+                if i_read is None:
+                    return None
+                indices_arr = i_read[0].astype(np.int64).ravel()
+                if len(indices_arr) % 3 != 0:
+                    return None
+                tri_idx = indices_arr.reshape(-1, 3)
+            else:
+                if len(vc_f) % 3 != 0:
+                    return None
+                tri_idx = np.arange(len(vc_f), dtype=np.int64).reshape(-1, 3)
+
+            if int(tri_idx.max()) >= len(vc_f):
+                return None
+            # Assign each triangle its majority/median vertex color cleanly (preserves crisp bands)
+            tri_c = vc_f[tri_idx]  # (T, 3, 3)
+            face_rgb = np.median(tri_c, axis=1)
+            face_chunks.append(np.clip(np.round(face_rgb), 0, 255).astype(np.uint8))
+
+    if not face_chunks:
+        return None
+    combined = np.vstack(face_chunks)
+    if len(combined) != expected_tris:
+        return None
+    sample = combined[:: max(1, len(combined) // 4096)]
+    if len(np.unique(sample, axis=0)) < 2 and len(np.unique(combined, axis=0)) < 2:
+        return None
+    return combined
+
+
 def _extract_glb_face_colors_rgb(model_file: Path, expected_tris: int) -> np.ndarray | None:
     """Extract per-face ``(F, 3) uint8`` RGB colors from a multi-color GLB/GLTF file."""
+    direct_color0 = _extract_glb_color0_face_colors_rgb(model_file, expected_tris)
+    if direct_color0 is not None:
+        return direct_color0
     try:
         loaded = trimesh.load(str(model_file), process=False)
     except Exception:
@@ -496,6 +635,296 @@ def _extract_model_face_colors_rgb(
         if sibling_glb.is_file():
             return _extract_glb_face_colors_rgb(sibling_glb, n_tris)
     return None
+
+
+def _extract_3mf_color_labels(
+    model_file: Path,
+    profile: CalibrationProfile,
+) -> dict[tuple[int, int, int], str]:
+    """Map filament/body RGB colors from a Bambu 3MF to compact legend labels."""
+    slot_rgb: dict[int, tuple[int, int, int]] = {}
+    slot_names: dict[int, str] = {}
+    for slot_cfg in profile.ams_slots:
+        rgb = _hex_to_rgb_tuple(slot_cfg.color_hex)
+        if rgb is not None:
+            slot_rgb[int(slot_cfg.slot)] = rgb
+            name_hint = (slot_cfg.color_name or "").strip()
+            slot_names[int(slot_cfg.slot)] = (
+                f"S{slot_cfg.slot} {name_hint}" if name_hint else f"Slot {slot_cfg.slot}"
+            )
+
+    if model_file.suffix.lower() != ".3mf" or not model_file.is_file():
+        return {rgb: slot_names[s] for s, rgb in slot_rgb.items() if s in slot_names}
+
+    slot_part_names: dict[int, list[str]] = {}
+    try:
+        with zipfile.ZipFile(model_file, "r") as zf:
+            names = set(zf.namelist())
+            if "Metadata/project_settings.config" in names:
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    ps = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+                    f_cols = ps.get("filament_colour")
+                    if isinstance(f_cols, list):
+                        for idx, raw_hex in enumerate(f_cols, start=1):
+                            if isinstance(raw_hex, str):
+                                rgb = _hex_to_rgb_tuple(raw_hex)
+                                if rgb is not None:
+                                    slot_rgb[idx] = rgb
+                                    slot_names.setdefault(idx, f"Slot {idx}")
+            if "Metadata/harness_ams_overrides.json" in names:
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    ov = json.loads(
+                        zf.read("Metadata/harness_ams_overrides.json").decode("utf-8")
+                    )
+                    slots_map = ov.get("slots", ov) if isinstance(ov, dict) else {}
+                    if isinstance(slots_map, dict):
+                        for raw_k, raw_v in slots_map.items():
+                            if not isinstance(raw_v, dict):
+                                continue
+                            with contextlib.suppress(ValueError):
+                                s_idx = int(raw_k)
+                                c_hex = raw_v.get("color_hex")
+                                if isinstance(c_hex, str):
+                                    rgb = _hex_to_rgb_tuple(c_hex)
+                                    if rgb is not None:
+                                        slot_rgb[s_idx] = rgb
+                                c_name = str(raw_v.get("color_name") or "").strip()
+                                if c_name:
+                                    slot_names[s_idx] = f"S{s_idx} {c_name}"
+            if "Metadata/model_settings.config" in names:
+                with contextlib.suppress(ET.ParseError):
+                    ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                    for obj_el in ms_root.findall(".//object"):
+                        obj_name = ""
+                        obj_ext: int | None = None
+                        for md in obj_el.findall("./metadata"):
+                            k = md.attrib.get("key")
+                            if k == "name":
+                                obj_name = (md.attrib.get("value") or "").strip()
+                            elif k == "extruder":
+                                with contextlib.suppress(ValueError):
+                                    obj_ext = int(md.attrib.get("value", "1"))
+                        parts = obj_el.findall("./part")
+                        if not parts and obj_ext is not None and obj_name:
+                            slot_part_names.setdefault(obj_ext, []).append(obj_name)
+                        for part_el in parts:
+                            p_name = obj_name
+                            p_ext = obj_ext
+                            for md in part_el.findall("./metadata"):
+                                k = md.attrib.get("key")
+                                if k == "name":
+                                    p_name = (md.attrib.get("value") or "").strip() or p_name
+                                elif k == "extruder":
+                                    with contextlib.suppress(ValueError):
+                                        p_ext = int(md.attrib.get("value", "1"))
+                            if p_ext is not None and p_name:
+                                slot_part_names.setdefault(p_ext, []).append(p_name)
+    except (OSError, zipfile.BadZipFile):
+        pass
+
+    rgb_labels: dict[tuple[int, int, int], str] = {}
+    for slot_idx in sorted(slot_rgb):
+        rgb = slot_rgb[slot_idx]
+        p_names = list(dict.fromkeys(slot_part_names.get(slot_idx, [])))
+        if len(p_names) == 1:
+            lbl = f"S{slot_idx} {p_names[0]}"
+        else:
+            lbl = slot_names.get(slot_idx, f"Slot {slot_idx}")
+        rgb_labels.setdefault(rgb, lbl)
+    return rgb_labels
+
+
+def _build_color_body_sources(
+    model_file: Path,
+    verts: np.ndarray,
+    tris: np.ndarray,
+    face_colors_rgb: np.ndarray | None,
+    profile: CalibrationProfile,
+) -> tuple[tuple[_ColorBodySource, ...], tuple[tuple[tuple[int, int, int], str], ...]]:
+    """Group multi-color mesh faces into per-color sub-meshes & manifolds (calling thread)."""
+    if face_colors_rgb is None or len(face_colors_rgb) != len(tris) or len(tris) == 0:
+        return (), ()
+
+    fc = np.asarray(face_colors_rgb, dtype=np.uint8)
+    uniq_colors, first_idx, _counts = np.unique(
+        fc, axis=0, return_index=True, return_counts=True
+    )
+    if len(uniq_colors) < 2:
+        return (), ()
+
+    if len(uniq_colors) > 12:
+        fc_q = (fc // 32) * 32 + 16
+        uniq_q, first_q, counts_q = np.unique(
+            fc_q, axis=0, return_index=True, return_counts=True
+        )
+        top_order = np.argsort(-counts_q)[:8]
+        keep_order = top_order[np.argsort(first_q[top_order])]
+        palette = [(int(uniq_q[i][0]), int(uniq_q[i][1]), int(uniq_q[i][2])) for i in keep_order]
+        fc_match = fc_q
+    else:
+        order = np.argsort(first_idx)
+        palette = [
+            (int(uniq_colors[i][0]), int(uniq_colors[i][1]), int(uniq_colors[i][2]))
+            for i in order
+        ]
+        fc_match = fc
+
+    label_hints = _extract_3mf_color_labels(model_file, profile)
+
+    def _label_for_rgb(rgb: tuple[int, int, int], idx_1based: int) -> str:
+        if rgb in label_hints:
+            return label_hints[rgb]
+        best_lbl: str | None = None
+        best_dist = 18.0
+        for h_rgb, h_lbl in label_hints.items():
+            d = math.sqrt(
+                (rgb[0] - h_rgb[0]) ** 2
+                + (rgb[1] - h_rgb[1]) ** 2
+                + (rgb[2] - h_rgb[2]) ** 2
+            )
+            if d < best_dist:
+                best_dist = d
+                best_lbl = h_lbl
+        if best_lbl is not None:
+            return best_lbl
+        return f"C{idx_1based} #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+    sources: list[_ColorBodySource] = []
+    legend: list[tuple[tuple[int, int, int], str]] = []
+    for idx_c, rgb in enumerate(palette, start=1):
+        col_arr = np.array(rgb, dtype=np.uint8)
+        mask = np.all(fc_match == col_arr, axis=1)
+        sub_tris = tris[mask]
+        if len(sub_tris) == 0:
+            continue
+        used_v, inv = np.unique(sub_tris.reshape(-1), return_inverse=True)
+        sub_tm = trimesh.Trimesh(
+            vertices=verts[used_v],
+            faces=inv.reshape(-1, 3),
+            process=False,
+        )
+        sub_mf = build_manifold_safe(sub_tm)
+        lbl = _label_for_rgb(rgb, idx_c)
+        sources.append(_ColorBodySource(rgb=rgb, label=lbl, mesh=sub_tm, manifold=sub_mf))
+        legend.append((rgb, lbl))
+
+    if len(sources) < 2:
+        return (), ()
+    return tuple(sources), tuple(legend)
+
+
+def _slice_multicolor_plane(
+    mesh: trimesh.Trimesh,
+    unified_geom: BaseGeometry,
+    color_bodies: Sequence[_ColorBodySource],
+    *,
+    axis: Literal["x", "y", "z"],
+    value: float,
+    face_colors_rgb: np.ndarray | None,
+) -> tuple[ColoredSectionLayer, ...]:
+    """Slice multi-color bodies along ``axis=value`` with open-shell painted fallback."""
+    if not color_bodies:
+        return ()
+
+    layers: list[ColoredSectionLayer] = []
+    for body in color_bodies:
+        g = slice_plane_to_shapely(body.mesh, body.manifold, axis=axis, value=value)
+        if not g.is_empty:
+            layers.append(ColoredSectionLayer(geom=g, rgb=body.rgb, label=body.label))
+    if layers:
+        return tuple(layers)
+
+    if unified_geom.is_empty or face_colors_rgb is None or len(face_colors_rgb) != len(mesh.faces):
+        return ()
+
+    from shapely.geometry import box as shapely_box
+    from shapely.ops import unary_union
+
+    if axis == "x":
+        origin = np.array([value, 0.0, 0.0], dtype=np.float64)
+        normal = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        idx_h, idx_v = 1, 2
+    elif axis == "y":
+        origin = np.array([0.0, value, 0.0], dtype=np.float64)
+        normal = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        idx_h, idx_v = 0, 2
+    else:
+        origin = np.array([0.0, 0.0, value], dtype=np.float64)
+        normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        idx_h, idx_v = 0, 1
+
+    try:
+        segments, face_ids = trimesh.intersections.mesh_plane(
+            mesh,
+            plane_normal=normal,
+            plane_origin=origin,
+            return_faces=True,
+        )
+    except Exception:
+        return ()
+    if segments is None or len(segments) == 0:
+        return ()
+
+    palette_arr = np.array([b.rgb for b in color_bodies], dtype=np.int32)
+    seg_mids_2d = 0.5 * (segments[:, 0, [idx_h, idx_v]] + segments[:, 1, [idx_h, idx_v]])
+    seg_cols = face_colors_rgb[np.asarray(face_ids, dtype=np.int64)].astype(np.int32)
+    diffs = seg_cols[:, None, :] - palette_arr[None, :, :]
+    seg_body_idx = np.argmin(np.sum(diffs * diffs, axis=2), axis=1)
+
+    per_body_polys: dict[int, list[BaseGeometry]] = {}
+    for poly in iter_polygons(unified_geom):
+        px0, py0, px1, py1 = poly.bounds
+        in_bb = (
+            (seg_mids_2d[:, 0] >= px0 - 0.5)
+            & (seg_mids_2d[:, 0] <= px1 + 0.5)
+            & (seg_mids_2d[:, 1] >= py0 - 0.5)
+            & (seg_mids_2d[:, 1] <= py1 + 0.5)
+        )
+        sub_idx = np.flatnonzero(in_bb)
+        if len(sub_idx) == 0:
+            sub_idx = np.arange(len(seg_mids_2d))
+        present = np.unique(seg_body_idx[sub_idx])
+        if len(present) == 1:
+            per_body_polys.setdefault(int(present[0]), []).append(poly)
+            continue
+
+        means_u = [
+            float(np.mean(seg_mids_2d[sub_idx[seg_body_idx[sub_idx] == b], 0])) for b in present
+        ]
+        means_v = [
+            float(np.mean(seg_mids_2d[sub_idx[seg_body_idx[sub_idx] == b], 1])) for b in present
+        ]
+        split_v = (max(means_v) - min(means_v)) >= (max(means_u) - min(means_u))
+        ordered = sorted(
+            zip(present, means_v if split_v else means_u, strict=True),
+            key=lambda item: item[1],
+        )
+        mids = [0.5 * (ordered[i][1] + ordered[i + 1][1]) for i in range(len(ordered) - 1)]
+        lo_all = (py0 - 1.0) if split_v else (px0 - 1.0)
+        hi_all = (py1 + 1.0) if split_v else (px1 + 1.0)
+        cuts = [lo_all, *mids, hi_all]
+        for k, (b_idx, _) in enumerate(ordered):
+            c0, c1 = cuts[k], cuts[k + 1]
+            strip = (
+                shapely_box(px0 - 1.0, c0, px1 + 1.0, c1)
+                if split_v
+                else shapely_box(c0, py0 - 1.0, c1, py1 + 1.0)
+            )
+            clipped = poly.intersection(strip)
+            if not clipped.is_empty:
+                per_body_polys.setdefault(int(b_idx), []).append(clipped)
+
+    fallback_layers: list[ColoredSectionLayer] = []
+    for b_idx, body in enumerate(color_bodies):
+        geoms_b = per_body_polys.get(b_idx)
+        if not geoms_b:
+            continue
+        merged = geoms_b[0] if len(geoms_b) == 1 else unary_union(geoms_b)
+        if not merged.is_empty:
+            fallback_layers.append(
+                ColoredSectionLayer(geom=merged, rgb=body.rgb, label=body.label)
+            )
+    return tuple(fallback_layers)
 
 
 def _resolve_view_asset_target(
@@ -919,11 +1348,50 @@ def _compose_sheet3_sections(
     sec_z1 = slice_plane_to_shapely(ctx.mesh, manifold, axis="z", value=z_low)
     sec_z2 = slice_plane_to_shapely(ctx.mesh, manifold, axis="z", value=z_high)
 
-    wall_legend = f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    has_multi = bool(ctx.color_bodies)
+    sec_x_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_x,
+        ctx.color_bodies,
+        axis="x",
+        value=x_mid,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_y_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_y,
+        ctx.color_bodies,
+        axis="y",
+        value=y_mid,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_z1_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_z1,
+        ctx.color_bodies,
+        axis="z",
+        value=z_low,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_z2_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_z2,
+        ctx.color_bodies,
+        axis="z",
+        value=z_high,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+
+    wall_legend = (
+        f"AMS {len(ctx.color_legend)} Colors"
+        if has_multi
+        else f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    )
     sec_specs = (
         (
             f"X-MID SECTION (YZ @ X={format_mm(x_mid, 1)} mm)",
             sec_x,
+            sec_x_col,
             "Y",
             "Z",
             (float(ctx.bmin[1]), float(ctx.bmin[2]), float(ctx.bmax[1]), float(ctx.bmax[2])),
@@ -932,6 +1400,7 @@ def _compose_sheet3_sections(
         (
             f"Y-MID SECTION (XZ @ Y={format_mm(y_mid, 1)} mm)",
             sec_y,
+            sec_y_col,
             "X",
             "Z",
             (float(ctx.bmin[0]), float(ctx.bmin[2]), float(ctx.bmax[0]), float(ctx.bmax[2])),
@@ -940,21 +1409,23 @@ def _compose_sheet3_sections(
         (
             f"HORIZONTAL Z-SLICE @ Z={format_mm(z_low, 2)} mm (25%)",
             sec_z1,
+            sec_z1_col,
             "X",
             "Y",
             (float(ctx.bmin[0]), float(ctx.bmin[1]), float(ctx.bmax[0]), float(ctx.bmax[1])),
-            "XY Wall Check",
+            wall_legend if has_multi else "XY Wall Check",
         ),
         (
             f"HORIZONTAL Z-SLICE @ Z={format_mm(z_high, 2)} mm (55%)",
             sec_z2,
+            sec_z2_col,
             "X",
             "Y",
             (float(ctx.bmin[0]), float(ctx.bmin[1]), float(ctx.bmax[0]), float(ctx.bmax[1])),
-            f"Target >= {ctx.wall_target_mm:.1f} mm",
+            wall_legend if has_multi else f"Target >= {ctx.wall_target_mm:.1f} mm",
         ),
     )
-    for idx, (lbl, geom, h_lbl, v_lbl, bounds_hint, sub) in enumerate(sec_specs):
+    for idx, (lbl, geom, col_layers, h_lbl, v_lbl, bounds_hint, sub) in enumerate(sec_specs):
         panel = render_2d_section_panel(
             geom,
             width=ctx.inner_w,
@@ -966,6 +1437,8 @@ def _compose_sheet3_sections(
             wall_target_mm=ctx.wall_target_mm,
             wall_hard_fail_mm=ctx.wall_hard_fail_mm,
             wall_warn_mm=ctx.wall_warn_mm,
+            colored_layers=col_layers if has_multi else None,
+            legend_entries=ctx.color_legend if has_multi else None,
         )
         paste_panel(sheet3, panel, ctx.boxes[idx], label=lbl, sublabel=sub)
     return sheet3
@@ -1086,6 +1559,7 @@ def _compose_sheet5_targeted_slices(
     extra_slices: Sequence[ExtraSliceSpec],
     *,
     pre_sliced_geoms: Sequence[BaseGeometry] | None = None,
+    pre_sliced_colored: Sequence[tuple[ColoredSectionLayer, ...]] | None = None,
     executor: ThreadPoolExecutor | None = None,
 ) -> Image.Image:
     """Compose targeted cross-section panels requested for OCCLUDED / deep inspection."""
@@ -1117,7 +1591,12 @@ def _compose_sheet5_targeted_slices(
     row_h = (ctx.height - ctx.header_h - (rows + 1) * pad) // rows
     inner_w = max(120, col_w - 4)
     inner_h = max(90, row_h - 34)
-    wall_legend = f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    has_multi = bool(ctx.color_bodies)
+    wall_legend = (
+        f"AMS {len(ctx.color_legend)} Colors"
+        if has_multi
+        else f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    )
 
     # Slice sequentially via manifold3d before optional parallel 2D Shapely/Pillow rendering
     geoms: list[BaseGeometry] = (
@@ -1128,18 +1607,36 @@ def _compose_sheet5_targeted_slices(
             for spec in extra_slices
         ]
     )
+    colored_per_slice: list[tuple[ColoredSectionLayer, ...]] = (
+        list(pre_sliced_colored)
+        if pre_sliced_colored is not None
+        else [
+            _slice_multicolor_plane(
+                ctx.mesh,
+                geom,
+                ctx.color_bodies,
+                axis=spec.axis,
+                value=spec.pos_mm,
+                face_colors_rgb=ctx.face_colors_rgb,
+            )
+            for spec, geom in zip(extra_slices, geoms, strict=True)
+        ]
+    )
 
     panel_specs: list[
         tuple[
             tuple[int, int, int, int],
             str,
             BaseGeometry,
+            tuple[ColoredSectionLayer, ...],
             str,
             str,
             tuple[float, float, float, float],
         ]
     ] = []
-    for idx, (spec, geom) in enumerate(zip(extra_slices, geoms, strict=True)):
+    for idx, (spec, geom, col_layers) in enumerate(
+        zip(extra_slices, geoms, colored_per_slice, strict=True)
+    ):
         row = idx // cols
         col = idx % cols
         x0 = pad + col * (col_w + pad)
@@ -1178,19 +1675,20 @@ def _compose_sheet5_targeted_slices(
         else:
             title = f"TARGETED {spec.axis.upper()}-SLICE ({plane_tag} @ {coord_str})"
 
-        panel_specs.append((box, title, geom, h_lbl, v_lbl, bounds_hint))
+        panel_specs.append((box, title, geom, col_layers, h_lbl, v_lbl, bounds_hint))
 
     def _render_one(
         item: tuple[
             tuple[int, int, int, int],
             str,
             BaseGeometry,
+            tuple[ColoredSectionLayer, ...],
             str,
             str,
             tuple[float, float, float, float],
         ],
     ) -> Image.Image:
-        _, _, geom, h_lbl, v_lbl, bounds_hint = item
+        _, _, geom, col_layers, h_lbl, v_lbl, bounds_hint = item
         return render_2d_section_panel(
             geom,
             width=inner_w,
@@ -1202,6 +1700,8 @@ def _compose_sheet5_targeted_slices(
             wall_target_mm=ctx.wall_target_mm,
             wall_hard_fail_mm=ctx.wall_hard_fail_mm,
             wall_warn_mm=ctx.wall_warn_mm,
+            colored_layers=col_layers if has_multi else None,
+            legend_entries=ctx.color_legend if has_multi else None,
         )
 
     if executor is not None and len(panel_specs) > 1:
@@ -1374,6 +1874,39 @@ def _compose_all_sheets_parallel(
     sec_y = slice_plane_to_shapely(ctx.mesh, manifold, axis="y", value=y_mid)
     sec_z1 = slice_plane_to_shapely(ctx.mesh, manifold, axis="z", value=z_low)
     sec_z2 = slice_plane_to_shapely(ctx.mesh, manifold, axis="z", value=z_high)
+    has_multi = bool(ctx.color_bodies)
+    sec_x_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_x,
+        ctx.color_bodies,
+        axis="x",
+        value=x_mid,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_y_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_y,
+        ctx.color_bodies,
+        axis="y",
+        value=y_mid,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_z1_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_z1,
+        ctx.color_bodies,
+        axis="z",
+        value=z_low,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
+    sec_z2_col = _slice_multicolor_plane(
+        ctx.mesh,
+        sec_z2,
+        ctx.color_bodies,
+        axis="z",
+        value=z_high,
+        face_colors_rgb=ctx.face_colors_rgb,
+    )
     foot_panel = render_bed_footprint_panel(
         ctx.mesh,
         manifold,
@@ -1386,13 +1919,29 @@ def _compose_all_sheets_parallel(
         slice_plane_to_shapely(ctx.mesh, manifold, axis=spec.axis, value=spec.pos_mm)
         for spec in normalized_slices
     ]
+    extra_colored: list[tuple[ColoredSectionLayer, ...]] = [
+        _slice_multicolor_plane(
+            ctx.mesh,
+            geom,
+            ctx.color_bodies,
+            axis=spec.axis,
+            value=spec.pos_mm,
+            face_colors_rgb=ctx.face_colors_rgb,
+        )
+        for spec, geom in zip(normalized_slices, extra_geoms, strict=True)
+    ]
 
     # Submit pure-Shapely/Pillow 2D section panel renders to the pool (GEOS releases the GIL)
-    wall_legend = f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    wall_legend = (
+        f"AMS {len(ctx.color_legend)} Colors"
+        if has_multi
+        else f"Red <{ctx.wall_hard_fail_mm:.2f} | Amb <{ctx.wall_warn_mm:.2f}"
+    )
     sec_specs = (
         (
             f"X-MID SECTION (YZ @ X={format_mm(x_mid, 1)} mm)",
             sec_x,
+            sec_x_col,
             "Y",
             "Z",
             (float(ctx.bmin[1]), float(ctx.bmin[2]), float(ctx.bmax[1]), float(ctx.bmax[2])),
@@ -1401,6 +1950,7 @@ def _compose_all_sheets_parallel(
         (
             f"Y-MID SECTION (XZ @ Y={format_mm(y_mid, 1)} mm)",
             sec_y,
+            sec_y_col,
             "X",
             "Z",
             (float(ctx.bmin[0]), float(ctx.bmin[2]), float(ctx.bmax[0]), float(ctx.bmax[2])),
@@ -1409,18 +1959,20 @@ def _compose_all_sheets_parallel(
         (
             f"HORIZONTAL Z-SLICE @ Z={format_mm(z_low, 2)} mm (25%)",
             sec_z1,
+            sec_z1_col,
             "X",
             "Y",
             (float(ctx.bmin[0]), float(ctx.bmin[1]), float(ctx.bmax[0]), float(ctx.bmax[1])),
-            "XY Wall Check",
+            wall_legend if has_multi else "XY Wall Check",
         ),
         (
             f"HORIZONTAL Z-SLICE @ Z={format_mm(z_high, 2)} mm (55%)",
             sec_z2,
+            sec_z2_col,
             "X",
             "Y",
             (float(ctx.bmin[0]), float(ctx.bmin[1]), float(ctx.bmax[0]), float(ctx.bmax[1])),
-            f"Target >= {ctx.wall_target_mm:.1f} mm",
+            wall_legend if has_multi else f"Target >= {ctx.wall_target_mm:.1f} mm",
         ),
     )
     sec_futs = [
@@ -1436,8 +1988,10 @@ def _compose_all_sheets_parallel(
             wall_target_mm=ctx.wall_target_mm,
             wall_hard_fail_mm=ctx.wall_hard_fail_mm,
             wall_warn_mm=ctx.wall_warn_mm,
+            colored_layers=col_layers if has_multi else None,
+            legend_entries=ctx.color_legend if has_multi else None,
         )
-        for _, geom, h_lbl, v_lbl, bounds_hint, _ in sec_specs
+        for _, geom, col_layers, h_lbl, v_lbl, bounds_hint, _ in sec_specs
     ]
 
     # Run all non-Playwright mesh rasterizations cleanly while Chromium + GEOS threads run
@@ -1538,7 +2092,7 @@ def _compose_all_sheets_parallel(
             badge_color=ACCENT_CYAN,
             header_h=ctx.header_h,
         )
-        for idx, (lbl, _, _, _, _, sub) in enumerate(sec_specs):
+        for idx, (lbl, _, _, _, _, _, sub) in enumerate(sec_specs):
             paste_panel(sheet3, sec_futs[idx].result(), ctx.boxes[idx], label=lbl, sublabel=sub)
         return sheet3
 
@@ -1635,6 +2189,8 @@ def _compose_all_sheets_parallel(
             boxes=ctx.boxes,
             meta_sub=meta_sub,
             pw_captures=pw_captures,
+            color_bodies=ctx.color_bodies,
+            color_legend=ctx.color_legend,
         )
         sheets_to_save.append(
             (
@@ -1644,6 +2200,7 @@ def _compose_all_sheets_parallel(
                     manifold,
                     normalized_slices,
                     pre_sliced_geoms=extra_geoms,
+                    pre_sliced_colored=extra_colored,
                     executor=pool,
                 ),
             )
@@ -1780,6 +2337,9 @@ def generate_render_pack_for_iteration_dir(
     if use_incremental_fast_path and reusable_base is not None:
         base_artifacts, base_renderer = reusable_base
         manifold = build_manifold_safe(mesh)
+        color_bodies, color_legend = _build_color_body_sources(
+            model_file, verts, tris, face_colors_rgb, cal
+        )
         if resolved_qa is not None:
             vol_cm3 = resolved_qa.volume_cm3
         elif manifold is not None:
@@ -1819,6 +2379,8 @@ def generate_render_pack_for_iteration_dir(
             boxes=boxes,
             meta_sub=meta_sub,
             pw_captures=None,
+            color_bodies=color_bodies,
+            color_legend=color_legend,
         )
         max_workers = max(2, min(4, os.cpu_count() or 4))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -1880,6 +2442,9 @@ def generate_render_pack_for_iteration_dir(
             )
 
         manifold = build_manifold_safe(mesh)
+        color_bodies, color_legend = _build_color_body_sources(
+            model_file, verts, tris, face_colors_rgb, cal
+        )
         if resolved_qa is not None:
             vol_cm3 = resolved_qa.volume_cm3
         elif manifold is not None:
@@ -1915,6 +2480,8 @@ def generate_render_pack_for_iteration_dir(
             boxes=boxes,
             meta_sub="",
             pw_captures=None,
+            color_bodies=color_bodies,
+            color_legend=color_legend,
         )
 
         sheets_to_save, renderer_tag = _compose_all_sheets_parallel(

@@ -29,7 +29,7 @@ from harness.mcp.tools_library import register_library_tools
 from harness.mcp.tools_printer import register_printer_tools
 from harness.mcp.tools_project import register_project_tools
 from harness.mcp.tools_studio_app import register_studio_app_tools
-from harness.mcp.tools_topopt import register_topopt_tools
+from harness.mcp.tools_topopt import register_structural_fea_tool, register_topopt_tools
 
 __all__ = [
     "APP_ONLY_META",
@@ -54,6 +54,7 @@ __all__ = [
     "register_library_tools",
     "register_printer_tools",
     "register_project_tools",
+    "register_structural_fea_tool",
     "register_studio_app_tools",
     "register_studio_resource",
     "register_topopt_tools",

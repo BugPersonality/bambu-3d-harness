@@ -2395,7 +2395,11 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         ] = None,
         part_slots: Annotated[
             list[int] | None,
-            Field(description="Optional 1-based AMS slot indices (1..4) per body."),
+            Field(
+                description=(
+                    "Optional 1-based AMS slot indices (1..16 or 254 for external spool) per body."
+                )
+            ),
         ] = None,
         part_colors_hex: Annotated[
             list[str] | None,

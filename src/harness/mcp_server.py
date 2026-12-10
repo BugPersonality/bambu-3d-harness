@@ -35,6 +35,7 @@ from harness.mcp import (
     register_library_tools,
     register_printer_tools,
     register_project_tools,
+    register_structural_fea_tool,
     register_studio_app_tools,
     register_studio_resource,
     register_topopt_tools,
@@ -108,6 +109,7 @@ def create_mcp_server(
     register_project_tools(server)
     register_cad_qa_tools(server)
     register_topopt_tools(server)
+    register_structural_fea_tool(server)
     register_printer_tools(server)
     register_library_tools(server)
     register_studio_app_tools(server)

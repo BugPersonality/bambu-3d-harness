@@ -7,6 +7,7 @@ import math
 import os
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
@@ -68,6 +69,92 @@ _FONT_CANDIDATES: Final[tuple[str, ...]] = (
 ColorRGB = tuple[int, int, int]
 ColorRGBA = tuple[int, int, int, int]
 Color = ColorRGB | ColorRGBA
+
+
+@dataclass(frozen=True)
+class ColoredSectionLayer:
+    """Single colored body/filament 2D Shapely cross-section for multi-color Sheet 3/5."""
+
+    geom: BaseGeometry
+    rgb: ColorRGB
+    label: str = ""
+
+
+def _resolve_section_fill_and_outline(rgb: ColorRGB) -> tuple[ColorRGB, ColorRGB]:
+    """Return ``(fill_rgb, outline_rgb)`` keeping very dark filaments legible on dark panels."""
+    r, g, b = int(rgb[0]), int(rgb[1]), int(rgb[2])
+    luma = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    if luma < 42.0:
+        return ((max(r, 44), max(g, 49), max(b, 60)), (138, 152, 174))
+    return ((r, g, b), (10, 14, 22))
+
+
+def _draw_section_color_legend(
+    draw: ImageDraw.ImageDraw,
+    entries: Sequence[tuple[ColorRGB, str]],
+    *,
+    width: int,
+) -> None:
+    """Draw a compact top color/slot legend bar inside a multi-color cross-section panel."""
+    if not entries:
+        return
+    font_leg = load_font(11)
+    max_items = 6
+    shown = list(entries[:max_items])
+    extra = max(0, len(entries) - len(shown))
+
+    swatch = 10
+    gap_x = 12
+    pad_x = 8
+    pad_y = 4
+    items_measured: list[tuple[ColorRGB, str, int]] = []
+    total_w = pad_x * 2
+    for rgb, raw_label in shown:
+        label = raw_label.strip() or f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+        if len(label) > 20:
+            label = label[:17] + "..."
+        tb = draw.textbbox((0, 0), label, font=font_leg)
+        tw = int(tb[2] - tb[0])
+        item_w = swatch + 5 + tw
+        items_measured.append((rgb, label, item_w))
+        total_w += item_w
+    if len(items_measured) > 1:
+        total_w += gap_x * (len(items_measured) - 1)
+    if extra > 0:
+        extra_lbl = f"+{extra}"
+        eb = draw.textbbox((0, 0), extra_lbl, font=font_leg)
+        total_w += gap_x + int(eb[2] - eb[0])
+    else:
+        extra_lbl = ""
+
+    box_x0 = 10
+    box_y0 = 6
+    box_x1 = min(width - 10, box_x0 + total_w)
+    box_y1 = box_y0 + swatch + 2 * pad_y + 2
+    draw.rounded_rectangle(
+        [box_x0, box_y0, box_x1, box_y1],
+        radius=5,
+        fill=(15, 19, 28),
+        outline=BORDER_COLOR,
+        width=1,
+    )
+
+    cx = box_x0 + pad_x
+    cy = box_y0 + pad_y
+    for rgb, label, item_w in items_measured:
+        if cx + swatch + 16 > box_x1 - 4:
+            break
+        fill_rgb, _ = _resolve_section_fill_and_outline(rgb)
+        draw.rectangle(
+            [cx, cy + 1, cx + swatch, cy + 1 + swatch],
+            fill=fill_rgb,
+            outline=(226, 232, 240),
+            width=1,
+        )
+        draw.text((cx + swatch + 5, cy - 1), label, fill=TEXT_PRIMARY, font=font_leg)
+        cx += item_w + gap_x
+    if extra_lbl and cx + 16 < box_x1:
+        draw.text((cx, cy - 1), extra_lbl, fill=TEXT_SECONDARY, font=font_leg)
 
 
 def normalize_zero(value: float, *, eps: float = 1e-9) -> float:
@@ -389,15 +476,31 @@ def render_2d_section_panel(
     wall_target_mm: float = 1.2,
     wall_hard_fail_mm: float = WALL_HARD_FAIL_MM,
     wall_warn_mm: float = WALL_WARN_MM,
+    colored_layers: Sequence[ColoredSectionLayer] | None = None,
+    legend_entries: Sequence[tuple[ColorRGB, str]] | None = None,
 ) -> Image.Image:
-    """Render a crisp 2D cross-section panel with grid, cut polygon, and wall highlights."""
+    """Render a crisp 2D cross-section panel with grid, cut polygon(s), and wall highlights.
+
+    When ``colored_layers`` is provided for multi-color AMS assemblies, preserves each
+    body/filament's distinct RGB fill color with crisp dark outlines and a compact top
+    color/slot legend while keeping single-material styling unchanged.
+    """
     img = Image.new("RGB", (width, height), BG_PANEL)
     draw = ImageDraw.Draw(img)
     font_sm = load_font(12)
 
+    active_layers = [layer for layer in (colored_layers or ()) if not layer.geom.is_empty]
+    is_multicolor = bool(colored_layers)
+
     u_min, v_min, u_max, v_max = bounds_hint
     if not geom.is_empty:
         gb = geom.bounds
+        u_min = min(u_min, gb[0])
+        v_min = min(v_min, gb[1])
+        u_max = max(u_max, gb[2])
+        v_max = max(v_max, gb[3])
+    for layer in active_layers:
+        gb = layer.geom.bounds
         u_min = min(u_min, gb[0])
         v_min = min(v_min, gb[1])
         u_max = max(u_max, gb[2])
@@ -429,7 +532,61 @@ def render_2d_section_panel(
         clip_box=(12.0, 12.0, float(width - 12), float(height - 18)),
     )
 
-    if geom.is_empty:
+    if is_multicolor:
+        if not active_layers and geom.is_empty:
+            draw.text(
+                (width // 2 - 70, height // 2 - 8),
+                "No solid intersection",
+                fill=TEXT_SECONDARY,
+                font=font_sm,
+            )
+        else:
+            if active_layers:
+                for layer in active_layers:
+                    fill_rgb, outline_rgb = _resolve_section_fill_and_outline(layer.rgb)
+                    draw_shapely_geometry(
+                        draw,
+                        layer.geom,
+                        to_px,
+                        fill=fill_rgb,
+                        outline=outline_rgb,
+                        hole_fill=BG_PANEL,
+                        outline_width=2,
+                    )
+            else:
+                draw_shapely_geometry(
+                    draw,
+                    geom,
+                    to_px,
+                    fill=(36, 98, 122),
+                    outline=ACCENT_CYAN,
+                    hole_fill=BG_PANEL,
+                    outline_width=1,
+                )
+            if highlight_walls and not geom.is_empty:
+                fail_geom = morphological_thin_overlay(geom, wall_hard_fail_mm)
+                if not fail_geom.is_empty:
+                    draw_shapely_geometry(
+                        draw,
+                        fail_geom,
+                        to_px,
+                        fill=None,
+                        outline=ACCENT_RED,
+                        outline_width=2,
+                    )
+
+        resolved_legend: list[tuple[ColorRGB, str]] = []
+        if legend_entries:
+            resolved_legend = list(legend_entries)
+        else:
+            seen_rgb: set[ColorRGB] = set()
+            for layer in colored_layers or ():
+                if layer.rgb not in seen_rgb:
+                    seen_rgb.add(layer.rgb)
+                    resolved_legend.append((layer.rgb, layer.label))
+        if resolved_legend:
+            _draw_section_color_legend(draw, resolved_legend, width=width)
+    elif geom.is_empty:
         draw.text(
             (width // 2 - 70, height // 2 - 8),
             "No solid intersection",
@@ -1334,6 +1491,7 @@ __all__ = [
     "GRID_COLOR",
     "TEXT_PRIMARY",
     "TEXT_SECONDARY",
+    "ColoredSectionLayer",
     "draw_axes_triad",
     "draw_dimension_callouts",
     "draw_header",

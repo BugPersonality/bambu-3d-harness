@@ -885,3 +885,184 @@ def test_p2s_purge_and_wrapping_exclude_zones_qa_and_sheet4(tmp_path: Path) -> N
     )
     assert fp_amber > 1000
     assert fp_violet > 500
+
+
+def test_compute_lever_play_clearance_stackup_and_wobble_advisory() -> None:
+    """P2-B: compute_lever_play solves exact pin-bore tilt, stackup, and wobble warning."""
+    from harness.cad_lib.joints import compute_lever_play
+    from harness.cad_lib.profiles import load_calibration_profile
+    from harness.contracts import FitClass
+
+    cal = load_calibration_profile()
+
+    # 1. Calibrated PLA Basic sliding fit (0.28 mm/side, 0.56 mm diametral) on short hub -> warns
+    short_hub = compute_lever_play(
+        pin_diameter_mm=6.0,
+        engagement_length_mm=8.0,
+        lever_length_mm=80.0,
+        material="pla_basic",
+        fit=FitClass.SLIDING,
+        max_tip_wobble_mm=2.0,
+        profile=cal,
+    )
+    assert short_hub.material_id == "pla_basic"
+    assert short_hub.bore_diameter_mm == pytest.approx(6.56, abs=1e-4)
+    assert short_hub.radial_clearance_mm == pytest.approx(0.28, abs=1e-4)
+    assert short_hub.diametral_clearance_mm == pytest.approx(0.56, abs=1e-4)
+    assert short_hub.axial_clearance_mm == pytest.approx(0.28, abs=1e-4)
+    # Exact pin-bore contact invariant: D * cos(theta) - h * sin(theta) == d
+    theta = math.radians(short_hub.half_angle_deg)
+    assert short_hub.bore_diameter_mm * math.cos(
+        theta
+    ) - short_hub.engagement_length_mm * math.sin(theta) == pytest.approx(6.0, abs=1e-3)
+    assert short_hub.angular_play_deg == pytest.approx(2.0 * short_hub.half_angle_deg, abs=1e-3)
+    assert short_hub.tip_wobble_mm > 10.0
+    assert short_hub.within_tolerance is False
+    assert len(short_hub.warnings) == 1
+    assert "engagement_length_mm" in short_hub.warnings[0]
+
+    # 2. Tighter snug fit + deeper engagement + shorter lever stays cleanly within tolerance
+    deep_hub = compute_lever_play(
+        pin_diameter_mm=6.0,
+        engagement_length_mm=24.0,
+        lever_length_mm=30.0,
+        material="pla_basic",
+        fit=FitClass.SNUG,
+        axial_clearance_mm=0.15,
+        max_tip_wobble_mm=1.5,
+        profile=cal,
+    )
+    assert deep_hub.within_tolerance is True
+    assert deep_hub.warnings == []
+    assert deep_hub.tip_wobble_mm < 1.5
+
+    # 3. PETG-CF calibrated sliding clearance (0.30 mm) + manufacturing tolerance stackup
+    petg_res = compute_lever_play(
+        pin_diameter_mm=5.0,
+        engagement_length_mm=12.0,
+        lever_length_mm=50.0,
+        material="petg_cf",
+        fit="sliding",
+        manufacturing_tolerance_mm=0.05,
+        profile=cal,
+    )
+    assert petg_res.bore_diameter_mm == pytest.approx(5.60, abs=1e-4)
+    assert petg_res.radial_clearance_mm == pytest.approx(0.35, abs=1e-4)
+    assert petg_res.axial_clearance_mm == pytest.approx(0.35, abs=1e-4)
+
+    # 4. Zero clearance (bore == pin, axial == 0) yields exact 0.0 angular play and tip wobble
+    zero_play = compute_lever_play(
+        pin_diameter_mm=6.0,
+        bore_diameter_mm=6.0,
+        engagement_length_mm=10.0,
+        lever_length_mm=50.0,
+        axial_clearance_mm=0.0,
+        profile=cal,
+    )
+    assert zero_play.angular_play_deg == pytest.approx(0.0)
+    assert zero_play.tip_wobble_mm == pytest.approx(0.0)
+    assert zero_play.within_tolerance is True
+
+    # 5. Interference bore < pin raises ValueError
+    with pytest.raises(ValueError, match="bore_diameter_mm"):
+        compute_lever_play(
+            pin_diameter_mm=6.0,
+            bore_diameter_mm=5.8,
+            engagement_length_mm=10.0,
+            lever_length_mm=40.0,
+        )
+
+
+def test_2d_flex_slot_fusion_risk_detects_narrow_slots_and_ignores_normal_parts(
+    tmp_path: Path,
+) -> None:
+    """P2-B: <0.45 mm flex slots emit NARROW_SLOT_FUSION_RISK while wide slots & brackets pass."""
+    # 1. Plate with a narrow 0.26 mm compliant flex slot -> emits NARROW_SLOT_FUSION_RISK (WARN)
+    with bd.BuildPart() as bp_narrow:
+        bd.Box(30.0, 24.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 4.0, 0.0)):
+            bd.Box(
+                0.26,
+                16.0,
+                8.0,
+                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                mode=bd.Mode.SUBTRACT,
+            )
+    qa_narrow = run_geometry_qa(
+        _export_stl(bp_narrow.part, tmp_path / "narrow_flex_slot.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_narrow.ok is True
+    assert qa_narrow.status == "warn"
+    slot_findings = [f for f in qa_narrow.findings if f.code == "NARROW_SLOT_FUSION_RISK"]
+    assert len(slot_findings) == 1
+    sf = slot_findings[0]
+    assert sf.severity is Severity.WARN
+    assert sf.metric_value is not None and 0.20 <= sf.metric_value <= 0.32
+    assert sf.threshold_value == pytest.approx(0.45, abs=1e-3)
+    assert sf.location_cad_mm is not None
+    assert abs(sf.location_cad_mm[0]) < 0.5
+    assert 0.0 < sf.location_cad_mm[2] < 8.0
+
+    # 2. Same plate with a safe 0.70 mm wide flex slot -> ZERO NARROW_SLOT_FUSION_RISK warnings
+    with bd.BuildPart() as bp_wide:
+        bd.Box(30.0, 24.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 4.0, 0.0)):
+            bd.Box(
+                0.70,
+                16.0,
+                8.0,
+                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                mode=bd.Mode.SUBTRACT,
+            )
+    qa_wide = run_geometry_qa(
+        _export_stl(bp_wide.part, tmp_path / "wide_flex_slot.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_wide.ok is True
+    assert qa_wide.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_wide.findings)
+
+    # 3. Sharp 90-deg L-bracket AND concave-filleted L-bracket -> ZERO false positives!
+    with bd.BuildPart() as bp_l:
+        with bd.BuildSketch(bd.Plane.XY):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, -15.0),
+                    (15.0, -15.0),
+                    (15.0, -5.0),
+                    (-5.0, -5.0),
+                    (-5.0, 15.0),
+                    (-15.0, 15.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0)
+    qa_l = run_geometry_qa(
+        _export_stl(bp_l.part, tmp_path / "sharp_l_bracket.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_l.ok is True
+    assert qa_l.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_l.findings)
+
+    # Concave interior fillet (R=2.0 mm) + rounded exterior corners (R=2.0 mm)
+    assert bp_l.part is not None
+    vert_edges = bp_l.part.edges().filter_by(bd.Axis.Z)
+    filleted_l = bd.fillet(vert_edges, radius=2.0)
+    qa_fil_l = run_geometry_qa(
+        _export_stl(filleted_l, tmp_path / "filleted_l_bracket.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_fil_l.ok is True
+    assert qa_fil_l.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_fil_l.findings)
+

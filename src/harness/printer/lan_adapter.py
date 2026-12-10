@@ -22,6 +22,8 @@ import paho.mqtt.client as mqtt
 
 from harness.config import P2S_FTPS_PORT, P2S_MQTT_PORT, P2S_RTSPS_PORT
 from harness.contracts import (
+    MAX_AMS_SLOT,
+    VT_TRAY_SLOT,
     PrinterConnectionMode,
     PrinterRunState,
     PrinterTelemetrySnapshot,
@@ -88,9 +90,20 @@ def build_positional_ams_mapping(
     """Build Bambu MQTT positional ``ams_mapping`` from 1-based slicer filament slots.
 
     Creates ``[-1] * max_slot`` and places ``(ams_id * 4) + tray_id`` at index ``slot - 1``
-    for each used 1-based slicer filament slot. Fails closed when ``ams_id >= 128``
-    (AMS HT / unverified mapping) or when any required tray is missing or empty.
+    for each used 1-based slicer filament slot (supporting multi-AMS slots ``1..16`` across
+    AMS units ``0..3``). Fails closed when ``vt_tray=254`` is requested under AMS mapping,
+    when ``ams_id >= 128`` (AMS HT / unverified mapping), or when any required tray is missing
+    or empty.
     """
+    if (
+        VT_TRAY_SLOT in staged_ticket.required_ams_slots
+        or VT_TRAY_SLOT in staged_ticket.filament_slots
+    ):
+        raise ValueError(
+            "FAIL-CLOSED: External spool (vt_tray slot 254) cannot be mapped via AMS "
+            "build_positional_ams_mapping; use use_ams=False"
+        )
+
     raw_slots = (
         list(staged_ticket.filament_slots)
         if staged_ticket.filament_slots
@@ -103,8 +116,15 @@ def build_positional_ams_mapping(
 
     clean_slots: list[int] = []
     for raw_slot in raw_slots:
-        if isinstance(raw_slot, bool) or not isinstance(raw_slot, int) or raw_slot < 1:
-            raise ValueError(f"Invalid 1-based slicer filament slot: {raw_slot!r}")
+        if (
+            isinstance(raw_slot, bool)
+            or not isinstance(raw_slot, int)
+            or not (1 <= raw_slot <= MAX_AMS_SLOT)
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED: Invalid 1-based AMS filament slot {raw_slot!r} "
+                f"(expected 1..{MAX_AMS_SLOT})"
+            )
         if raw_slot not in clean_slots:
             clean_slots.append(raw_slot)
     clean_slots.sort()
@@ -130,30 +150,69 @@ def build_positional_ams_mapping(
             "AMS HT / unverified mapping) cannot be mapped automatically to ams_mapping"
         )
 
-    scoped_trays = {
-        tray.slot: tray for tray in telemetry.ams_trays if tray.ams_id == resolved_ams_id
-    }
     max_slot = max(clean_slots)
+    is_multi_ams = max_slot > 4
+    low_slot_ams_id = 0 if (is_multi_ams and ams_id is None) else resolved_ams_id
+    scoped_trays = {
+        tray.slot: tray for tray in telemetry.ams_trays if tray.ams_id == low_slot_ams_id
+    }
     mapping = [-1] * max_slot
     for slot in clean_slots:
-        tray = scoped_trays.get(slot)
-        if tray is None or not tray.present:
+        if slot <= 4:
+            tray = scoped_trays.get(slot)
+            if tray is None or not tray.present:
+                raise ValueError(
+                    f"FAIL-CLOSED: Required AMS slot {slot} on AMS unit {low_slot_ams_id} "
+                    "is missing or empty in live telemetry"
+                )
+            if tray.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+                raise ValueError(
+                    f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {tray.ams_id} "
+                    f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
+                )
+            tray_id = tray.tray_id if tray.tray_id is not None else (slot - 1)
+            if not (0 <= tray_id <= 3):
+                raise ValueError(
+                    f"FAIL-CLOSED: Unsupported tray_id {tray_id} for AMS slot {slot} "
+                    f"on AMS unit {low_slot_ams_id}"
+                )
+            mapping[slot - 1] = (low_slot_ams_id * 4) + tray_id
+            continue
+
+        target_ams_id = (slot - 1) // 4
+        target_tray_id = (slot - 1) % 4
+        target_local_slot = target_tray_id + 1
+        matched = next(
+            (
+                t
+                for t in telemetry.ams_trays
+                if 0 <= t.ams_id <= 3
+                and t.ams_id == target_ams_id
+                and (
+                    t.slot == slot
+                    or t.slot == target_local_slot
+                    or t.tray_id == target_tray_id
+                )
+            ),
+            None,
+        )
+        if matched is None or not matched.present:
             raise ValueError(
-                f"FAIL-CLOSED: Required AMS slot {slot} on AMS unit {resolved_ams_id} "
-                "is missing or empty in live telemetry"
+                f"FAIL-CLOSED: Required AMS slot {slot} (AMS {target_ams_id} slot "
+                f"{target_local_slot}) is missing or empty in live telemetry"
             )
-        if tray.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+        if matched.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
             raise ValueError(
-                f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {tray.ams_id} "
+                f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {matched.ams_id} "
                 f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
             )
-        tray_id = tray.tray_id if tray.tray_id is not None else (slot - 1)
-        if not (0 <= tray_id <= 3):
+        resolved_tray_id = matched.tray_id if matched.tray_id is not None else target_tray_id
+        if not (0 <= resolved_tray_id <= 3):
             raise ValueError(
-                f"FAIL-CLOSED: Unsupported tray_id {tray_id} for AMS slot {slot} "
-                f"on AMS unit {resolved_ams_id}"
+                f"FAIL-CLOSED: Unsupported tray_id {resolved_tray_id} for AMS slot {slot} "
+                f"on AMS unit {target_ams_id}"
             )
-        mapping[slot - 1] = (resolved_ams_id * 4) + tray_id
+        mapping[slot - 1] = (target_ams_id * 4) + resolved_tray_id
     return mapping
 
 
@@ -724,6 +783,14 @@ class BambuP2SLanAdapter(PrinterAdapter):
         ams_mapping: list[int] | None,
     ) -> None:
         _ = plate_path
+        if use_ams and (
+            VT_TRAY_SLOT in staged_ticket.required_ams_slots
+            or VT_TRAY_SLOT in staged_ticket.filament_slots
+        ):
+            raise ValueError(
+                "FAIL-CLOSED: External spool (vt_tray slot 254) ticket cannot execute with "
+                "use_ams=True; pass use_ams=False (or omit use_ams to auto-select external spool)"
+            )
         if ams_mapping is not None:
             mapping = list(ams_mapping)
         elif use_ams:
@@ -734,13 +801,21 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 if staged_ticket.filament_slots
                 else list(staged_ticket.required_ams_slots)
             )
-            valid_slots = sorted({s for s in raw_slots if isinstance(s, int) and s >= 1})
+            valid_slots = sorted(
+                {
+                    s
+                    for s in raw_slots
+                    if not isinstance(s, bool)
+                    and isinstance(s, int)
+                    and 1 <= s <= MAX_AMS_SLOT
+                }
+            )
             if valid_slots:
                 mapping = [-1] * max(valid_slots)
                 for s in valid_slots:
-                    mapping[s - 1] = 254
+                    mapping[s - 1] = VT_TRAY_SLOT
             else:
-                mapping = [254]
+                mapping = [VT_TRAY_SLOT]
 
         plate_md5 = _extract_plate_md5_from_3mf_bytes(plate_bytes)
         remote_uri = self._upload_plate_bytes(plate_bytes, remote_name)

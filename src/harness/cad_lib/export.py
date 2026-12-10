@@ -72,6 +72,7 @@ from harness.mesh.threemf import (
     ThreeMFObjectSpec,
     ThreeMFPartSpec,
     ZColorBand,
+    is_valid_ams_slot,
     write_bambu_3mf,
 )
 from harness.mesh.threemf import inject_bambu_3mf_metadata as _inject_bambu_3mf_metadata
@@ -446,8 +447,8 @@ def export_iteration_artifacts(
         part_names.append(label)
 
         slot = int(part_slots[idx]) if part_slots and idx < len(part_slots) else default_slot
-        if not (1 <= slot <= 4):
-            raise ValueError(f"AMS slot index must be in 1..4, got {slot}")
+        if not is_valid_ams_slot(slot):
+            raise ValueError(f"AMS slot index must be in 1..16 or 254 (vt_tray), got {slot}")
         resolved_slots.append(slot)
 
         if part_materials and idx < len(part_materials):

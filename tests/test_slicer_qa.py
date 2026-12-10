@@ -13,6 +13,7 @@ from pathlib import Path
 
 import build123d as bd
 import pytest
+import trimesh
 
 from harness.cad_lib import export_iteration_artifacts
 from harness.cad_lib.profiles import default_calibration_profile
@@ -24,6 +25,14 @@ from harness.config import (
 )
 from harness.contracts import Severity
 from harness.io_atomic import sha256_file
+from harness.mesh import (
+    AmsSlotOverride,
+    ThreeMFObjectSpec,
+    ThreeMFPartSpec,
+    ZColorBand,
+    export_mesh_iteration_artifacts,
+    write_bambu_3mf,
+)
 from harness.validators.slicer_qa import (
     SlicerProfileOverrides,
     _inspect_3mf_xy_bounds,
@@ -1537,4 +1546,271 @@ def test_live_bambu_p2s_start_gcode_md5_and_fit_coupon_rd(tmp_path: Path) -> Non
     assert rep_huge.ok is True
     assert rep_huge.status == "warn"
     assert any(w.code == "COUPON_BUDGET_EXCEEDED" for w in rep_huge.warnings)
+    assert not repo_result_json.exists()
+
+
+def test_bbs_3mf_replaces_project_settings_and_handles_multi_ams_and_vt_tray(
+    tmp_path: Path,
+) -> None:
+    """BBS 3MFs replace partial project_settings.config (never delete under BBS header),
+    emit 6 filament profiles for slot=6, and remap vt_tray extruder=254->1 in temp working.3mf.
+    """
+    fake_app = tmp_path / "FakeBambu.app" / "Contents"
+    profiles_root = fake_app / "Resources" / "profiles" / "BBL"
+    for sub in ("machine", "process", "filament"):
+        (profiles_root / sub).mkdir(parents=True)
+    (profiles_root / "machine" / "Bambu Lab P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "machine",
+                "name": "Bambu Lab P2S 0.4 nozzle",
+                "from": "system",
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "process" / "0.20mm Standard @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "process",
+                "name": "0.20mm Standard @BBL P2S",
+                "from": "system",
+                "layer_height": "0.2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PLA Basic @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PLA Basic @BBL P2S",
+                "from": "system",
+                "filament_type": ["PLA"],
+                "filament_id": "GFA00",
+                "nozzle_temperature": ["220", "220", "220"],
+                "filament_extruder_variant": [
+                    "Direct Drive Standard",
+                    "Direct Drive High Flow",
+                    "Direct Drive E3D High Flow",
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PETG-CF @BBL P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PETG-CF @BBL P2S 0.4 nozzle",
+                "from": "system",
+                "filament_type": ["PETG-CF"],
+                "filament_id": "GFT01",
+                "nozzle_temperature": ["260", "260", "260"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu TPU 95A HF @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu TPU 95A HF @BBL P2S",
+                "from": "system",
+                "filament_type": ["TPU"],
+                "filament_id": "GFU01",
+                "nozzle_temperature": ["230", "230", "230"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_3mf = tmp_path / "cli_received.3mf"
+    captured_fil_count = tmp_path / "cli_fil_count.txt"
+    fixture_src = FIXTURES_DIR / "normal_pla_p2s.gcode.3mf"
+    mock_cli = fake_app / "MacOS" / "BambuStudio"
+    mock_cli.parent.mkdir(parents=True)
+    mock_cli.write_text(
+        "#!/bin/sh\n"
+        "OUT=''\n"
+        "OUTDIR=''\n"
+        "FILS=''\n"
+        "LAST=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --export-3mf) shift; OUT=\"$1\" ;;\n"
+        "    --outputdir) shift; OUTDIR=\"$1\" ;;\n"
+        "    --load-filaments) shift; FILS=\"$1\" ;;\n"
+        "    *) LAST=\"$1\" ;;\n"
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        f"cp \"$LAST\" \"{captured_3mf}\"\n"
+        f"\"{sys.executable}\" -c 'import pathlib, sys; "
+        f"pathlib.Path(sys.argv[2]).write_text(str(len([p for p in sys.argv[1].split(\";\") "
+        f"if p])))' \"$FILS\" \"{captured_fil_count}\"\n"
+        f"cp \"{fixture_src}\" \"$OUTDIR/$OUT\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(mock_cli, os.stat(mock_cli).st_mode | stat.S_IXUSR)
+
+    # 1. Multi-AMS slot=6 BBS 3MF from write_bambu_3mf
+    box_mesh = trimesh.creation.box((20.0, 20.0, 10.0))
+    box_mesh.apply_translation([0.0, 0.0, 5.0])
+    slot6_3mf = write_bambu_3mf(
+        [
+            ThreeMFObjectSpec(
+                name="slot6_cube",
+                parts=[ThreeMFPartSpec(name="body", mesh=box_mesh, extruder=6)],
+            )
+        ],
+        tmp_path / "slot6.3mf",
+        ams_overrides={6: AmsSlotOverride(material_id="pla_basic", color_hex="#0EA5E9")},
+    )
+    orig_slot6_sha = sha256_file(slot6_3mf)
+
+    rep6 = run_slicer_qa(
+        slot6_3mf,
+        out_plate_path=tmp_path / "slot6.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        cli_path=mock_cli,
+    )
+    assert rep6.ok is True
+    assert sha256_file(slot6_3mf) == orig_slot6_sha
+    assert int(captured_fil_count.read_text(encoding="utf-8")) == 6
+    with zipfile.ZipFile(captured_3mf, "r") as zf:
+        assert "Metadata/project_settings.config" in zf.namelist()
+        ps = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert ps["from"] == "project"
+        assert ps["printer_settings_id"] == "Bambu Lab P2S 0.4 nozzle"
+        assert ps["print_settings_id"] == "0.20mm Standard @BBL P2S"
+        assert ps["printable_height"] == "256"
+        assert len(ps["filament_settings_id"]) == 6
+        assert len(ps["filament_extruder_variant"]) == 6
+        assert len(ps["nozzle_temperature"]) == 6
+        assert ps["filament_colour"][5] == "#0EA5E9"
+
+    # 2. External spool vt_tray=254 BBS 3MF: never balloons to 254 profiles; remaps extruder->1
+    vt_3mf = write_bambu_3mf(
+        [
+            ThreeMFObjectSpec(
+                name="vt_cube",
+                parts=[
+                    ThreeMFPartSpec(
+                        name="body", mesh=box_mesh, extruder=254, material_id="tpu"
+                    )
+                ],
+            )
+        ],
+        tmp_path / "vt254.3mf",
+        ams_overrides={254: AmsSlotOverride(material_id="tpu", color_hex="#6B7280")},
+    )
+    orig_vt_sha = sha256_file(vt_3mf)
+    rep_vt = run_slicer_qa(
+        vt_3mf,
+        out_plate_path=tmp_path / "vt254.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        cli_path=mock_cli,
+    )
+    assert rep_vt.ok is True
+    assert sha256_file(vt_3mf) == orig_vt_sha
+    assert int(captured_fil_count.read_text(encoding="utf-8")) <= 4
+    with zipfile.ZipFile(captured_3mf, "r") as zf:
+        ms_txt = zf.read("Metadata/model_settings.config").decode("utf-8")
+        assert 'value="254"' not in ms_txt
+        assert 'value="1"' in ms_txt
+        ps_vt = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert ps_vt["printer_settings_id"] == "Bambu Lab P2S 0.4 nozzle"
+        assert ps_vt["filament_type"][0] == "TPU"
+
+
+@pytest.mark.live_bambu
+@pytest.mark.skipif(
+    detect_bambu_studio_cli() is None,
+    reason="BambuStudio.app CLI not installed on this host",
+)
+def test_live_bambu_write_bambu_3mf_multi_ams_and_z_swap_zero_sigsegv(tmp_path: Path) -> None:
+    """Live BambuStudio 02.09.02.62 regression: write_bambu_3mf & export_mesh_iteration_artifacts
+    must slice cleanly with ok=True and ZERO CLI_EXIT_-11 SIGSEGV crashes across slot 1,
+    multi-AMS slot 6, external vt_tray=254, and Z-band color swaps.
+    """
+    cal = default_calibration_profile()
+    repo_result_json = resolve_repo_root() / "result.json"
+    assert not repo_result_json.exists()
+
+    cube = trimesh.creation.box((20.0, 20.0, 10.0))
+    cube.apply_translation([0.0, 0.0, 5.0])
+
+    # 1. export_mesh_iteration_artifacts (write_bambu_3mf single-body Track B/C path)
+    mesh_exp = export_mesh_iteration_artifacts(cube, tmp_path / "mesh_slot1", material="pla_basic")
+    rep1 = run_slicer_qa(
+        mesh_exp.threemf_path,
+        out_plate_path=tmp_path / "mesh_slot1" / "plate.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+    )
+    assert rep1.ok is True, f"slot=1 failed: {rep1.message} / {rep1.warnings}"
+    assert not any(w.code == "CLI_EXIT_-11" for w in rep1.warnings)
+
+    # 2. Multi-AMS slot=6 via write_bambu_3mf
+    slot6_3mf = write_bambu_3mf(
+        [
+            ThreeMFObjectSpec(
+                name="slot6_cube",
+                parts=[ThreeMFPartSpec(name="body", mesh=cube, extruder=6)],
+            )
+        ],
+        tmp_path / "slot6.3mf",
+        profile=cal,
+        ams_overrides={6: AmsSlotOverride(material_id="pla_basic", color_hex="#0EA5E9")},
+    )
+    rep6 = run_slicer_qa(
+        slot6_3mf,
+        out_plate_path=tmp_path / "slot6.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+    )
+    assert rep6.ok is True, f"slot=6 failed: {rep6.message} / {rep6.warnings}"
+    assert not any(w.code == "CLI_EXIT_-11" for w in rep6.warnings)
+
+    # 3. External spool vt_tray=254 via write_bambu_3mf
+    vt_3mf = write_bambu_3mf(
+        [
+            ThreeMFObjectSpec(
+                name="vt_cube",
+                parts=[ThreeMFPartSpec(name="body", mesh=cube, extruder=254, material_id="tpu")],
+            )
+        ],
+        tmp_path / "vt254.3mf",
+        profile=cal,
+        ams_overrides={254: AmsSlotOverride(material_id="tpu", color_hex="#6B7280")},
+    )
+    rep_vt = run_slicer_qa(
+        vt_3mf,
+        out_plate_path=tmp_path / "vt254.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+    )
+    assert rep_vt.ok is True, f"vt_tray=254 failed: {rep_vt.message} / {rep_vt.warnings}"
+    assert not any(w.code == "CLI_EXIT_-11" for w in rep_vt.warnings)
+
+    # 4. Z-band color swap (2 slots, PLA Basic) via export_mesh_iteration_artifacts
+    zswap_exp = export_mesh_iteration_artifacts(
+        cube,
+        tmp_path / "mesh_zswap",
+        material="pla_basic",
+        z_color_swaps=[
+            ZColorBand(0.0, 5.0, slot=1, color_hex="#F4D03F"),
+            ZColorBand(5.0, 10.0, slot=2, color_hex="#DC2626"),
+        ],
+    )
+    rep_z = run_slicer_qa(
+        zswap_exp.threemf_path,
+        out_plate_path=tmp_path / "mesh_zswap" / "plate.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+    )
+    assert rep_z.ok is True, f"z_swap failed: {rep_z.message} / {rep_z.warnings}"
+    assert not any(w.code == "CLI_EXIT_-11" for w in rep_z.warnings)
     assert not repo_result_json.exists()

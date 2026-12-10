@@ -42,6 +42,16 @@ THREEMF_MODEL_REL_TYPE: Final[str] = (
     "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
 )
 HARNESS_AMS_OVERRIDES_ENTRY: Final[str] = "Metadata/harness_ams_overrides.json"
+MAX_AMS_SLOT: Final[int] = 16
+VT_TRAY_SLOT: Final[int] = 254
+
+
+def is_valid_ams_slot(slot: int) -> bool:
+    """Return True iff ``slot`` is a valid multi-AMS slot (``1..16``) or ``vt_tray`` (``254``)."""
+    if isinstance(slot, bool):
+        return False
+    s = int(slot)
+    return (1 <= s <= MAX_AMS_SLOT) or s == VT_TRAY_SLOT
 
 MAX_XML_BYTES: Final[int] = 16 * 1024 * 1024  # 16 MiB cap against XML/ZIP bombs
 MAX_ZIP_ENTRY_BYTES: Final[int] = 128 * 1024 * 1024  # 128 MiB cap per 3MF member
@@ -107,8 +117,8 @@ class ZColorBand:
             raise ValueError(
                 f"ZColorBand requires z_max_mm > z_min_mm, got [{self.z_min_mm}, {self.z_max_mm}]"
             )
-        if not (1 <= int(self.slot) <= 4):
-            raise ValueError(f"ZColorBand slot must be in 1..4, got {self.slot}")
+        if not is_valid_ams_slot(self.slot):
+            raise ValueError(f"ZColorBand slot must be in 1..16 or 254 (vt_tray), got {self.slot}")
         if self.color_hex is not None and not _HEX_COLOR_RE.match(self.color_hex):
             raise ValueError(f"Invalid ZColorBand color_hex {self.color_hex!r}")
 
@@ -126,8 +136,10 @@ class ThreeMFPartSpec:
     def __post_init__(self) -> None:
         if not str(self.name).strip():
             raise ValueError("ThreeMFPartSpec.name must not be empty")
-        if not (1 <= int(self.extruder) <= 4):
-            raise ValueError(f"ThreeMFPartSpec.extruder must be in 1..4, got {self.extruder}")
+        if not is_valid_ams_slot(self.extruder):
+            raise ValueError(
+                f"ThreeMFPartSpec.extruder must be in 1..16 or 254 (vt_tray), got {self.extruder}"
+            )
         if self.color_hex is not None and not _HEX_COLOR_RE.match(self.color_hex):
             raise ValueError(f"Invalid ThreeMFPartSpec.color_hex {self.color_hex!r}")
 
@@ -387,14 +399,22 @@ def _build_project_settings_dict(
     slot_color_hints: dict[int, str] | None = None,
     print_sequence: str | None = None,
     max_slot: int | None = None,
+    external_vt_only: bool = False,
 ) -> dict[str, Any]:
     """Construct Bambu Studio ``Metadata/project_settings.config`` JSON dictionary."""
-    if max_slot is not None:
-        resolved_max_slot = max(1, min(4, int(max_slot)))
+    if external_vt_only:
+        slots = [VT_TRAY_SLOT]
+    elif max_slot is not None:
+        resolved_max_slot = max(1, min(MAX_AMS_SLOT, int(max_slot)))
+        slots = list(range(1, resolved_max_slot + 1))
     else:
-        configured_slots = sorted({s.slot for s in profile.ams_slots} | set(ams_overrides or ()))
+        configured_slots = sorted(
+            s
+            for s in ({cfg.slot for cfg in profile.ams_slots} | set(ams_overrides or ()))
+            if 1 <= int(s) <= MAX_AMS_SLOT
+        )
         resolved_max_slot = max(configured_slots) if configured_slots else 1
-    slots = list(range(1, resolved_max_slot + 1))
+        slots = list(range(1, resolved_max_slot + 1))
 
     slot_types: list[str] = []
     slot_colors: list[str] = []
@@ -469,7 +489,7 @@ def _deserialize_ams_overrides_json(raw_bytes: bytes) -> dict[int, AmsSlotOverri
         if not isinstance(val, dict):
             continue
         slot = int(key)
-        if not (1 <= slot <= 4):
+        if not is_valid_ams_slot(slot):
             continue
         out[slot] = AmsSlotOverride(
             material_id=val.get("material_id"),
@@ -501,12 +521,22 @@ def _patch_template_project_settings(
     if not isinstance(cfg, dict):
         return template_cfg_bytes
 
+    ams_slot_overrides = {
+        slot: ov for slot, ov in ams_overrides.items() if 1 <= int(slot) <= MAX_AMS_SLOT
+    }
+    vt_override = ams_overrides.get(VT_TRAY_SLOT)
+    if not ams_slot_overrides and vt_override is not None:
+        # External-spool-only override maps onto single filament entry 0 without sizing to 254.
+        ams_slot_overrides = {1: vt_override}
+    if not ams_slot_overrides:
+        return template_cfg_bytes
+
     existing_len = 1
     for key in ("filament_type", "filament_colour", "filament_settings_id", "nozzle_temperature"):
         val = cfg.get(key)
         if isinstance(val, list) and len(val) > existing_len:
             existing_len = len(val)
-    target_len = max(existing_len, max(ams_overrides.keys()))
+    target_len = max(existing_len, max(ams_slot_overrides.keys()))
 
     def _ensure_list(key: str, default_val: str) -> list[Any]:
         cur = cfg.get(key)
@@ -555,7 +585,7 @@ def _patch_template_project_settings(
     f_bed = _ensure_list("textured_plate_temp", "55")
     f_bed_init = _ensure_list("textured_plate_temp_initial_layer", "55")
 
-    for slot, ov in sorted(ams_overrides.items()):
+    for slot, ov in sorted(ams_slot_overrides.items()):
         idx = slot - 1
         if ov.material_id:
             mat_norm = normalize_material_id(ov.material_id)
@@ -1013,7 +1043,9 @@ def write_bambu_3mf(
         for _, parts in expanded_objects
         for part in parts
     } | set(ams_overrides or ())
-    active_max_slot = max(used_slots) if used_slots else 1
+    ams_used_slots = {s for s in used_slots if 1 <= int(s) <= MAX_AMS_SLOT}
+    external_vt_only = bool(VT_TRAY_SLOT in used_slots and not ams_used_slots)
+    active_max_slot = max(ams_used_slots) if ams_used_slots else 1
 
     project_settings = _build_project_settings_dict(
         cal,
@@ -1021,6 +1053,7 @@ def write_bambu_3mf(
         slot_color_hints=slot_color_hints,
         print_sequence=print_sequence,
         max_slot=active_max_slot,
+        external_vt_only=external_vt_only,
     )
     project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
 
@@ -1092,11 +1125,27 @@ def inject_bambu_3mf_metadata(
             if c_hex and slot not in slot_color_hints:
                 slot_color_hints[slot] = c_hex
 
+    ams_part_slots = {int(s) for s in part_slots if 1 <= int(s) <= MAX_AMS_SLOT}
+    configured_ams_slots = {
+        int(s)
+        for s in ({cfg.slot for cfg in profile.ams_slots} | set(ams_overrides or ()))
+        if 1 <= int(s) <= MAX_AMS_SLOT
+    }
+    has_vt_tray = VT_TRAY_SLOT in part_slots or (
+        ams_overrides is not None and VT_TRAY_SLOT in ams_overrides
+    )
+    external_vt_only = bool(has_vt_tray and not ams_part_slots)
+    resolved_max_slot: int | None = None
+    if ams_part_slots or configured_ams_slots:
+        resolved_max_slot = max(ams_part_slots | configured_ams_slots)
+
     project_settings = _build_project_settings_dict(
         profile,
         ams_overrides=ams_overrides,
         slot_color_hints=slot_color_hints or None,
         print_sequence=print_sequence,
+        max_slot=resolved_max_slot,
+        external_vt_only=external_vt_only,
     )
     project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
 
@@ -1601,12 +1650,14 @@ def inject_model_into_template(
 
 __all__ = [
     "HARNESS_AMS_OVERRIDES_ENTRY",
+    "MAX_AMS_SLOT",
     "MAX_XML_BYTES",
     "MAX_ZIP_ARCHIVE_BYTES",
     "MAX_ZIP_ENTRY_BYTES",
     "THREEMF_BAMBU_NS",
     "THREEMF_CORE_NS",
     "THREEMF_PRODUCTION_NS",
+    "VT_TRAY_SLOT",
     "AmsSlotOverride",
     "IterationExportBundle",
     "PlateSpec",
@@ -1617,6 +1668,7 @@ __all__ = [
     "inject_bambu_3mf_metadata",
     "inject_model_into_template",
     "is_safe_zip_member",
+    "is_valid_ams_slot",
     "read_zip_member_bounded",
     "safe_xml_fromstring",
     "stl_to_3mf_model_xml",

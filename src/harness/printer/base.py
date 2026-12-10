@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Final, final
 
 from harness.contracts import (
+    VT_TRAY_SLOT,
     AmsTrayInfo,
     CalibrationProfile,
     CeremonyTier,
@@ -188,7 +189,7 @@ class PrinterAdapter(ABC):
         plate_path: Path,
         checklist_ack: PrintChecklistAck,
         *,
-        use_ams: bool = True,
+        use_ams: bool | None = None,
         ams_mapping: list[int] | None = None,
         raise_on_block: bool = False,
         tier3_waiver: Tier3ReviewWaiver | None = None,
@@ -202,6 +203,16 @@ class PrinterAdapter(ABC):
             staged_ticket.iteration,
             plate_path.name,
         )
+        if use_ams is None:
+            effective_use_ams = not (
+                staged_ticket.required_ams_slots == [VT_TRAY_SLOT]
+                or (
+                    not staged_ticket.required_ams_slots
+                    and staged_ticket.filament_slots == [VT_TRAY_SLOT]
+                )
+            )
+        else:
+            effective_use_ams = bool(use_ams)
 
         with self._actuation_lock():
             telemetry = self.get_telemetry()
@@ -217,13 +228,22 @@ class PrinterAdapter(ABC):
             if not gate.allowed:
                 self._on_start_print_blocked(staged_ticket, gate)
             else:
+                if effective_use_ams and (
+                    VT_TRAY_SLOT in staged_ticket.required_ams_slots
+                    or VT_TRAY_SLOT in staged_ticket.filament_slots
+                ):
+                    raise ValueError(
+                        "FAIL-CLOSED: External spool (vt_tray slot 254) ticket cannot execute "
+                        "with use_ams=True; pass use_ams=False (or omit use_ams to auto-select "
+                        "external spool)"
+                    )
                 assert plate_bytes is not None
                 self._execute_start_print(
                     staged_ticket=staged_ticket,
                     plate_path=plate_path,
                     plate_bytes=plate_bytes,
                     remote_name=remote_name,
-                    use_ams=use_ams,
+                    use_ams=effective_use_ams,
                     ams_mapping=ams_mapping,
                 )
 

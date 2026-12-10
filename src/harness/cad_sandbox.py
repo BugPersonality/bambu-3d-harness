@@ -84,6 +84,7 @@ ALLOWED_CAD_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
         "operator",
         "pathlib",
         "PIL",
+        "py_gearworks",
         "pygltflib",
         "re",
         "scipy",

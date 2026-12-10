@@ -38,6 +38,8 @@ from harness.config import (
     ProjectFiles,
 )
 from harness.contracts import (
+    MAX_AMS_SLOT,
+    VT_TRAY_SLOT,
     AmsTrayInfo,
     CalibrationProfile,
     CeremonyTier,
@@ -55,6 +57,7 @@ from harness.contracts import (
     StagedAmsDryTicket,
     StagedPrintTicket,
     has_incompatible_monolithic_materials,
+    is_valid_ams_slot,
     normalize_material_id,
 )
 from harness.guards._artifact_proofs import (
@@ -409,6 +412,60 @@ def stage_print_job(
     if has_petg_cf and math.isfinite(expected_nozzle) and expected_nozzle <= 0.25:
         reasons.append("PETG-CF is prohibited on <= 0.2 mm nozzles (guaranteed fiber clog)")
 
+    filament_slots: list[int] = []
+    if slice_report is not None:
+        raw_slice_slots = (
+            list(slice_report.filament_slots)
+            if slice_report.filament_slots
+            else [u.slot for u in slice_report.filament_usage]
+        )
+        valid_slice_slots: list[int] = []
+        for raw_slot in raw_slice_slots:
+            if isinstance(raw_slot, bool) or not isinstance(raw_slot, int):
+                reasons.append(f"Invalid slicer filament slot {raw_slot!r}")
+                continue
+            if not is_valid_ams_slot(raw_slot):
+                reasons.append(
+                    f"Slicer filament slot {raw_slot} out of bounds "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT})"
+                )
+                continue
+            if raw_slot not in valid_slice_slots:
+                valid_slice_slots.append(raw_slot)
+        filament_slots = sorted(valid_slice_slots)
+
+    required_slots: list[int] = []
+    required_slots_raw = info.get("required_ams_slots")
+    if isinstance(required_slots_raw, list):
+        for raw_slot in required_slots_raw:
+            if isinstance(raw_slot, bool) or not isinstance(raw_slot, int):
+                reasons.append(f"Invalid required_ams_slots entry {raw_slot!r}")
+                continue
+            if not is_valid_ams_slot(raw_slot):
+                reasons.append(
+                    f"Required AMS slot {raw_slot} out of bounds "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT})"
+                )
+                continue
+            if raw_slot not in required_slots:
+                required_slots.append(raw_slot)
+    elif filament_slots:
+        required_slots = list(filament_slots)
+    elif slice_report is not None:
+        required_slots = sorted(
+            {u.slot for u in slice_report.filament_usage if is_valid_ams_slot(u.slot)}
+        )
+
+    if VT_TRAY_SLOT in required_slots and any(1 <= s <= MAX_AMS_SLOT for s in required_slots):
+        reasons.append(
+            "Cannot mix external spool (vt_tray slot 254) with AMS slots (1..16) in one print"
+        )
+    if VT_TRAY_SLOT in filament_slots and any(1 <= s <= MAX_AMS_SLOT for s in filament_slots):
+        reasons.append(
+            "Cannot mix external spool (vt_tray slot 254) with slicer AMS slots (1..16) "
+            "in one print"
+        )
+
     if reasons:
         append_ledger(
             resolved_project,
@@ -429,19 +486,6 @@ def stage_print_job(
     assert actual_model_sha is not None
     assert geom_report is not None
     assert slice_report is not None
-
-    filament_slots = (
-        sorted({int(s) for s in slice_report.filament_slots if int(s) >= 1})
-        if slice_report.filament_slots
-        else sorted({u.slot for u in slice_report.filament_usage if u.slot >= 1})
-    )
-    required_slots_raw = info.get("required_ams_slots")
-    if isinstance(required_slots_raw, list):
-        required_slots = [int(s) for s in required_slots_raw]
-    elif filament_slots:
-        required_slots = list(filament_slots)
-    else:
-        required_slots = sorted({u.slot for u in slice_report.filament_usage})
 
     flush_warn_ratio = cal.ams_flush_warn_ratio
     if slice_report.flush_ratio > flush_warn_ratio or slice_report.flush_warning:
@@ -682,18 +726,101 @@ def verify_print_execution(
             f"but plate expects {staged_ticket.expected_plate_type!r} ({expected_plate})"
         )
 
-    # 5. Required AMS slots presence check (fail-closed even if ams_trays is empty)
+    # 5. Required AMS slots presence check (multi-AMS 1..16 + external vt_tray 254; fail-closed)
+    if VT_TRAY_SLOT in staged_ticket.filament_slots and any(
+        1 <= s <= MAX_AMS_SLOT for s in staged_ticket.filament_slots
+    ):
+        reasons.append(
+            "HARD BLOCK: Cannot mix external spool (vt_tray slot 254) with slicer AMS slots "
+            "(1..16) in one print job"
+        )
     if staged_ticket.required_ams_slots:
+        if VT_TRAY_SLOT in staged_ticket.required_ams_slots and any(
+            1 <= s <= MAX_AMS_SLOT for s in staged_ticket.required_ams_slots
+        ):
+            reasons.append(
+                "HARD BLOCK: Cannot mix external spool (vt_tray slot 254) with AMS slots (1..16) "
+                "in one print job"
+            )
+        is_multi_ams_ticket = any(
+            5 <= s <= MAX_AMS_SLOT for s in staged_ticket.required_ams_slots
+        )
         preferred_ams_id = (
-            telemetry.primary_ams_id if telemetry.primary_ams_id is not None else 0
+            0
+            if is_multi_ams_ticket
+            else (telemetry.primary_ams_id if telemetry.primary_ams_id is not None else 0)
         )
         preferred_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == preferred_ams_id]
-        scoped_trays = preferred_trays if preferred_trays else list(telemetry.ams_trays)
-        tray_by_slot = {tray.slot: tray for tray in scoped_trays}
+        scoped_trays = (
+            preferred_trays
+            if (preferred_trays or is_multi_ams_ticket)
+            else list(telemetry.ams_trays)
+        )
+        local_tray_by_slot = {tray.slot: tray for tray in scoped_trays}
         for req_slot in staged_ticket.required_ams_slots:
-            tray = tray_by_slot.get(req_slot)
-            if tray is None or not tray.present:
-                reasons.append(f"Required AMS slot {req_slot} is empty or not reported")
+            if not is_valid_ams_slot(req_slot):
+                reasons.append(
+                    f"Invalid required AMS slot {req_slot} "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT} for external vt_tray)"
+                )
+                continue
+            if req_slot == VT_TRAY_SLOT:
+                vt = telemetry.vt_tray
+                if vt is None:
+                    vt = next(
+                        (
+                            t
+                            for t in telemetry.ams_trays
+                            if t.tray_id == VT_TRAY_SLOT or t.slot == VT_TRAY_SLOT
+                        ),
+                        None,
+                    )
+                if vt is None or not vt.present:
+                    reasons.append(
+                        "Required external spool (vt_tray slot 254) is empty or not reported"
+                    )
+                continue
+            if req_slot <= 4:
+                tray = local_tray_by_slot.get(req_slot)
+                if tray is None or not tray.present:
+                    reasons.append(f"Required AMS slot {req_slot} is empty or not reported")
+                continue
+
+            target_ams_id = (req_slot - 1) // 4
+            target_tray_id = (req_slot - 1) % 4
+            target_local_slot = target_tray_id + 1
+            matched = next(
+                (
+                    t
+                    for t in telemetry.ams_trays
+                    if 0 <= t.ams_id <= 3
+                    and t.ams_id == target_ams_id
+                    and (
+                        t.slot == req_slot
+                        or t.slot == target_local_slot
+                        or t.tray_id == target_tray_id
+                    )
+                ),
+                None,
+            )
+            if matched is None or not matched.present:
+                reasons.append(
+                    f"Required AMS slot {req_slot} (AMS {target_ams_id} slot {target_local_slot}) "
+                    "is empty or not reported"
+                )
+    elif VT_TRAY_SLOT in staged_ticket.filament_slots:
+        vt = telemetry.vt_tray
+        if vt is None:
+            vt = next(
+                (
+                    t
+                    for t in telemetry.ams_trays
+                    if t.tray_id == VT_TRAY_SLOT or t.slot == VT_TRAY_SLOT
+                ),
+                None,
+            )
+        if vt is None or not vt.present:
+            reasons.append("Required external spool (vt_tray slot 254) is empty or not reported")
 
     # 6. Non-blocking operational advisories / warnings
     if telemetry.nozzle_temp_c > max_safe_nozzle_temp_c:

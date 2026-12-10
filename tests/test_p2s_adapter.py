@@ -1080,5 +1080,13 @@ def test_ams_tray_info_vt_tray_validation() -> None:
     vt_auto = AmsTrayInfo(slot=254, present=False)
     assert vt_auto.tray_id == 254
 
-    with pytest.raises(ValueError, match=r"AMS slot must be in 1\.\.4"):
-        AmsTrayInfo(slot=5)
+    slot5 = AmsTrayInfo(slot=5, present=True)
+    assert slot5.ams_id == 1
+    assert slot5.tray_id == 0
+
+    slot16 = AmsTrayInfo(slot=16, present=True)
+    assert slot16.ams_id == 3
+    assert slot16.tray_id == 3
+
+    with pytest.raises(ValueError, match=r"AMS slot must be in 1\.\.16"):
+        AmsTrayInfo(slot=17)

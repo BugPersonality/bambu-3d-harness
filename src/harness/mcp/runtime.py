@@ -72,6 +72,7 @@ MODEL_VISIBLE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "get_project_state",
     "build_cad_iteration",
     "run_topology_optimization",
+    "run_structural_fea",
     "run_geometry_qa",
     "run_slicer_qa",
     "generate_render_pack",

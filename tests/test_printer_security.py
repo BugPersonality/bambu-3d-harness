@@ -25,6 +25,7 @@ from harness.contracts import (
     MaterialId,
     PrinterRunState,
     PrinterTelemetrySnapshot,
+    ReviewVerdict,
     SlicerQAReport,
 )
 from harness.guards.print_guard import (
@@ -402,8 +403,14 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     assert any("glue-stick" in w for w in ticket.warnings)
 
     # Downstream verify_print_execution still emits >25% PETG-CF humidity warning
+    pass_ticket = ticket.model_copy(
+        update={
+            "expected_plate_type": "textured_pei",
+            "tier3_review_verdict": ReviewVerdict.PASS,
+        }
+    )
     hum_gate = verify_print_execution(
-        ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+        pass_ticket,
         art["plate_path"],
         full_checklist_ack(),
         idle_telemetry(ams_humidity_pct=30),
@@ -413,7 +420,7 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
 
     # 2. Missing nozzle_diameter_mm (None) FAILS CLOSED in verify_print_execution & MockP2SAdapter
     no_nozzle_gate = verify_print_execution(
-        ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+        pass_ticket,
         art["plate_path"],
         full_checklist_ack(),
         idle_telemetry(nozzle_diameter_mm=None),
@@ -424,7 +431,7 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     mock_no_nozzle = MockP2SAdapter(nozzle_diameter_mm=None)
     assert (
         mock_no_nozzle.start_print(
-            ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+            pass_ticket,
             art["plate_path"],
             full_checklist_ack(),
         ).allowed
@@ -536,3 +543,80 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
         GeometryQAReport,
     )
     assert len(sha256_file(art["plate_path"])) == 64
+
+
+def test_local_auth_verifier_context_formatting_exit_codes_and_swift_compile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from harness.printer.local_auth import LocalAuthContext, MacOSLocalAuthVerifier
+
+    # 1. Context formatting sanitizes control chars and caps length while preserving ticket details
+    ctx = LocalAuthContext(
+        action="app_start_print",
+        project_id="2026-12-10-demo\nINJECTED",
+        ticket_id="p001",
+        material="PLA Basic",
+        estimated_time_s=1380,
+        total_weight_g=16.4,
+        plate_sha256="abcdef0123456789abcdef0123456789",
+        summary="  Extra\tline\r\ninfo  ",
+    )
+    formatted = ctx.format_localized_reason()
+    assert "\n" not in formatted and "\r" not in formatted
+    assert "Start Physical Print" in formatted
+    assert "p001" in formatted
+    assert "PLA Basic" in formatted
+    assert "23m" in formatted
+    assert "16.4g" in formatted
+    assert "abcdef012345" in formatted
+    assert "abcdef0123456789" not in formatted  # Truncated to [:12]
+
+    # 2. Non-darwin host fails closed immediately
+    non_mac = MacOSLocalAuthVerifier(cache_dir=tmp_path / "nonmac", platform_name="linux")
+    res_linux = non_mac.verify(ctx)
+    assert res_linux.approved is False
+    assert res_linux.status == "unavailable"
+
+    # 3. Deterministic exit code mapping (0=approved, 1=denied, 2=unavailable, timeout=denied)
+    fake_bin = tmp_path / "fake-auth-bin"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o700)
+    verifier = MacOSLocalAuthVerifier(cache_dir=tmp_path / "cache", platform_name="darwin")
+    monkeypatch.setattr(verifier, "ensure_helper_compiled", lambda: fake_bin)
+
+    for rc, exp_approved, exp_status in (
+        (0, True, "approved"),
+        (1, False, "denied"),
+        (2, False, "unavailable"),
+        (99, False, "unavailable"),
+    ):
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, _rc=rc, **_kw: subprocess.CompletedProcess(
+                cmd, _rc, stdout="", stderr="err"
+            ),
+        )
+        res = verifier.verify(ctx)
+        assert res.approved is exp_approved
+        assert res.status == exp_status
+
+    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd="fake", timeout=1.0)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    res_to = verifier.verify(ctx)
+    assert res_to.approved is False
+    assert res_to.status == "denied"
+
+    # 4. On macOS, verify the Swift LocalAuthentication helper compiles cleanly via swiftc
+    if sys.platform == "darwin":
+        monkeypatch.undo()
+        real_verifier = MacOSLocalAuthVerifier(cache_dir=tmp_path / "swift_build")
+        compiled = real_verifier.ensure_helper_compiled()
+        assert compiled.is_file()
+        assert compiled.stat().st_size > 0
+

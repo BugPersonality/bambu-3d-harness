@@ -27,6 +27,7 @@ from harness.contracts import (
     PlateObjectInfo,
     PrinterRunState,
     PrintTelemetryLog,
+    PrintWatchdogConfig,
     Severity,
     StagedPrintTicket,
     WatchdogHealth,
@@ -650,11 +651,13 @@ def test_watchdog_petg_cf_air_and_bed_cooldown_gate(tmp_path: Path) -> None:
 # 5. Watchdog YELLOW Tier: Thermal, Critical/Clumping HMS & Multi-Frame VERIFYING
 # ---------------------------------------------------------------------------
 def test_watchdog_thermal_nozzle_30s_and_bed_45s_auto_pause(tmp_path: Path) -> None:
-    # A. Nozzle > 15 C deviation sustained > 30 s
+    # A. Nozzle > 15 C deviation sustained > 30 s (active auto-pause explicitly opted in)
     _repo1, proj1, ticket1 = _make_project_and_ticket(tmp_path / "noz")
     adapter1 = _make_running_mock()
     clock1 = _FakeClock()
-    wd1 = PrintWatchdog(adapter1, proj1, ticket1, clock=clock1.mono, now_fn=clock1.now)
+    wd1 = PrintWatchdog(
+        adapter1, proj1, ticket1, clock=clock1.mono, now_fn=clock1.now, advisory_only=False
+    )
     wd1.start(initial_telemetry=adapter1.get_telemetry())
 
     adapter1.set_temperatures(
@@ -678,7 +681,9 @@ def test_watchdog_thermal_nozzle_30s_and_bed_45s_auto_pause(tmp_path: Path) -> N
     _repo2, proj2, ticket2 = _make_project_and_ticket(tmp_path / "bed")
     adapter2 = _make_running_mock()
     clock2 = _FakeClock()
-    wd2 = PrintWatchdog(adapter2, proj2, ticket2, clock=clock2.mono, now_fn=clock2.now)
+    wd2 = PrintWatchdog(
+        adapter2, proj2, ticket2, clock=clock2.mono, now_fn=clock2.now, advisory_only=False
+    )
     wd2.start(initial_telemetry=adapter2.get_telemetry())
 
     adapter2.set_temperatures(
@@ -701,10 +706,10 @@ def test_watchdog_thermal_nozzle_30s_and_bed_45s_auto_pause(tmp_path: Path) -> N
 def test_watchdog_immediate_hms_clumping_vs_user_cancel_and_yellow_advisories(
     tmp_path: Path,
 ) -> None:
-    # 1. Clumping HMS 0C00_0300_0002_001C -> immediate auto-pause
+    # 1. Clumping HMS 0C00_0300_0002_001C -> immediate auto-pause (when advisory_only=False)
     _r1, proj1, t1 = _make_project_and_ticket(tmp_path / "clump")
     a1 = _make_running_mock()
-    wd1 = PrintWatchdog(a1, proj1, t1)
+    wd1 = PrintWatchdog(a1, proj1, t1, advisory_only=False)
     wd1.start(initial_telemetry=a1.get_telemetry())
     a1.add_hms_alert(decode_hms_code(raw_code="0C00_0300_0002_001C"))
     assert wd1.wait_idle()
@@ -746,6 +751,7 @@ def test_watchdog_verifying_never_pauses_on_one_frame_and_pauses_on_confirming_f
         t1,
         clock=clock1.mono,
         now_fn=clock1.now,
+        advisory_only=False,
         verify_interval_s=25.0,
         verify_required_frames=2,
     )
@@ -812,6 +818,7 @@ def test_watchdog_verifying_never_pauses_on_one_frame_and_pauses_on_confirming_f
         detector=det,
         clock=clock3.mono,
         now_fn=clock3.now,
+        advisory_only=False,
         cv_sample_interval_s=15.0,
         verify_interval_s=20.0,
         verify_required_frames=3,
@@ -1030,7 +1037,7 @@ def test_mqtt_callback_thread_never_deadlocks_on_pause_or_led_and_watchdog_relea
         return output_path
 
     lan.capture_bed_snapshot = _slow_capture  # type: ignore[method-assign]
-    wd = PrintWatchdog(lan, proj_dir, ticket)
+    wd = PrintWatchdog(lan, proj_dir, ticket, advisory_only=False)
     wd.start(initial_telemetry=lan.get_telemetry())
 
     sim_client.published_commands.clear()
@@ -1120,6 +1127,7 @@ def test_watchdog_petg_cf_ewma_blocks_noisy_spikes_and_requires_sustained_streak
         detector=det,
         clock=clock.mono,
         now_fn=clock.now,
+        advisory_only=False,
         cv_sample_interval_s=15.0,
         verify_interval_s=20.0,
         verify_required_frames=2,
@@ -1238,3 +1246,95 @@ def test_cli_print_watch_stops_watchdog_in_finally_on_error(
             ]
         )
     assert stop_called["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 8. Stage P0: Default Advisory-Only Watchdog Mode
+# ---------------------------------------------------------------------------
+def test_watchdog_defaults_to_advisory_only_never_auto_pauses_and_logs_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HARNESS_WATCHDOG_ADVISORY_ONLY", raising=False)
+    assert PrintWatchdogConfig().advisory_only is True
+
+    _repo, proj_dir, ticket = _make_project_and_ticket(tmp_path / "adv")
+    adapter = _make_running_mock()
+    clock = _FakeClock()
+
+    wd = PrintWatchdog(adapter, proj_dir, ticket, clock=clock.mono, now_fn=clock.now)
+    assert wd.advisory_only is True
+    assert wd.get_status().advisory_only is True
+    wd.start(initial_telemetry=adapter.get_telemetry())
+
+    # 1. Clumping HMS + repeated telemetry ticks -> emits single advisory alert, NEVER pauses!
+    adapter.add_hms_alert(decode_hms_code(raw_code="0C00_0300_0002_001C"))
+    assert wd.wait_idle()
+    assert adapter.get_telemetry().state is PrinterRunState.RUNNING
+    assert wd.health is WatchdogHealth.YELLOW
+    first_events = len(wd.get_status().events)
+    first_snaps = len(wd.get_status().milestones)
+
+    # Repeat ticks with same clumping HMS still active -> no duplicate HMS spam, still RUNNING,
+    # while normal L001 milestone capture continues cleanly
+    clock.advance(10.0)
+    adapter.emit_telemetry()
+    assert wd.wait_idle()
+    assert adapter.get_telemetry().state is PrinterRunState.RUNNING
+    assert len(wd.get_status().events) == first_events
+    assert [m.milestone for m in wd.get_status().milestones] == ["HMS", "L001"]
+    clock.advance(10.0)
+    adapter.emit_telemetry()
+    assert wd.wait_idle()
+    assert len(wd.get_status().events) == first_events
+    assert len(wd.get_status().milestones) == 2
+    assert first_snaps == 1
+
+    # 2. Sustained nozzle excursion -> advisory alert only, NEVER pauses!
+    adapter.clear_hms_alerts()
+    adapter.set_temperatures(
+        nozzle_temp_c=195.0, nozzle_target_c=220.0, bed_temp_c=55.0, bed_target_c=55.0
+    )
+    assert wd.wait_idle()
+    clock.advance(35.0)
+    adapter.emit_telemetry()
+    assert wd.wait_idle()
+    assert adapter.get_telemetry().state is PrinterRunState.RUNNING
+    assert wd.health is WatchdogHealth.YELLOW
+
+    # 3. Multi-frame spaghetti HMS -> VERIFYING -> advisory alert only, NEVER pauses!
+    adapter.set_temperatures(
+        nozzle_temp_c=220.0, nozzle_target_c=220.0, bed_temp_c=55.0, bed_target_c=55.0
+    )
+    adapter.add_hms_alert(decode_hms_code(raw_code="0C00_0300_0003_0008"))
+    assert wd.wait_idle()
+    clock.advance(30.0)
+    adapter.emit_telemetry()
+    assert wd.wait_idle()
+    assert adapter.get_telemetry().state is PrinterRunState.RUNNING
+    assert wd.health is WatchdogHealth.YELLOW
+
+    log = wd.stop()
+    assert log.auto_pause_count == 0
+    assert log.pause_count == 0
+    assert "nozzle_clumping" in log.inferred_defects
+    assert "thermal_anomaly" in log.inferred_defects
+    assert "spaghetti" in log.inferred_defects
+    assert all(not evt.auto_paused for evt in log.events)
+    assert any(evt.severity is Severity.CRITICAL for evt in log.events)
+    ledger_types = {entry.event_type for entry in read_ledger(proj_dir)}
+    assert "watchdog_alert" in ledger_types
+    assert "watchdog_auto_paused" not in ledger_types
+    assert not any(c.get("action") == "pause_print" for c in adapter.command_log)
+
+    # 4. Env var opt-in (0/false -> active; garbage -> fail-safe True) & config contract override
+    monkeypatch.setenv("HARNESS_WATCHDOG_ADVISORY_ONLY", "garbage")
+    assert PrintWatchdog(adapter, proj_dir, ticket).advisory_only is True
+    monkeypatch.setenv("HARNESS_WATCHDOG_ADVISORY_ONLY", "0")
+    assert PrintWatchdog(adapter, proj_dir, ticket).advisory_only is False
+    monkeypatch.delenv("HARNESS_WATCHDOG_ADVISORY_ONLY", raising=False)
+    assert (
+        PrintWatchdog(
+            adapter, proj_dir, ticket, config=PrintWatchdogConfig(advisory_only=False)
+        ).advisory_only
+        is False
+    )

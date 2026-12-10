@@ -41,6 +41,7 @@ from harness.validators.geometry_checks import (
     check_brep_step,
     count_mesh_solids,
 )
+from harness.validators.structural_checks import analyze_structural_protrusions
 
 
 def _resolve_status(findings: Sequence[QAFinding]) -> tuple[Literal["pass", "warn", "fail"], bool]:
@@ -64,6 +65,8 @@ def run_geometry_qa(
     render_footprint: bool = True,
     footprint_out_path: Path | str | None = None,
     profile: CalibrationProfile | None = None,
+    design_load_n: float | None = None,
+    structural_exempt: bool | None = None,
 ) -> GeometryQAReport:
     """Execute Tier 1 deterministic CAD + mesh + Z-slice FDM QA and return ``GeometryQAReport``."""
     m_path = Path(model_path)
@@ -171,8 +174,23 @@ def run_geometry_qa(
         manifold,
         z_min_mm=env_res.z_min_mm,
         height_mm=float(env_res.bbox_mm[2]),
+        profile=cal,
     )
     findings.extend(stab_res.findings)
+
+    # 7b. Fast structural screening for fragile cantilevered protrusions, Z-layer bending & roots
+    struct_res = analyze_structural_protrusions(
+        mesh,
+        manifold,
+        material=mat_id,
+        profile=cal,
+        step_path=s_path,
+        model_path=m_path,
+        z_slices=slice_res.slices,
+        design_load_n=design_load_n,
+        structural_exempt=structural_exempt,
+    )
+    findings.extend(struct_res.findings)
 
     status, ok = _resolve_status(findings)
 
@@ -200,6 +218,7 @@ def run_geometry_qa(
             bbox_mm=env_res.bbox_mm,
             status=status,
             is_manifold=is_manifold,
+            profile=cal,
         )
         footprint_image_str = str(out_img)
 

@@ -366,9 +366,15 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
     monkeypatch.setenv("HARNESS_BAMBU_STUDIO_CLI", str(tmp_path / "NoBambuStudio"))
     repo, srv = _make_server(tmp_path)
 
-    assert len(MODEL_VISIBLE_TOOL_NAMES) == 17
-    assert len(APP_ONLY_TOOL_NAMES) == 13
+    assert len(MODEL_VISIBLE_TOOL_NAMES) == 21
+    assert len(APP_ONLY_TOOL_NAMES) == 15
     assert "get_iteration_evidence" in MODEL_VISIBLE_TOOL_NAMES
+    assert "run_structural_fea" in MODEL_VISIBLE_TOOL_NAMES
+    assert "search_cad_library" in MODEL_VISIBLE_TOOL_NAMES
+    assert "get_cad_component" in MODEL_VISIBLE_TOOL_NAMES
+    assert "search_workshop_memory" in MODEL_VISIBLE_TOOL_NAMES
+    assert "app_pause_print" in APP_ONLY_TOOL_NAMES
+    assert "app_waive_tier3_review" in APP_ONLY_TOOL_NAMES
 
     with srv:
         async with mcp_session(srv) as session:
@@ -376,7 +382,7 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
             tools_res = await session.list_tools()
             dumped = tools_res.model_dump(mode="json", by_alias=True, exclude_none=True)
             by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in dumped["tools"]}
-            assert len(by_name) == 30
+            assert len(by_name) == 36
 
             # Wire schema checks: enums & compact nested models visible to LLM
             cp_props = by_name["create_project"]["inputSchema"]["properties"]
@@ -414,6 +420,7 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
             assert "VqaCheckItem" in lcr_schema.get("$defs", {})
 
             pp_props = by_name["pause_print"]["inputSchema"]["properties"]
+            assert "human_requested" not in pp_props
             ek_anyof = pp_props["evidence_kind"]["anyOf"]
             assert any(
                 item.get("enum") == ["visual", "hms_critical", "thermal"] for item in ek_anyof
@@ -505,7 +512,8 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
                     "verdict": "PASS",
                     "summary": "All geometry and targeted slice checks verified clean.",
                     "blind_read_description": (
-                        "Solid 30x20x12 mm rectangular PLA block resting flat on bed."
+                        "Solid 30x20x12 mm rectangular PLA block resting flat on the P2S build "
+                        "plate with clean vertical side walls and full first-layer contact."
                     ),
                     "vqa_checks": [
                         {
@@ -794,7 +802,10 @@ def test_build_cad_iteration_single_call_qa_and_render_pipeline(
             "v001",
             verdict="PASS",
             summary="Verified from single-call pipeline evidence.",
-            blind_read_description="Solid 24x20x12 mm PLA rectangular block flat on bed.",
+            blind_read_description=(
+                "Solid 24x20x12 mm PLA rectangular block resting flat on the P2S build plate "
+                "with clean vertical walls and full first-layer adhesion."
+            ),
             vqa_checks=[
                 {
                     "question": "Is the block 24x20x12 mm with flat bed contact?",

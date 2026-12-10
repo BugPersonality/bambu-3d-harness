@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 from typing import Annotated, Any, Literal
 
 from mcp import types
@@ -145,6 +146,9 @@ def handle_log_decision(
     supersedes: str | None = None,
     focus: CameraFocusTarget | dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    *,
+    author: Literal["human", "agent"] = "agent",
+    actor: str | None = None,
 ) -> types.CallToolResult:
     """Append a structured Mini-ADR ``DecisionCard`` to ``decisions.jsonl``."""
     try:
@@ -158,6 +162,9 @@ def handle_log_decision(
             if isinstance(focus, CameraFocusTarget)
             else (CameraFocusTarget.model_validate(focus) if focus is not None else None)
         )
+        resolved_actor = (
+            actor if actor is not None else ("user" if author == "human" else "mcp")
+        )
         with flock_directory(proj_dir):
             existing = read_decisions(proj_dir)
             resolved_id = (
@@ -170,6 +177,7 @@ def handle_log_decision(
             card = DecisionCard.model_validate(
                 {
                     "id": resolved_id,
+                    "author": author,
                     "iteration": resolved_iter,
                     "category": category,
                     "title": title,
@@ -180,7 +188,7 @@ def handle_log_decision(
                     "metrics": dict(metrics) if metrics else {},
                 }
             )
-            saved = append_decision(proj_dir, card, actor="mcp")
+            saved = append_decision(proj_dir, card, actor=resolved_actor)
     except (ValidationError, ValueError, OSError) as exc:
         return error_result(str(exc), error_code="invalid_decision")
 
@@ -209,9 +217,19 @@ def handle_open_studio(
     result_payload = {**payload, **stale_info}
     active_pid = result_payload["active_project_id"] or "welcome"
     active_it = result_payload["active_iteration"] or "none"
+    base_url = str(result_payload.get("asset_base_url") or "").rstrip("/")
+    query_params: dict[str, str] = {}
+    if result_payload.get("active_project_id"):
+        query_params["project"] = str(result_payload["active_project_id"])
+    if result_payload.get("active_iteration"):
+        query_params["iteration"] = str(result_payload["active_iteration"])
+    query_str = urllib.parse.urlencode(query_params)
+    studio_url = f"{base_url}/studio?{query_str}" if query_str else f"{base_url}/studio"
+    result_payload["studio_url"] = studio_url
     text = (
         f"Opened 3D Studio for project={active_pid}, iteration={active_it} "
-        f"(mode={result_payload['studio_mode']}, assets={result_payload['asset_base_url']})."
+        f"(mode={result_payload['studio_mode']}, assets={result_payload['asset_base_url']}). "
+        f"Direct browser fallback URL (if side pane was closed): {studio_url}"
     )
     if stale_info.get("server_stale"):
         text += f" [WARN: {stale_info['server_stale_hint']}]"
@@ -347,6 +365,8 @@ def register_project_tools(server: HarnessFastMCP) -> None:
             supersedes=supersedes,
             focus=focus,
             metrics=metrics,
+            author="agent",
+            actor="mcp",
         )
 
     @server.tool(

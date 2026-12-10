@@ -57,7 +57,8 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
                     "verdict": "PASS",
                     "summary": "All 4 diagnostic sheets verified clean",
                     "blind_read_description": (
-                        "PLA Basic P2S calibration coupon resting flat on the bed with clean bores."
+                        "PLA Basic P2S calibration coupon resting flat on the textured PEI build "
+                        "plate with clean bores, uniform walls, and crisp top geometry."
                     ),
                     "vqa_checks": [
                         {
@@ -116,11 +117,13 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
             assert alias_bad.isError
             assert adapter.get_telemetry().state is PrinterRunState.IDLE
 
-            # Adversarial C: 1-byte tamper of plate.gcode.3mf AFTER staging MUST hard-block!
+            # Adversarial C: stage_print_job auto-locked v001 read-only; even if an external
+            # process chmods +w and tampers 1 byte of plate.gcode.3mf, SHA-256 MUST hard-block!
             plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
             original_bytes = plate_path.read_bytes()
             tampered_bytes = bytearray(original_bytes)
             tampered_bytes[-1] ^= 0x01
+            plate_path.chmod(0o644)
             plate_path.write_bytes(bytes(tampered_bytes))
 
             tamper_res = await session.call_tool(
@@ -139,6 +142,7 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
 
             # Restore untampered plate -> verified human print start succeeds!
             plate_path.write_bytes(original_bytes)
+            plate_path.chmod(0o444)
             start_res = await session.call_tool(
                 "app_start_print",
                 {
@@ -158,9 +162,9 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
             assert "print_blocked" in events
             assert "print_started" in events
 
-            # Pause active print (explicit human request allowed while RUNNING)
+            # Pause active print via human-only app_pause_print (UI session token verified)
             pause_res = await session.call_tool(
-                "pause_print", {"project_id": pid, "human_requested": True}
+                "app_pause_print", {"project_id": pid, "reason": "Human pause via 3D Studio"}
             )
             assert not pause_res.isError
             assert pause_res.structuredContent is not None

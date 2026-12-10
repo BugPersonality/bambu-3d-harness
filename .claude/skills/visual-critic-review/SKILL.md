@@ -1,41 +1,43 @@
 ---
 name: visual-critic-review
 description: >-
-  Tier 3 fresh-context visual critic review. Use for Render Pack falsifiable
-  VQA, Blind Read, and Circuit Breaker.
+  Fresh-context visual and DfAM critic review (Tier 3). Use for Render Pack
+  falsifiable VQA, Blind Read, closure/ergonomics audit, plate checks, and
+  Circuit Breaker.
 ---
 
 # Tier 3 Independent Visual Critic Review & Circuit Breaker
 
 Prevent confirmation bias by enforcing `fresh-context`, Default-FAIL multimodal falsification backed by live on-disk SHA-256 proofs.
 
-- 4-sheet Default-FAIL audit matrix, canonical `defect_classes`, and `log_critic_review` schema fields: read [vqa-rubric.md](./references/vqa-rubric.md).
+- 4-sheet Default-FAIL audit matrix, canonical `defect_classes`, and `log_critic_review` contract: read [vqa-rubric.md](./references/vqa-rubric.md).
 
 ## 1. Hard Entry Gate
 
 Before dispatching `critic-reviewer`, verify `iterations/vNNN/` has:
 - `qa-geometry.json` with **`ok: true`** (`run_geometry_qa`),
-- `qa-slice.json` with **`ok: true`** or honest `status: "slicer_unavailable"` (`run_slicer_qa`), and
+- `qa-slice.json` with **`ok: true`** (for Pre-Flight Ready) or honest `status: "slicer_unavailable"` (for CAD-only preview when Bambu Studio is absent), and
 - all 4 diagnostic PNG sheets in `renders/` (`generate_render_pack`, plus `renders/render_manifest.json` and `sheet5_targeted_slices.png` if targeted slices were generated).
 
-## 2. `fresh-context` Dispatch, Launch Policy & Cryptographic Evidence
+## 2. `fresh-context` Dispatch, Zero-Hint Handoff & Evidence (SSOT)
 
-- **Release-Candidate Gate & Model Bar:** Dispatch full `fresh-context` Tier 3 `critic-reviewer` ONLY on **release / print-candidate iterations** — never on 10-minute Fit-Test Coupons or intermediate drafts (Tier 1 QA + orchestrator check suffice). Always run `critic-reviewer` on the strong model (`Model="inherit"` — never downgrade visual 3D review to `flash`/`flash_lite`).
+- **Release-Candidate Gate & Full-Capability Model Bar:** Dispatch full `fresh-context` Tier 3 `critic-reviewer` ONLY on **release / print-candidate iterations** — skip on fast Fit-Test Coupons and intermediate drafts (Tier 1/2 QA + orchestrator check suffice). Always run `critic-reviewer` on a **full-capability model equal to the coordinator** (never downgrade multimodal 3D review to a lightweight/fast model tier).
 - **Unified Multi-Plate Review:** Review assembled multi-plate iterations (`assembly.glb` + plates) as one package (or parallel batch) rather than sequential partial-plate waves.
-- **Zero Builder Bias:** Start `critic-reviewer` with `fork_turns: "none"`, **zero builder chat history, and zero builder rationale** — supply ONLY `project_id`, `iteration`, and on-disk artifact paths (`brief.md`, `design-active.md`, `qa-geometry.json`, `qa-slice.json`, `renders/*.png`).
-- `critic-reviewer` fetches exact live SHA-256 hashes directly via read-only **`get_iteration_evidence(project_id, iteration)`** (or `renders/render_manifest.json` for render sheets) — never rely on builder-supplied digests or shell commands.
+- **Zero-Hint Parent Handoff:** Start `critic-reviewer` with `fork_turns: "none"`, zero builder chat history, and **zero hints in the dispatch prompt** — never leak feature names, claimed fixes (such as "centered" or "bayonet detent"), or QA status. Supply ONLY `project_id`, `iteration`, and on-disk artifact paths (`renders/*.png`, `brief.md`, `design-active.md`, `qa-geometry.json`, `qa-slice.json`).
+- **Live Cryptographic Evidence:** `critic-reviewer` pulls exact live SHA-256 hashes directly via read-only **`get_iteration_evidence(project_id, iteration)`** — never rely on builder-supplied digests or shell commands.
 
-## 3. `CADCodeVerify` `falsifiable` VQA, Completeness & `OCCLUDED` Rule
+## 3. Strict Pixels-Before-Docs Blind Functional Read
+
+Inspect `renders/sheet1_iso.png` through `sheet4_printability.png` (and `sheet5_targeted_slices.png` if present) **BEFORE opening `brief.md`, `design-active.md`, `params.json`, or `qa-*.json`**. Record the cold `blind_read_description` strictly from pixels alone: what real-world object mates with the part, whether proportions and plate placement look right, which face sits on Textured PEI (`Z = 0`), where overhangs/stress or awkward ergonomics lie, and whether use is intuitive — never backfill JSON metrics into the Blind Read.
+
+## 4. `CADCodeVerify` `falsifiable` VQA, Functional Gates & `OCCLUDED` Rule
 
 Apply a **Default-FAIL** posture using [vqa-rubric.md](./references/vqa-rubric.md):
 
-- **Original User Request Completeness:** Always check rendered geometry against the immutable `## Original User Request` section of `brief.md` (not just `design-active.md`) so silent feature drops or unapproved substitutions fail immediately.
-- **Falsifiable VQA:** Derive concrete binary spatial, dimensional, completeness, and P2S DfAM checks covering every critical requirement, scoring each strictly from pixels and JSON metrics as `PASS`, `FAIL`, or `OCCLUDED`.
-- **`OCCLUDED` Fast Re-Render & Focused Re-Review:** Never guess through hidden geometry — mark `OCCLUDED` (mechanically blocks `PASS` in `src/harness/guards/review_guard.py`) and request targeted sections via `generate_render_pack(..., extra_slices=[{"axis": "x"|"y"|"z", "pos_mm": ..., "label": "..."}], slices_only=True)` (renders `sheet5_targeted_slices.png` in `< 1 s` while preserving base sheets). On re-review, pass the exact open `OCCLUDED` check IDs alongside `sheet5_targeted_slices.png` for focused verification (still zero builder rationale).
-
-## 4. Blind Functional Read
-
-Write a concise cold assessment purely from the renders: what real-world object mates with the part, whether measured dimensions match real proportions, which face sits on Textured PEI (`Z = 0`), where stress or steep overhang risks lie, and whether orientation and use are immediately clear to a beginner.
+- **Original User Request Completeness:** Always check rendered geometry against immutable `## Original User Request` in `brief.md` (not just `design-active.md`) so silent feature drops or unapproved substitutions fail immediately.
+- **Mechanical Function & Ergonomics Gate (`weak_mechanism`):** Any removable lid, cap, clip, latch, or user-actuated mechanism relying solely on bare PLA friction without positive mechanical retention (groove, bayonet stop/detent, snap-fit catch, threads, or magnets) or lacking accessible finger actuation fails (`CONCERNS` or `FAIL`), even when Tier 1 geometry QA is green.
+- **Centered Plate Fit & TopOpt Form Gates:** Verify true centered placement inside the P2S `[-128, +128] mm` bed on `sheet4_printability.png` (`off_center_placement` fails). On TopOpt hybrids, audit that the solved body exhibits coherent, continuous, usable bone-like load paths rather than a blobby or barely-perforated slab (`poor_topopt_form` fails).
+- **`OCCLUDED` Fast Re-Render & Focused Re-Review:** Never guess through hidden geometry — mark `OCCLUDED` (mechanically blocks `PASS` in `src/harness/guards/review_guard.py`) and request targeted `extra_slices` via `generate_render_pack(..., slices_only=True)`. On re-review, pass only the open `OCCLUDED` check IDs alongside `sheet5_targeted_slices.png` (still zero builder rationale).
 
 ## 5. `fail-closed` Verdict Logging (`log_critic_review`)
 
@@ -46,7 +48,7 @@ Record verdicts (`PASS`, `CONCERNS`, or `FAIL`) exclusively via `log_critic_revi
 
 ## 6. Circuit Breaker & Escalation (`src/harness/guards/circuit_breaker.py`)
 
-Halt autonomous repair immediately when `CircuitBreaker` trips:
+Halt autonomous repair immediately when `CircuitBreaker` trips (scoped per plate/part milestone):
 - `3` autonomous repair attempts per milestone,
 - canonical state-hash oscillation (`A → B → A`) or repeated identical error signature, or
 - `2` consecutive edits that worsen defect severity.
@@ -55,6 +57,6 @@ On trip: stop edits, roll back to the lowest-defect snapshot, call `open_studio`
 
 ## Done when
 
-- **Pass branch:** `fresh-context` `critic-reviewer` confirmed `## Original User Request` completeness and every `falsifiable` VQA check (`PASS`, zero `OCCLUDED`/`FAIL`), pulled exact digests via `get_iteration_evidence`, and persisted `PASS` via `log_critic_review`.
+- **Pass branch:** `fresh-context` `critic-reviewer` completed a pixels-first Blind Read, verified `## Original User Request`, mechanical retention/ergonomics, centered plate fit, TopOpt form (if applicable), and every `falsifiable` VQA check (`PASS`, zero `OCCLUDED`/`FAIL`), pulled live digests via `get_iteration_evidence`, and persisted `PASS` via `log_critic_review`.
 - **Revise / OCCLUDED branch:** `CONCERNS` or `FAIL` is persisted in `review.json` with concrete `defect_classes` and exact `extra_slices` coordinates or parameter fixes for `cad-worker`.
 - **Circuit Breaker trip branch:** Autonomous loop halted, lowest-defect snapshot restored, `3D Studio` opened, and `A / B` escalation options presented to the user.

@@ -19,6 +19,8 @@ ENV_REPO_ROOT: Final[str] = "HARNESS_REPO_ROOT"
 ENV_STUDIO_HTML: Final[str] = "HARNESS_STUDIO_HTML"
 ENV_BAMBU_STUDIO_CLI: Final[str] = "HARNESS_BAMBU_STUDIO_CLI"
 ENV_BAMBU_STUDIO_APP: Final[str] = "HARNESS_BAMBU_STUDIO_APP"
+ENV_FTPS_UPLOAD_DIR: Final[str] = "HARNESS_FTPS_UPLOAD_DIR"
+ENV_WATCHDOG_ADVISORY_ONLY: Final[str] = "HARNESS_WATCHDOG_ADVISORY_ONLY"
 
 # ---------------------------------------------------------------------------
 # Canonical identifier regexes
@@ -63,6 +65,23 @@ CUTTER_EXCLUSION_ZONE_MM: Final[tuple[float, float]] = (
     CUTTER_EXCLUSION_X_MM,
     CUTTER_EXCLUSION_Y_MM,
 )
+
+# Front purge / nozzle load line strip (bed Y in [0, 12] mm; centered Y in [-128, -116] mm)
+PURGE_EXCLUSION_Y_MM: Final[float] = 12.0
+
+# Rear-right P2S wrapping_exclude_area (bed [x0, y0, x1, y1] = [153, 235, 216, 256] mm)
+WRAPPING_EXCLUDE_RECT_MM: Final[tuple[float, float, float, float]] = (
+    153.0,
+    235.0,
+    216.0,
+    256.0,
+)
+
+# Print-by-object toolhead clearance envelope from Bambu Lab P2S 0.4 nozzle profile (mm)
+EXTRUDER_CLEARANCE_RADIUS_MM: Final[float] = 72.0
+EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM: Final[float] = 32.5
+EXTRUDER_CLEARANCE_DIST_TO_ROD_MM: Final[float] = 36.5
+EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM: Final[float] = 141.5
 
 # ---------------------------------------------------------------------------
 # Tier 1 FDM geometry QA thresholds (0.4 mm hardened nozzle)
@@ -148,11 +167,13 @@ GLB_BBOX_TOLERANCE_MM: Final[float] = 0.5
 # ---------------------------------------------------------------------------
 CIRCUIT_BREAKER_MAX_ATTEMPTS: Final[int] = 3
 CIRCUIT_BREAKER_MONOTONIC_WORSEN_LIMIT: Final[int] = 2
+CIRCUIT_BREAKER_PROJECT_FAILURE_CAP: Final[int] = 6
 
 KEYCHAIN_SERVICE_NAME: Final[str] = "com.3d-harness.bambu-p2s"
 P2S_MQTT_PORT: Final[int] = 8883
 P2S_FTPS_PORT: Final[int] = 990
 P2S_RTSPS_PORT: Final[int] = 322
+WATCHDOG_ADVISORY_ONLY_DEFAULT: Final[bool] = True
 
 MCP_STUDIO_RESOURCE_URI: Final[str] = "ui://3d-harness/studio.html"
 MCP_APP_MIME_TYPE: Final[str] = "text/html;profile=mcp-app"
@@ -294,3 +315,27 @@ def get_bambu_studio_cli_path() -> Path:
     if env_cli:
         return Path(env_cli).expanduser().resolve()
     return DEFAULT_BAMBU_STUDIO_CLI
+
+
+def get_ftps_upload_dir_override() -> str | None:
+    """Return normalized FTPS upload dir override from ``HARNESS_FTPS_UPLOAD_DIR`` if set."""
+    raw = os.environ.get(ENV_FTPS_UPLOAD_DIR, "").strip()
+    if not raw:
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid {ENV_FTPS_UPLOAD_DIR} value: contains control characters")
+    stripped = raw.strip("/")
+    return "/" if not stripped else f"/{stripped}"
+
+
+def get_watchdog_advisory_only() -> bool:
+    """Return whether Phase P5 ``PrintWatchdog`` runs in advisory-only mode (default True)."""
+    raw = os.environ.get(ENV_WATCHDOG_ADVISORY_ONLY)
+    if raw is None or not raw.strip():
+        return WATCHDOG_ADVISORY_ONLY_DEFAULT
+    cleaned = raw.strip().lower()
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    return WATCHDOG_ADVISORY_ONLY_DEFAULT

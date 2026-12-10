@@ -25,10 +25,22 @@ from harness.asset_server import AssetSecurityError
 from harness.cad_lib.profiles import load_calibration_profile
 from harness.cad_sandbox import get_harness_package_src_dir, parse_runner_meta
 from harness.config import IterationFiles, ProjectFiles
-from harness.contracts import LedgerEntry, ProjectPhase, ProjectState, utc_now
+from harness.contracts import (
+    IterationParams,
+    LedgerEntry,
+    MaterialId,
+    ProjectPhase,
+    ProjectState,
+    utc_now,
+)
 from harness.guards.lock_guard import LockViolationError, assert_path_unlocked
 from harness.io_atomic import atomic_write_bytes, atomic_write_text, flock_directory, sha256_file
-from harness.mcp.runtime import HarnessFastMCP, error_result, tool_result
+from harness.mcp.runtime import (
+    HarnessFastMCP,
+    error_result,
+    resolve_active_or_explicit_iteration,
+    tool_result,
+)
 from harness.project import (
     ProjectError,
     append_ledger,
@@ -39,6 +51,10 @@ from harness.project import (
 )
 from harness.studio_state import resolve_strict_project_dir
 from harness.topopt.spec import (
+    MAX_ACTIVE_VOXELS,
+    BuildDirection,
+    FixedRegion,
+    LoadCase,
     TopOptDependencyError,
     TopOptReport,
     TopOptSpec,
@@ -55,6 +71,8 @@ _TOPOPT_BASE_OUTPUTS: tuple[str, ...] = (
 _TOPOPT_SOLVE_OUTPUTS: tuple[str, ...] = (
     "density_field.npz",
     "topopt_organic.stl",
+    "topopt_preview.png",
+    f"{IterationFiles.RENDERS_DIR}/topopt_preview.png",
 )
 _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
     IterationFiles.MODEL_STL,
@@ -62,8 +80,10 @@ _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
     IterationFiles.PREVIEW_GLB,
     "non_design.step",
 )
-TOPOPT_MAX_TIMEOUT_S: Final[int] = 600
-TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 300
+TOPOPT_SYNC_MAX_TIMEOUT_S: Final[int] = 155
+TOPOPT_MAX_TIMEOUT_S: Final[int] = TOPOPT_SYNC_MAX_TIMEOUT_S
+TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 145
+_ORIG_SUBPROCESS_RUN: Final[Any] = subprocess.run
 
 
 def _resolve_topopt_input_file(
@@ -175,6 +195,13 @@ def _rollback_fresh_iteration(proj_dir: Path, ver: str, iter_dir: Path) -> None:
             shutil.rmtree(iter_dir, ignore_errors=True)
 
 
+def _clamp_sync_timeout(timeout_s: int) -> tuple[int, float]:
+    """Clamp sync MCP timeout safely below the 180 s client wall and compute soft solve budget."""
+    clamped = max(10, min(int(timeout_s), TOPOPT_SYNC_MAX_TIMEOUT_S))
+    wall_budget = float(max(15, clamped - 15)) if clamped >= 18 else float(max(5, clamped - 3))
+    return clamped, wall_budget
+
+
 def _run_topopt_worker_subprocess(
     *,
     repo_root: Path,
@@ -186,69 +213,104 @@ def _run_topopt_worker_subprocess(
     keep_out_mesh_paths: Sequence[Path] = (),
     non_design_step_path: Path | None = None,
     timeout_s: int,
+    max_wall_s: float | None = None,
+    center_xy: bool = False,
 ) -> tuple[bool, int, str, str, bool, str | None, dict[str, Any]]:
-    """Run ``python -B -m harness.topopt.worker`` in an isolated subprocess."""
-    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
-    env = dict(os.environ)
-    src_dir = get_harness_package_src_dir()
-    pythonpath_parts = [str(src_dir)]
-    existing_py = env.get("PYTHONPATH", "")
-    if existing_py:
-        pythonpath_parts.append(existing_py)
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["HARNESS_REPO_ROOT"] = str(repo_root)
+    """Run ``python -B -m harness.topopt.worker`` in an OS-sandboxed subprocess."""
+    clamped_timeout, default_wall_s = _clamp_sync_timeout(timeout_s)
+    effective_wall_s = default_wall_s if max_wall_s is None else max(1.0, float(max_wall_s))
 
-    cmd = [
-        sys.executable,
-        "-B",
-        "-m",
-        "harness.topopt.worker",
-        "--spec",
-        str(spec_file),
-        "--out-dir",
-        str(out_dir),
-        "--mode",
-        mode,
-        "--repo-root",
-        str(repo_root),
-    ]
-    if export_iteration_artifacts:
-        cmd.append("--export-iteration-artifacts")
-    for mesh_path in keep_in_mesh_paths:
-        cmd.extend(["--keep-in-mesh", str(mesh_path)])
-    for mesh_path in keep_out_mesh_paths:
-        cmd.extend(["--keep-out-mesh", str(mesh_path)])
-    if non_design_step_path is not None:
-        cmd.extend(["--non-design-step", str(non_design_step_path)])
+    # Preserve unit-test monkeypatch seam on `harness.mcp.tools_topopt.subprocess.run`
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        env = dict(os.environ)
+        src_dir = get_harness_package_src_dir()
+        pythonpath_parts = [str(src_dir)]
+        existing_py = env.get("PYTHONPATH", "")
+        if existing_py:
+            pythonpath_parts.append(existing_py)
+        env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["HARNESS_REPO_ROOT"] = str(repo_root)
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(out_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=clamped_timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        stdout = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return (False, -1, stdout, stderr, True, None, {})
-    except OSError as exc:
-        return (False, -1, "", "", False, str(exc), {})
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "harness.topopt.worker",
+            "--spec",
+            str(spec_file),
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            mode,
+            "--repo-root",
+            str(repo_root),
+        ]
+        if mode == "solve":
+            cmd.extend(["--max-wall-s", f"{effective_wall_s:.1f}"])
+        if export_iteration_artifacts:
+            cmd.append("--export-iteration-artifacts")
+        if center_xy:
+            cmd.append("--center-xy")
+        for mesh_path in keep_in_mesh_paths:
+            cmd.extend(["--keep-in-mesh", str(mesh_path)])
+        for mesh_path in keep_out_mesh_paths:
+            cmd.extend(["--keep-out-mesh", str(mesh_path)])
+        if non_design_step_path is not None:
+            cmd.extend(["--non-design-step", str(non_design_step_path)])
 
-    meta = parse_runner_meta(proc.stdout) if proc.returncode == 0 else {}
-    return (proc.returncode == 0, proc.returncode, proc.stdout, proc.stderr, False, None, meta)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(out_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=clamped_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            return (False, -1, stdout, stderr, True, None, {})
+        except OSError as exc:
+            return (False, -1, "", "", False, str(exc), {})
+
+        meta = parse_runner_meta(proc.stdout) if proc.returncode == 0 else {}
+        return (proc.returncode == 0, proc.returncode, proc.stdout, proc.stderr, False, None, meta)
+
+    from harness.topopt.worker import run_topopt_worker_subprocess
+
+    res = run_topopt_worker_subprocess(
+        repo_root=repo_root,
+        spec_file=spec_file,
+        out_dir=out_dir,
+        mode=mode,
+        export_iteration_artifacts=export_iteration_artifacts,
+        keep_in_mesh_paths=keep_in_mesh_paths,
+        keep_out_mesh_paths=keep_out_mesh_paths,
+        non_design_step_path=non_design_step_path,
+        timeout_s=clamped_timeout,
+        max_wall_s=effective_wall_s,
+        center_xy=center_xy,
+    )
+    return (
+        res.ok,
+        res.returncode,
+        res.stdout,
+        res.stderr,
+        res.timed_out,
+        res.exec_error,
+        res.runner_meta,
+    )
 
 
 def handle_run_topology_optimization(
@@ -265,6 +327,7 @@ def handle_run_topology_optimization(
     keep_out_meshes: list[str] | None = None,
     non_design_step_path: str | None = None,
     timeout_s: int = TOPOPT_DEFAULT_TIMEOUT_S,
+    center_xy: bool = False,
 ) -> types.CallToolResult:
     """Validate spec, enforce Stage 1 preview gate & lock_guard, and run TopOpt in ``vNNN``."""
     if mode not in {"preview", "solve"}:
@@ -374,35 +437,17 @@ def handle_run_topology_optimization(
         elif resolved_nd_step is not None:
             target_outputs.append("non_design.step")
 
-    # Step 2: Check LOCKED status or allocate fresh unlocked iteration
-    allocated_fresh = False
+    # Step 2: Pre-check LOCKED status on existing iteration (stage-first when iteration is None!)
+    target_iter_dir: Path | None = None
     ver = ""
-    iter_dir = proj_dir
     try:
-        if iteration is None:
-            iter_dir = next_iteration(
-                proj_dir,
-                summary=summary or f"TopOpt {mode} ({parsed_spec.material_id.value})",
-                material=parsed_spec.material_id,
-                parameters={
-                    "topopt_mode": mode,
-                    "volume_fraction": parsed_spec.volume_fraction,
-                    "overhang_filter": parsed_spec.overhang_filter,
-                    "build_direction": parsed_spec.build_direction,
-                    "voxel_size_mm": parsed_spec.voxel_size_mm,
-                },
-                repo_root=server.repo_root,
-                actor="mcp",
-            )
-            ver = iter_dir.name
-            allocated_fresh = True
-        else:
+        if iteration is not None:
             ver = iteration.strip()
-            iter_dir = get_iteration_dir(proj_dir, ver)
-            assert_path_unlocked(iter_dir, project_dir=proj_dir)
+            target_iter_dir = get_iteration_dir(proj_dir, ver)
+            assert_path_unlocked(target_iter_dir, project_dir=proj_dir)
             for rel_name in target_outputs:
-                assert_path_unlocked(iter_dir / rel_name, project_dir=proj_dir)
-            if not iter_dir.is_dir():
+                assert_path_unlocked(target_iter_dir / rel_name, project_dir=proj_dir)
+            if not target_iter_dir.is_dir():
                 return error_result(
                     f"Iteration {ver!r} does not exist; omit iteration to allocate next vNNN.",
                     error_code="iteration_not_found",
@@ -410,14 +455,13 @@ def handle_run_topology_optimization(
     except LockViolationError as exc:
         return error_result(str(exc), error_code="iteration_locked")
     except (ProjectError, OSError) as exc:
-        if allocated_fresh:
-            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(str(exc), error_code="topopt_prepare_failed")
 
-    # Step 3: Execute isolated worker into temporary staging dir (keeps proj_dir responsive)
-    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
+    # Step 3: Execute isolated worker in temporary staging dir FIRST (zero orphaned ledger rows!)
+    clamped_timeout, wall_budget_s = _clamp_sync_timeout(timeout_s)
     staged_files: dict[str, bytes] = {}
     parsed_report: TopOptReport | None = None
+    ver_label = ver or "staged new iteration"
 
     with tempfile.TemporaryDirectory(prefix="harness_topopt_") as stage_raw:
         stage_dir = Path(stage_raw)
@@ -434,42 +478,44 @@ def handle_run_topology_optimization(
             keep_out_mesh_paths=resolved_keep_out,
             non_design_step_path=resolved_nd_step,
             timeout_s=clamped_timeout,
+            max_wall_s=wall_budget_s,
+            center_xy=center_xy,
         )
 
         if timed_out:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
-                f"Topology optimization timed out after {clamped_timeout} s in {ver}.",
+                f"Topology optimization timed out after {clamped_timeout} s in {ver_label}.",
                 error_code="topopt_timeout",
             )
         if exec_err is not None:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
                 f"Failed to launch topology optimization worker: {exec_err}",
                 error_code="topopt_exec_error",
             )
         if not ok:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             err_tail = (stderr or stdout or "").strip()[-800:]
             err_code = "topopt_dependency_missing" if rc == 2 else "topopt_worker_failed"
             return error_result(
-                f"Topology optimization failed (exit={rc}) in {ver}: {err_tail}",
+                f"Topology optimization failed (exit={rc}) in {ver_label}: {err_tail}",
                 error_code=err_code,
-                details={"iteration": ver, "returncode": rc, "stderr_tail": err_tail},
+                details={"iteration": ver or None, "returncode": rc, "stderr_tail": err_tail},
             )
 
         report_stage = stage_dir / "topopt_report.json"
         if not report_stage.is_file():
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
                 "Topology optimization worker did not produce topopt_report.json",
                 error_code="topopt_missing_report",
             )
-        parsed_report = TopOptReport.model_validate_json(report_stage.read_text(encoding="utf-8"))
+        try:
+            parsed_report = TopOptReport.model_validate_json(
+                report_stage.read_text(encoding="utf-8")
+            )
+        except (ValidationError, ValueError, OSError) as exc:
+            return error_result(
+                f"Invalid topopt_report.json produced in {ver_label}: {exc}",
+                error_code="topopt_invalid_report",
+            )
 
         for rel_name in (*target_outputs, "topopt_report.json"):
             cand = stage_dir / rel_name
@@ -477,6 +523,36 @@ def handle_run_topology_optimization(
                 staged_files[rel_name] = cand.read_bytes()
 
     assert parsed_report is not None
+
+    # Step 4: Allocate fresh iteration ONLY after exit 0 + valid report, then commit atomically
+    allocated_fresh = False
+    try:
+        if target_iter_dir is None:
+            iter_dir = next_iteration(
+                proj_dir,
+                summary=summary or f"TopOpt {mode} ({parsed_spec.material_id.value})",
+                material=parsed_spec.material_id,
+                parameters={
+                    "topopt_mode": mode,
+                    "volume_fraction": parsed_spec.volume_fraction,
+                    "overhang_filter": parsed_spec.overhang_filter,
+                    "build_direction": parsed_spec.build_direction,
+                    "voxel_size_mm": (
+                        parsed_report.grid.auto_fitted_voxel_size_mm
+                        or parsed_spec.voxel_size_mm
+                    ),
+                },
+                repo_root=server.repo_root,
+                actor="mcp",
+            )
+            ver = iter_dir.name
+            allocated_fresh = True
+        else:
+            iter_dir = target_iter_dir
+    except LockViolationError as exc:
+        return error_result(str(exc), error_code="iteration_locked")
+    except (ProjectError, OSError) as exc:
+        return error_result(str(exc), error_code="topopt_prepare_failed")
 
     # Step 4: Atomic flock-serialized commit into unlocked iter_dir + state.json
     artifacts_rel: dict[str, str] = {}
@@ -594,22 +670,99 @@ def handle_run_topology_optimization(
         "sha256": digests,
     }
 
+    g = parsed_report.grid
+    non_void = g.active_non_void_voxels if g.active_non_void_voxels > 0 else g.active_voxels
+    tot_vox = g.total_grid_voxels if g.total_grid_voxels > 0 else g.active_voxels
+    void_pct = 100.0 * float(g.passive_void_voxels) / float(max(1, tot_vox))
+    free_pct = g.free_design_fraction * 100.0
+    solid_pct = g.passive_solid_fraction * 100.0
+
+    key_paths = [
+        artifacts_rel[k]
+        for k in (
+            "bc_preview.png",
+            "topopt_preview.png",
+            "topopt_organic.stl",
+            "density_field.npz",
+            IterationFiles.MODEL_3MF,
+            IterationFiles.PREVIEW_GLB,
+            "topopt_report.json",
+        )
+        if k in artifacts_rel
+    ]
+    warnings_block = (
+        "\nWarnings:\n" + "\n".join(f"- {w}" for w in parsed_report.warnings)
+        if parsed_report.warnings
+        else ""
+    )
+
     if mode == "preview":
         text = (
-            f"Generated TopOpt BC preview for {proj_dir.name}/{ver} "
-            f"({parsed_report.grid.nx}x{parsed_report.grid.ny}x{parsed_report.grid.nz} voxels, "
-            f"est. solve ~{parsed_report.estimated_solve_s:.1f} s). "
+            f"Generated TopOpt BC preview for {proj_dir.name}/{ver}\n"
+            f"Grid: {g.nx}x{g.ny}x{g.nz} ({non_void:,} active / {tot_vox:,} total, "
+            f"{void_pct:.0f}% void) | Free space: {free_pct:.1f}% "
+            f"(passive_solid: {solid_pct:.1f}%) | "
+            f"Est. solve: ~{parsed_report.estimated_solve_s:.1f} s\n"
+            f"Artifacts: {', '.join(key_paths)}"
+            f"{warnings_block}\n"
             "Open 3D Studio to confirm supports and loads before running mode='solve' "
             "with preview_approved=True."
         )
     else:
         m = parsed_report.metrics
-        vf_str = f"{m.achieved_volume_fraction * 100:.1f}%" if m is not None else "n/a"
-        c_ratio = f"{m.compliance_ratio:.3f}" if m is not None else "n/a"
+        if m is not None:
+            status_tag = (
+                "converged"
+                if m.converged
+                else ("wall-budget stop" if m.stopped_early_wall_budget else "max-iters")
+            )
+            oh_str = (
+                f"{m.overhang_area_pct:.2f}% (max {m.max_overhang_deg:.1f} deg)"
+                if m.overhang_area_pct is not None and m.max_overhang_deg is not None
+                else "n/a"
+            )
+            comp_str = (
+                f"{m.component_count} "
+                f"(bc_connected={m.bc_connected}, dropped={m.dropped_island_count})"
+                if m.component_count is not None
+                else "n/a"
+            )
+            free_m_pct = (
+                m.free_design_fraction * 100.0 if m.free_design_fraction is not None else free_pct
+            )
+            solid_m_pct = (
+                m.passive_solid_fraction * 100.0
+                if m.passive_solid_fraction is not None
+                else solid_pct
+            )
+            fos_str = f", min_fos={m.min_fos:.2f}" if m.min_fos is not None else ""
+            disp_str = (
+                f", max_disp={m.max_displacement_mm:.4f}mm"
+                if m.max_displacement_mm is not None
+                else ""
+            )
+            metrics_line = (
+                f"Metrics: vf={m.achieved_volume_fraction * 100:.1f}%, "
+                f"compliance_ratio={m.compliance_ratio:.3f}, "
+                f"iters={m.iterations_completed} ({status_tag}), "
+                f"elapsed={m.elapsed_total_s:.1f}s, "
+                f"active_dofs={m.active_fem_dofs:,}, "
+                f"tris={m.triangle_count:,}, "
+                f"watertight={m.is_watertight}, manifold={m.is_manifold}, "
+                f"overhangs={oh_str}, components={comp_str}{fos_str}{disp_str}"
+            )
+        else:
+            free_m_pct, solid_m_pct = free_pct, solid_pct
+            metrics_line = "Metrics: n/a"
         text = (
             f"Solved 3D topology optimization on {proj_dir.name}/{ver} "
-            f"({parsed_report.material_id}, vf={vf_str}, compliance_ratio={c_ratio}, "
-            f"{len(artifacts_rel)} artifacts written)."
+            f"({parsed_report.material_id})\n"
+            f"Grid: {g.nx}x{g.ny}x{g.nz} ({non_void:,} active / {tot_vox:,} total, "
+            f"{void_pct:.0f}% void) | Free space: {free_m_pct:.1f}% "
+            f"(passive_solid: {solid_m_pct:.1f}%)\n"
+            f"{metrics_line}\n"
+            f"Artifacts ({len(artifacts_rel)}): {', '.join(key_paths)}"
+            f"{warnings_block}"
         )
 
     return tool_result(text, response_payload)
@@ -617,6 +770,474 @@ def handle_run_topology_optimization(
 
 # Direct callable alias matching MCP tool contract
 tool_run_topology_optimization = handle_run_topology_optimization
+
+
+_FEA_OUTPUTS: Final[tuple[str, ...]] = (
+    "fea_report.json",
+    "fea_heatmap.png",
+    f"{IterationFiles.RENDERS_DIR}/fea_heatmap.png",
+)
+
+
+def _resolve_fea_model_file(
+    *,
+    explicit_path: str | None,
+    proj_dir: Path,
+    repo_root: Path,
+    iter_dir: Path,
+) -> Path:
+    if explicit_path is not None and explicit_path.strip():
+        return _resolve_topopt_input_file(
+            explicit_path,
+            proj_dir=proj_dir,
+            repo_root=repo_root,
+            iter_dir=iter_dir,
+        )
+    for cand_name in (
+        IterationFiles.MODEL_3MF,
+        IterationFiles.MODEL_STL,
+        "topopt_organic.stl",
+        IterationFiles.PREVIEW_GLB,
+        IterationFiles.MODEL_STEP,
+    ):
+        cand = iter_dir / cand_name
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"No CAD/mesh model (.3mf, .stl, topopt_organic.stl, .glb, or .step) found in {iter_dir}"
+    )
+
+
+def _resolve_fea_material(iter_dir: Path, explicit_material: str | None) -> str:
+    if explicit_material is not None and explicit_material.strip():
+        return explicit_material.strip()
+    params_path = iter_dir / IterationFiles.PARAMS_JSON
+    if params_path.is_file():
+        try:
+            params = IterationParams.model_validate_json(params_path.read_text(encoding="utf-8"))
+            return str(params.material)
+        except (OSError, ValidationError, ValueError):
+            pass
+    return str(MaterialId.PLA_BASIC)
+
+
+def handle_run_structural_fea(
+    server: HarnessFastMCP,
+    project_id: str,
+    fixed_regions: list[dict[str, Any]],
+    load_cases: list[dict[str, Any]],
+    iteration: str | None = None,
+    material: str | None = None,
+    build_direction: BuildDirection = "+Z",
+    voxel_size_mm: float = 2.0,
+    max_voxels: int = MAX_ACTIVE_VOXELS,
+    target_fos: float = 2.0,
+    model_path: str | None = None,
+    use_sandbox: bool = True,
+    timeout_s: int = 60,
+) -> types.CallToolResult:
+    """Run a 1-step static orthotropic linear FEA sanity-check on an unlocked iteration mesh."""
+    if not isinstance(fixed_regions, list) or not fixed_regions:
+        return error_result(
+            "fixed_regions must be a non-empty list of FixedRegion objects",
+            error_code="invalid_fea_spec",
+        )
+    if not isinstance(load_cases, list) or not load_cases:
+        return error_result(
+            "load_cases must be a non-empty list of LoadCase objects",
+            error_code="invalid_fea_spec",
+        )
+
+    try:
+        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
+    except (AssetSecurityError, FileNotFoundError) as exc:
+        return error_result(str(exc), error_code="project_not_found")
+
+    try:
+        ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
+        iter_dir = get_iteration_dir(proj_dir, ver)
+    except FileNotFoundError as exc:
+        return error_result(str(exc), error_code="iteration_not_found")
+    except ProjectError as exc:
+        return error_result(str(exc), error_code="fea_prepare_failed")
+
+    try:
+        assert_path_unlocked(iter_dir, project_dir=proj_dir)
+        for rel_name in _FEA_OUTPUTS:
+            assert_path_unlocked(iter_dir / rel_name, project_dir=proj_dir)
+    except LockViolationError as exc:
+        return error_result(str(exc), error_code="iteration_locked")
+
+    try:
+        resolved_mesh = _resolve_fea_model_file(
+            explicit_path=model_path,
+            proj_dir=proj_dir,
+            repo_root=server.repo_root,
+            iter_dir=iter_dir,
+        )
+        resolved_regions = _resolve_spec_mesh_regions(
+            {"fixed_regions": fixed_regions, "load_cases": load_cases},
+            proj_dir=proj_dir,
+            repo_root=server.repo_root,
+            iter_dir=iter_dir,
+        )
+    except FileNotFoundError as exc:
+        return error_result(str(exc), error_code="fea_model_not_found")
+    except ValueError as exc:
+        return error_result(str(exc), error_code="invalid_fea_input_path")
+
+    resolved_material = _resolve_fea_material(iter_dir, material)
+
+    # Validate FixedRegion & LoadCase before checking optional deps or launching worker
+    try:
+        parsed_fixed = [
+            FixedRegion.model_validate(item) for item in resolved_regions["fixed_regions"]
+        ]
+        parsed_loads = [LoadCase.model_validate(item) for item in resolved_regions["load_cases"]]
+        if voxel_size_mm <= 0.0:
+            raise ValueError(f"voxel_size_mm must be > 0, got {voxel_size_mm}")
+        if target_fos <= 0.0:
+            raise ValueError(f"target_fos must be > 0, got {target_fos}")
+        if max_voxels < 8 or max_voxels > MAX_ACTIVE_VOXELS:
+            raise ValueError(f"max_voxels must be in [8, {MAX_ACTIVE_VOXELS}], got {max_voxels}")
+    except (ValidationError, ValueError) as exc:
+        return error_result(str(exc), error_code="invalid_fea_spec")
+
+    try:
+        check_topopt_dependencies(("pyamg",))
+    except TopOptDependencyError as exc:
+        return error_result(
+            str(exc),
+            error_code="topopt_dependency_missing",
+            details={"missing": list(exc.missing), "install_hint": "uv sync --extra topopt"},
+        )
+
+    from harness.topopt.fea_check import (
+        FEA_HEATMAP_PNG,
+        FEA_REPORT_JSON,
+        StructuralFeaReport,
+        StructuralFeaSpec,
+        run_fea_worker_subprocess,
+        run_structural_fea,
+    )
+
+    try:
+        fea_spec = StructuralFeaSpec.model_validate(
+            {
+                "material_id": resolved_material,
+                "build_direction": build_direction,
+                "voxel_size_mm": float(voxel_size_mm),
+                "max_voxels": int(max_voxels),
+                "target_fos": float(target_fos),
+                "fixed_regions": parsed_fixed,
+                "load_cases": parsed_loads,
+            }
+        )
+    except (ValidationError, ValueError, KeyError) as exc:
+        return error_result(str(exc), error_code="invalid_fea_spec")
+
+    staged_files: dict[str, bytes] = {}
+    parsed_report: StructuralFeaReport | None = None
+    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_SYNC_MAX_TIMEOUT_S))
+
+    with tempfile.TemporaryDirectory(prefix="harness_fea_") as stage_raw:
+        stage_dir = Path(stage_raw)
+        if use_sandbox:
+            spec_path = stage_dir / "_fea_spec.json"
+            atomic_write_text(spec_path, fea_spec.model_dump_json(indent=2) + "\n")
+            sub = run_fea_worker_subprocess(
+                repo_root=server.repo_root,
+                spec_file=spec_path,
+                mesh_file=resolved_mesh,
+                out_dir=stage_dir,
+                timeout_s=clamped_timeout,
+            )
+            if sub.timed_out:
+                return error_result(
+                    f"Structural FEA timed out after {clamped_timeout} s on {ver}.",
+                    error_code="fea_timeout",
+                )
+            if sub.exec_error is not None:
+                return error_result(
+                    f"Failed to launch structural FEA worker: {sub.exec_error}",
+                    error_code="fea_exec_error",
+                )
+            if not sub.ok:
+                err_tail = (sub.stderr or sub.stdout or "").strip()[-800:]
+                err_code = "topopt_dependency_missing" if sub.returncode == 2 else "fea_failed"
+                return error_result(
+                    f"Structural FEA failed (exit={sub.returncode}) on {ver}: {err_tail}",
+                    error_code=err_code,
+                    details={
+                        "iteration": ver,
+                        "returncode": sub.returncode,
+                        "stderr_tail": err_tail,
+                    },
+                )
+            report_file = stage_dir / FEA_REPORT_JSON
+            if not report_file.is_file():
+                return error_result(
+                    "Structural FEA worker did not produce fea_report.json",
+                    error_code="fea_missing_report",
+                )
+            try:
+                parsed_report = StructuralFeaReport.model_validate_json(
+                    report_file.read_text(encoding="utf-8")
+                )
+            except (ValidationError, ValueError, OSError) as exc:
+                return error_result(
+                    f"Invalid fea_report.json produced on {ver}: {exc}",
+                    error_code="fea_invalid_report",
+                )
+        else:
+            try:
+                cal_profile = load_calibration_profile(repo_root=server.repo_root)
+                heatmap_stage = stage_dir / FEA_HEATMAP_PNG
+                fea_res = run_structural_fea(
+                    mesh_or_path=resolved_mesh,
+                    fixed_regions=fea_spec.fixed_regions,
+                    load_cases=fea_spec.load_cases,
+                    material=fea_spec.material_id,
+                    build_direction=fea_spec.build_direction,
+                    voxel_size_mm=fea_spec.voxel_size_mm,
+                    max_voxels=fea_spec.max_voxels,
+                    target_fos=fea_spec.target_fos,
+                    heatmap_path=heatmap_stage,
+                    profile=cal_profile,
+                )
+                renders_stage = stage_dir / IterationFiles.RENDERS_DIR
+                renders_stage.mkdir(parents=True, exist_ok=True)
+                atomic_write_bytes(renders_stage / FEA_HEATMAP_PNG, heatmap_stage.read_bytes())
+                parsed_report = fea_res.report.model_copy(update={"heatmap_path": FEA_HEATMAP_PNG})
+                atomic_write_text(
+                    stage_dir / FEA_REPORT_JSON,
+                    parsed_report.model_dump_json(indent=2) + "\n",
+                )
+            except TopOptDependencyError as exc:
+                return error_result(
+                    str(exc),
+                    error_code="topopt_dependency_missing",
+                    details={
+                        "missing": list(exc.missing),
+                        "install_hint": "uv sync --extra topopt",
+                    },
+                )
+            except Exception as exc:
+                return error_result(
+                    f"Structural FEA failed on {ver}: {exc}",
+                    error_code="fea_failed",
+                )
+
+        for rel_name in _FEA_OUTPUTS:
+            cand = stage_dir / rel_name
+            if cand.is_file():
+                staged_files[rel_name] = cand.read_bytes()
+
+    assert parsed_report is not None
+
+    artifacts_rel: dict[str, str] = {}
+    digests: dict[str, str] = {}
+
+    def _persist_fea(cur_state: ProjectState) -> ProjectState:
+        assert_path_unlocked(iter_dir, project_dir=proj_dir)
+        target_ref = next((r for r in cur_state.iterations if r.version == ver), None)
+        if target_ref is not None and target_ref.is_locked:
+            raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot write FEA artifacts.")
+        for rel_name in staged_files:
+            assert_path_unlocked(iter_dir / rel_name, project_dir=proj_dir)
+        with flock_directory(iter_dir):
+            for rel_name, payload in staged_files.items():
+                dst = iter_dir / rel_name
+                atomic_write_bytes(dst, payload)
+                artifacts_rel[rel_name] = str(dst.relative_to(proj_dir))
+                digests[rel_name] = sha256_file(dst)
+        return cur_state
+
+    try:
+        update_project_state(proj_dir, _persist_fea)
+    except LockViolationError as exc:
+        return error_result(str(exc), error_code="iteration_locked")
+    except (ProjectError, OSError) as exc:
+        return error_result(str(exc), error_code="fea_persist_failed")
+
+    heatmap_rel = artifacts_rel.get(FEA_HEATMAP_PNG)
+    report_sha = digests.get(FEA_REPORT_JSON, "")
+    ledger_status: Literal["ok", "warn", "fail"] = (
+        "ok"
+        if parsed_report.verdict == "PASS"
+        else ("warn" if parsed_report.verdict == "WARN" else "fail")
+    )
+    append_ledger(
+        proj_dir,
+        LedgerEntry(
+            event_type="geometry_qa",
+            project_id=proj_dir.name,
+            actor="mcp",
+            iteration=ver,
+            status=ledger_status,
+            artifact_sha256=report_sha if len(report_sha) == 64 else None,
+            summary=(
+                f"1-step orthotropic static FEA [{parsed_report.verdict}] on {ver}: "
+                f"min_fos={parsed_report.min_fos:.2f}, "
+                f"max_sigma_z={parsed_report.max_sigma_z_mpa:.2f} MPa, "
+                f"max_disp={parsed_report.max_displacement_mm:.4f} mm"
+            ),
+            details={
+                "kind": "structural_fea",
+                "verdict": parsed_report.verdict,
+                "material_id": parsed_report.material_id,
+                "build_direction": parsed_report.build_direction,
+                "min_fos": parsed_report.min_fos,
+                "max_sigma_z_mpa": parsed_report.max_sigma_z_mpa,
+                "max_sigma_xy_mpa": parsed_report.max_sigma_xy_mpa,
+                "max_von_mises_mpa": parsed_report.max_von_mises_mpa,
+                "max_displacement_mm": parsed_report.max_displacement_mm,
+                "governing_failure_mode": parsed_report.governing_failure_mode,
+                "hotspot_cad_mm": list(parsed_report.hotspot_cad_mm),
+                "artifacts": sorted(artifacts_rel.keys()),
+            },
+        ),
+    )
+
+    response_payload: dict[str, Any] = {
+        "ok": True,
+        "project_id": proj_dir.name,
+        "iteration": ver,
+        "model_path": str(resolved_mesh.relative_to(proj_dir))
+        if resolved_mesh.is_relative_to(proj_dir)
+        else resolved_mesh.name,
+        "material_id": parsed_report.material_id,
+        "build_direction": parsed_report.build_direction,
+        "target_fos": parsed_report.target_fos,
+        "verdict": parsed_report.verdict,
+        "min_fos": parsed_report.min_fos,
+        "max_displacement_mm": parsed_report.max_displacement_mm,
+        "max_sigma_z_mpa": parsed_report.max_sigma_z_mpa,
+        "max_sigma_xy_mpa": parsed_report.max_sigma_xy_mpa,
+        "max_tau_xz_mpa": parsed_report.max_tau_xz_mpa,
+        "max_von_mises_mpa": parsed_report.max_von_mises_mpa,
+        "governing_failure_mode": parsed_report.governing_failure_mode,
+        "governing_load_case": parsed_report.governing_load_case,
+        "hotspot_cad_mm": list(parsed_report.hotspot_cad_mm),
+        "allowables_mpa": dict(parsed_report.allowables_mpa),
+        "grid": parsed_report.grid.model_dump(mode="json"),
+        "active_voxels": parsed_report.active_voxels,
+        "active_dofs": parsed_report.active_dofs,
+        "fixed_dofs": parsed_report.fixed_dofs,
+        "load_case_results": [
+            lc.model_dump(mode="json") for lc in parsed_report.load_case_results
+        ],
+        "elapsed_solve_s": parsed_report.elapsed_solve_s,
+        "elapsed_total_s": parsed_report.elapsed_total_s,
+        "heatmap_path": heatmap_rel,
+        "warnings": list(parsed_report.warnings),
+        "artifacts": artifacts_rel,
+        "sha256": digests,
+        "sandboxed": bool(use_sandbox),
+    }
+
+    allow_z = parsed_report.allowables_mpa.get("sigma_z_allow_mpa", 14.0)
+    allow_xy = parsed_report.allowables_mpa.get("sigma_xy_allow_mpa", 35.0)
+    warnings_block = (
+        "\nWarnings:\n" + "\n".join(f"- {w}" for w in parsed_report.warnings)
+        if parsed_report.warnings
+        else ""
+    )
+    text = (
+        f"Static orthotropic FEA [{parsed_report.verdict}] on {proj_dir.name}/{ver} "
+        f"({parsed_report.material_id}, build {parsed_report.build_direction})\n"
+        f"Min FoS: {parsed_report.min_fos:.2f} (target >= {parsed_report.target_fos:.1f}, "
+        f"mode={parsed_report.governing_failure_mode}, case={parsed_report.governing_load_case})\n"
+        f"Stresses: sigma_z={parsed_report.max_sigma_z_mpa:.2f}/{allow_z:.1f} MPa, "
+        f"sigma_xy={parsed_report.max_sigma_xy_mpa:.2f}/{allow_xy:.1f} MPa, "
+        f"von_mises={parsed_report.max_von_mises_mpa:.2f} MPa | "
+        f"Max disp: {parsed_report.max_displacement_mm:.4f} mm\n"
+        f"Hotspot (CAD mm): ({parsed_report.hotspot_cad_mm[0]:.1f}, "
+        f"{parsed_report.hotspot_cad_mm[1]:.1f}, {parsed_report.hotspot_cad_mm[2]:.1f}) | "
+        f"Heatmap: {heatmap_rel or 'n/a'} | Solve: {parsed_report.elapsed_solve_s:.2f} s"
+        f"{warnings_block}"
+    )
+    return tool_result(text, response_payload)
+
+
+tool_run_structural_fea = handle_run_structural_fea
+
+
+def register_structural_fea_tool(mcp: HarnessFastMCP) -> None:
+    """Register the ``run_structural_fea`` model-visible MCP tool on ``mcp``."""
+
+    @mcp.tool(
+        name="run_structural_fea",
+        title="Run 1-Step Orthotropic Static FEA",
+        description=(
+            "Run a fast 1-step static orthotropic linear FEA sanity-check (no SIMP loop) "
+            "on a Track A CAD mesh or iteration model. Reports interlayer Z-tension delamination "
+            "risk, in-plane XY stress, von Mises stress, max displacement, min orthotropic FoS, "
+            "hotspot CAD coordinates, and renders fea_heatmap.png."
+        ),
+    )
+    def run_structural_fea_tool(
+        project_id: Annotated[str, Field(description="Project slug (YYYY-MM-DD-<slug>).")],
+        fixed_regions: Annotated[
+            list[dict[str, Any]],
+            Field(description="Non-empty list of FixedRegion dicts constraining all 6 RBMs."),
+        ],
+        load_cases: Annotated[
+            list[dict[str, Any]],
+            Field(description="Non-empty list of LoadCase dicts (region + force_n in Newtons)."),
+        ],
+        iteration: Annotated[
+            str | None,
+            Field(description="Target unlocked iteration vNNN (defaults to active_version)."),
+        ] = None,
+        material: Annotated[
+            str | None,
+            Field(description="Optional material override ('pla_basic', 'petg_cf', etc.)."),
+        ] = None,
+        build_direction: Annotated[
+            BuildDirection,
+            Field(description="Print build axis for interlayer Z-tension orientation ('+Z')."),
+        ] = "+Z",
+        voxel_size_mm: Annotated[
+            float,
+            Field(description="Target H8 voxel pitch in mm (auto-fits if over voxel budget)."),
+        ] = 2.0,
+        max_voxels: Annotated[
+            int,
+            Field(description="Maximum active solid voxel budget."),
+        ] = MAX_ACTIVE_VOXELS,
+        target_fos: Annotated[
+            float,
+            Field(description="Target safety factor threshold for PASS vs WARN (default 2.0)."),
+        ] = 2.0,
+        model_path: Annotated[
+            str | None,
+            Field(description="Optional explicit mesh/STEP file path inside the repo."),
+        ] = None,
+        use_sandbox: Annotated[
+            bool,
+            Field(description="Execute FEA inside isolated OS-sandboxed subprocess worker."),
+        ] = True,
+        timeout_s: Annotated[
+            int,
+            Field(description="Worker timeout in seconds (clamped to 10..155 s)."),
+        ] = 60,
+    ) -> types.CallToolResult:
+        return handle_run_structural_fea(
+            mcp,
+            project_id=project_id,
+            fixed_regions=fixed_regions,
+            load_cases=load_cases,
+            iteration=iteration,
+            material=material,
+            build_direction=build_direction,
+            voxel_size_mm=voxel_size_mm,
+            max_voxels=max_voxels,
+            target_fos=target_fos,
+            model_path=model_path,
+            use_sandbox=use_sandbox,
+            timeout_s=timeout_s,
+        )
 
 
 def register_topopt_tools(mcp: HarnessFastMCP) -> None:
@@ -638,8 +1259,9 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
             dict[str, Any],
             Field(
                 description=(
-                    "TopOptSpec JSON object (domain_mm, fixed_regions, load_cases, optional "
-                    "passive_solid/passive_void with box/cylinder/mesh regions, symmetry_x/y)."
+                    "TopOptSpec JSON object (domain_mm, origin_mm, voxel_size_mm, fixed_regions "
+                    "with axes or fix_x/fix_y/fix_z, load_cases, passive_solid/passive_void, "
+                    "auto_fit_voxel_size, base_trim_mm, taubin_iterations, symmetry_x/y)."
                 )
             ),
         ],
@@ -691,8 +1313,22 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
         ] = None,
         timeout_s: Annotated[
             int,
-            Field(description="Worker timeout in seconds (clamped to 10..600 s)."),
+            Field(
+                description=(
+                    "Sync worker timeout in seconds (default 145 s, clamped to 10..155 s below "
+                    "the 180 s MCP wall; soft solve budget auto-stops cleanly at timeout_s - 15 s)."
+                )
+            ),
         ] = TOPOPT_DEFAULT_TIMEOUT_S,
+        center_xy: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Center standalone exported model.* / preview.glb at XY (0, 0) while keeping "
+                    "topopt_organic.stl in spec.origin_mm domain coordinates."
+                )
+            ),
+        ] = False,
     ) -> types.CallToolResult:
         return handle_run_topology_optimization(
             mcp,
@@ -708,13 +1344,18 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
             keep_out_meshes=keep_out_meshes,
             non_design_step_path=non_design_step_path,
             timeout_s=timeout_s,
+            center_xy=center_xy,
         )
 
 
 __all__ = [
     "TOPOPT_DEFAULT_TIMEOUT_S",
     "TOPOPT_MAX_TIMEOUT_S",
+    "TOPOPT_SYNC_MAX_TIMEOUT_S",
+    "handle_run_structural_fea",
     "handle_run_topology_optimization",
+    "register_structural_fea_tool",
     "register_topopt_tools",
+    "tool_run_structural_fea",
     "tool_run_topology_optimization",
 ]

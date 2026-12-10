@@ -61,6 +61,7 @@ function makeTelemetry(
     ams_humidity_level: 1,
     ams_temp_c: 25,
     ams_dry_time_remaining_min: 0,
+    primary_ams_id: 0,
     ams_trays: [
       {
         ams_id: 0,
@@ -76,6 +77,7 @@ function makeTelemetry(
         drying_temp_c: 45,
         drying_time_h: 6,
         tag_uid: null,
+        tray_uuid: null,
       },
       {
         ams_id: 0,
@@ -91,8 +93,10 @@ function makeTelemetry(
         drying_temp_c: 65,
         drying_time_h: 8,
         tag_uid: null,
+        tray_uuid: null,
       },
     ],
+    vt_tray: null,
     hms_alerts: [],
     has_external_24v_adapter: false,
     bed_snapshot_path: "/projects/p1/prints/p001/snapshots/L001.jpg",
@@ -139,6 +143,7 @@ function makeMonitor(
 ): PrintMonitorStatus {
   return {
     active: true,
+    advisory_only: true,
     project_id: "p1",
     print_id: "p001",
     iteration: "v002",
@@ -616,15 +621,14 @@ test("StudioMcpBridge sends exact P5 MCP payloads and fails closed on missing co
     },
   });
 
-  // Pause MUST always pass human_requested: true
+  // Pause MUST invoke human-only app_pause_print (never model-visible pause_print bypass)
   const pauseRes = await bridge.pausePrint("proj-1", "Inspecting layer 3");
   assert.equal(pauseRes.ok, true);
   assert.deepEqual(calls.at(-1), {
-    name: "pause_print",
+    name: "app_pause_print",
     arguments: {
       project_id: "proj-1",
       reason: "Inspecting layer 3",
-      human_requested: true,
     },
   });
 

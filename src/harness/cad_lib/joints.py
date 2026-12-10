@@ -28,6 +28,30 @@ class SnapFitResult:
     warnings: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class LeverPlayResult:
+    """Deterministic pivot clearance stackup, angular play, and lever tip wobble."""
+
+    material_id: str
+    fit: str
+    pin_diameter_mm: float
+    bore_diameter_mm: float
+    engagement_length_mm: float
+    lever_length_mm: float
+    radial_clearance_mm: float
+    diametral_clearance_mm: float
+    axial_clearance_mm: float
+    manufacturing_tolerance_mm: float
+    half_angle_deg: float
+    angular_play_deg: float
+    tip_wobble_mm: float
+    tip_wobble_one_side_mm: float
+    radial_play_mm: float
+    max_tip_wobble_mm: float
+    within_tolerance: bool
+    warnings: list[str] = field(default_factory=list)
+
+
 def alignment_socket_diameter(
     pin_diameter_mm: float,
     material: str | MaterialId = MaterialId.PLA_BASIC,
@@ -380,13 +404,163 @@ def apply_bottom_chamfer(
     return part
 
 
+def safe_edge_radius(edge: bd.Edge) -> float | None:
+    """Safely return the radius (mm) of a circular ``build123d.Edge``, or ``None``.
+
+    Avoids the ``build123d`` gotcha where ``hasattr(edge, "radius")`` raises
+    ``ValueError: Shape could not be reduced to a circle`` on non-circular edges.
+    """
+    geom_type = getattr(edge, "geom_type", None)
+    geom_name = getattr(geom_type, "name", str(geom_type))
+    if geom_type != bd.GeomType.CIRCLE and geom_name != "CIRCLE":
+        return None
+    try:
+        r = float(edge.radius)
+    except (AttributeError, ValueError, RuntimeError, TypeError):
+        return None
+    return r if math.isfinite(r) and r > 0.0 else None
+
+
+def compute_lever_play(
+    pin_diameter_mm: float,
+    engagement_length_mm: float,
+    lever_length_mm: float,
+    *,
+    bore_diameter_mm: float | None = None,
+    axial_clearance_mm: float | None = None,
+    manufacturing_tolerance_mm: float = 0.0,
+    material: str | MaterialId = MaterialId.PLA_BASIC,
+    fit: FitClass | str = FitClass.SLIDING,
+    max_tip_wobble_mm: float = 1.5,
+    profile: CalibrationProfile | None = None,
+) -> LeverPlayResult:
+    """Compute pivot angular play, radial/axial stackup, and tip wobble for a hinged lever.
+
+    Solves the exact pin-in-bore cocking contact equation
+    ``D_eff * cos(theta) - h * sin(theta) = d_pin`` for one-sided tilt ``theta``
+    (peak-to-peak ``angular_play_deg = 2 * theta``), then projects rocking play to
+    ``lever_length_mm`` and adds axial end-float ``axial_clearance_mm``.
+    When ``bore_diameter_mm`` or ``axial_clearance_mm`` are omitted, pulls calibrated
+    per-side defaults from ``workshop/printer-calibration.json`` (or ``profile``).
+    """
+    for name, val in (
+        ("pin_diameter_mm", pin_diameter_mm),
+        ("engagement_length_mm", engagement_length_mm),
+        ("lever_length_mm", lever_length_mm),
+        ("max_tip_wobble_mm", max_tip_wobble_mm),
+    ):
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{name} must be strictly positive and finite, got {val}")
+    if not math.isfinite(manufacturing_tolerance_mm) or manufacturing_tolerance_mm < 0.0:
+        raise ValueError(
+            "manufacturing_tolerance_mm must be non-negative and finite, "
+            f"got {manufacturing_tolerance_mm}"
+        )
+
+    mat_id = normalize_material_id(material)
+    fit_enum = FitClass(fit)
+    cal_clearance = get_clearance(material, fit_enum, profile=profile)
+
+    if bore_diameter_mm is None:
+        resolved_bore = pin_diameter_mm + 2.0 * cal_clearance
+    else:
+        if not math.isfinite(bore_diameter_mm) or bore_diameter_mm <= 0.0:
+            raise ValueError(
+                f"bore_diameter_mm must be strictly positive and finite, got {bore_diameter_mm}"
+            )
+        if bore_diameter_mm < pin_diameter_mm - 1e-9:
+            raise ValueError(
+                f"bore_diameter_mm ({bore_diameter_mm:.3f} mm) must be >= "
+                f"pin_diameter_mm ({pin_diameter_mm:.3f} mm)"
+            )
+        resolved_bore = max(pin_diameter_mm, float(bore_diameter_mm))
+
+    if axial_clearance_mm is None:
+        nom_axial = cal_clearance
+    else:
+        if not math.isfinite(axial_clearance_mm) or axial_clearance_mm < 0.0:
+            raise ValueError(
+                f"axial_clearance_mm must be non-negative and finite, got {axial_clearance_mm}"
+            )
+        nom_axial = float(axial_clearance_mm)
+
+    nom_radial = 0.5 * (resolved_bore - pin_diameter_mm)
+    eff_radial = nom_radial + manufacturing_tolerance_mm
+    eff_diametral = 2.0 * eff_radial
+    eff_bore = pin_diameter_mm + eff_diametral
+    eff_axial = nom_axial + manufacturing_tolerance_mm
+
+    if eff_diametral <= 1e-12:
+        half_angle_rad = 0.0
+    else:
+        diag = math.hypot(eff_bore, engagement_length_mm)
+        ratio = max(-1.0, min(1.0, pin_diameter_mm / diag))
+        half_angle_rad = max(0.0, math.acos(ratio) - math.atan2(engagement_length_mm, eff_bore))
+
+    half_angle_deg = math.degrees(half_angle_rad)
+    angular_play_deg = 2.0 * half_angle_deg
+    tilt_wobble_mm = 2.0 * lever_length_mm * math.sin(half_angle_rad)
+    tip_wobble_mm = tilt_wobble_mm + eff_axial
+    tip_wobble_one_side_mm = 0.5 * tip_wobble_mm
+    within_tolerance = tip_wobble_mm <= max_tip_wobble_mm + 1e-9
+
+    warnings: list[str] = []
+    if not within_tolerance:
+        if eff_axial >= max_tip_wobble_mm:
+            advice = (
+                f"Axial clearance ({eff_axial:.2f} mm) alone meets/exceeds target "
+                f"{max_tip_wobble_mm:.2f} mm; tighten axial shoulder/washer gap or add a thrust "
+                "flange."
+            )
+        else:
+            avail_tilt = max(1e-6, max_tip_wobble_mm - eff_axial)
+            sin_req = min(0.999, avail_tilt / (2.0 * lever_length_mm))
+            theta_req = math.asin(sin_req)
+            h_req = (eff_bore * math.cos(theta_req) - pin_diameter_mm) / max(
+                math.sin(theta_req), 1e-9
+            )
+            advice = (
+                f"Increase pivot engagement_length_mm to >= {max(h_req, engagement_length_mm):.1f} "
+                "mm, tighten fit class (e.g. 'snug'), or brace with a dual-ear clevis."
+            )
+        warnings.append(
+            f"Lever tip wobble {tip_wobble_mm:.2f} mm (+/-{tip_wobble_one_side_mm:.2f} mm, "
+            f"angular play {angular_play_deg:.2f} deg) exceeds target {max_tip_wobble_mm:.2f} mm "
+            f"at L={lever_length_mm:.1f} mm ({mat_id}, {fit_enum.value} fit). {advice}"
+        )
+
+    return LeverPlayResult(
+        material_id=mat_id,
+        fit=fit_enum.value,
+        pin_diameter_mm=round(float(pin_diameter_mm), 4),
+        bore_diameter_mm=round(resolved_bore, 4),
+        engagement_length_mm=round(float(engagement_length_mm), 4),
+        lever_length_mm=round(float(lever_length_mm), 4),
+        radial_clearance_mm=round(eff_radial, 4),
+        diametral_clearance_mm=round(eff_diametral, 4),
+        axial_clearance_mm=round(eff_axial, 4),
+        manufacturing_tolerance_mm=round(float(manufacturing_tolerance_mm), 4),
+        half_angle_deg=round(half_angle_deg, 4),
+        angular_play_deg=round(angular_play_deg, 4),
+        tip_wobble_mm=round(tip_wobble_mm, 4),
+        tip_wobble_one_side_mm=round(tip_wobble_one_side_mm, 4),
+        radial_play_mm=round(eff_diametral, 4),
+        max_tip_wobble_mm=round(float(max_tip_wobble_mm), 4),
+        within_tolerance=within_tolerance,
+        warnings=warnings,
+    )
+
+
 __all__ = [
+    "LeverPlayResult",
     "SnapFitResult",
     "alignment_pin",
     "alignment_socket",
     "alignment_socket_diameter",
     "apply_bottom_chamfer",
     "cantilever_snap_fit",
+    "compute_lever_play",
     "dovetail_slot",
     "dovetail_tenon",
+    "safe_edge_radius",
 ]

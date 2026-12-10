@@ -1,10 +1,16 @@
 """Unified command-line interface for 3d-harness (``uv run harness ...``).
 
-Provides stage-only / read-only project, memory, lock-guard, and live watchdog monitor commands:
+Provides stage-only / read-only project, memory, lock-guard, printer onboarding,
+standalone Touch-ID 3D Studio, and live watchdog monitor commands:
 - ``harness project create|list|status|next-iteration|lock`` (strictly NO ``--force-unlock``!)
 - ``harness memory compile|search|retro``
 - ``harness check-lock <path>`` (exit code ``0`` if writable, ``2`` if LOCKED or corrupt)
 - ``harness print watch`` (strictly monitor/watchdog-only; ZERO start/resume/stop/skip flags!)
+- ``harness printer setup|status|forget|smoke-test|execute`` (Keychain, probes & Touch-ID execute)
+- ``harness studio serve`` (loopback 127.0.0.1 Touch-ID standalone 3D Studio server)
+- ``harness library search|show|list`` (bilingual EN+RU FTS5 CAD component catalog)
+- ``harness calibrate pa|flow1|flow2|record`` (stage-only P2S PA & Flow calibration CLI)
+- ``harness adapters sync [--check]`` (canonical ``.agents/`` mirror sync & parity check)
 """
 
 from __future__ import annotations
@@ -18,6 +24,14 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from harness.adapter_sync import sync_adapters
+from harness.cli_calibrate import handle_calibrate_command, register_calibrate_subparsers
+from harness.cli_library import handle_library_command, register_library_subparsers
+from harness.cli_printer import (
+    handle_printer_command,
+    handle_studio_command,
+    register_printer_and_studio_subparsers,
+)
 from harness.config import PRINT_ID_RE, PrintFiles, ProjectFiles
 from harness.contracts import CeremonyTier, MaterialId, StagedPrintTicket, TrackType
 from harness.guards.lock_guard import check_path_lock
@@ -209,6 +223,45 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
+    # ------------------------------------------------------------------
+    # harness printer ... & harness studio serve
+    # ------------------------------------------------------------------
+    register_printer_and_studio_subparsers(sub)
+
+    # ------------------------------------------------------------------
+    # harness library search|show|list
+    # ------------------------------------------------------------------
+    register_library_subparsers(sub)
+
+    # ------------------------------------------------------------------
+    # harness calibrate pa|flow1|flow2|record (strictly stage-only)
+    # ------------------------------------------------------------------
+    register_calibrate_subparsers(sub)
+
+    # ------------------------------------------------------------------
+    # harness adapters sync [--check]
+    # ------------------------------------------------------------------
+    p_adapters = sub.add_parser(
+        "adapters",
+        help="Synchronize canonical .agents/ and .mcp.json across Antigravity, Claude, and Codex.",
+    )
+    p_adapters_sub = p_adapters.add_subparsers(dest="adapters_cmd", required=True)
+    p_adapters_sync = p_adapters_sub.add_parser(
+        "sync",
+        help="Generate or verify byte-exact parity for plugin/, .claude/, .codex/, and CLAUDE.md.",
+    )
+    p_adapters_sync.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify byte-exact parity without writing files (exits non-zero on drift).",
+    )
+    p_adapters_sync.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Emit structured JSON output.",
+    )
+
     return parser
 
 
@@ -227,6 +280,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_check_lock(args)
         if args.command == "print":
             return _handle_print(args, repo_root)
+        if args.command == "printer":
+            return handle_printer_command(args, repo_root)
+        if args.command == "studio":
+            return handle_studio_command(args, repo_root)
+        if args.command == "library":
+            return handle_library_command(args, repo_root)
+        if args.command == "calibrate":
+            return handle_calibrate_command(args, repo_root)
+        if args.command == "adapters":
+            return _handle_adapters(args, repo_root)
     except (
         FileNotFoundError,
         FileExistsError,
@@ -480,6 +543,61 @@ def _handle_print(args: argparse.Namespace, repo_root: Path | None) -> int:
         f"max_layer={telemetry_log.max_layer_reached} auto_pauses={telemetry_log.auto_pause_count} "
         f"snapshots={len(telemetry_log.snapshot_rel_paths)}"
     )
+    _emit(payload, as_json=args.as_json, text=text)
+    return 0
+
+
+def _handle_adapters(args: argparse.Namespace, repo_root: Path | None) -> int:
+    if args.adapters_cmd != "sync":
+        return 1
+
+    report = sync_adapters(repo_root=repo_root, check=bool(args.check))
+    payload = {
+        "ok": report.ok,
+        "check": bool(args.check),
+        "written": list(report.written),
+        "removed": list(report.removed),
+        "drifted": list(report.drifted),
+        "errors": list(report.errors),
+    }
+
+    if report.errors:
+        if args.as_json:
+            _emit(payload, as_json=True, text="")
+        else:
+            for err in report.errors:
+                print(f"error: {err}", file=sys.stderr)
+        return 1
+
+    if args.check:
+        if report.ok:
+            _emit(
+                payload,
+                as_json=args.as_json,
+                text="harness adapters sync --check: OK (all adapters in byte-exact parity)",
+            )
+            return 0
+        if args.as_json:
+            _emit(payload, as_json=True, text="")
+        else:
+            print(
+                f"harness adapters sync --check: DRIFT ({len(report.drifted)} path(s))",
+                file=sys.stderr,
+            )
+            for rel in report.drifted:
+                print(f"  - {rel}", file=sys.stderr)
+        return 1
+
+    if not report.written and not report.removed:
+        text = "harness adapters sync: already up to date"
+    else:
+        lines = [f"  [write]  {rel}" for rel in report.written]
+        lines.extend(f"  [remove] {rel}" for rel in report.removed)
+        lines.append(
+            f"harness adapters sync: synced ({len(report.written)} written, "
+            f"{len(report.removed)} removed)"
+        )
+        text = "\n".join(lines)
     _emit(payload, as_json=args.as_json, text=text)
     return 0
 

@@ -275,8 +275,8 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
             assert v1_slice.ok is True
             assert v1_slice.status == "pass"
             assert v1_slice.layer_count == 44
-            assert v1_slice.toolchanges == ["M620 S1A", "M620 S0A"]
-            assert v1_slice.toolchange_count == 2
+            assert v1_slice.toolchanges == ["M620 S0A"]
+            assert v1_slice.toolchange_count == 1
             assert v1_slice.flush_warning is False
             v1_slice = v1_slice.model_copy(
                 update={"plate_path": str(v1_plate.relative_to(proj_dir))}
@@ -374,6 +374,16 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
                             "expected": "0 high-risk faces above bed Z<=0.15 mm band",
                             "observed": (
                                 "Sheet 4 overhang heatmap shows emerald bed and safe walls."
+                            ),
+                            "status": "PASS",
+                        },
+                        {
+                            "question": (
+                                "Is the part centered on the P2S bed outside the cutter zone?"
+                            ),
+                            "expected": "Footprint centered at (0,0) with full bed contact",
+                            "observed": (
+                                "Sheet 4 bed footprint confirms clean centering and Z_min=0."
                             ),
                             "status": "PASS",
                         },
@@ -584,7 +594,23 @@ async def run_stage2_lock_and_v2_revision(
                             "expected": "7.2 mm slots with >=6.6 mm structural webs and Z_min=0",
                             "observed": "Confirmed on Sheet 2 ortho dims and Sheet 3 sections.",
                             "status": "PASS",
-                        }
+                        },
+                        {
+                            "question": (
+                                "Are all overhangs and bottom chamfers printable without supports?"
+                            ),
+                            "expected": "45-deg bottom chamfer and 0 unsupported overhangs",
+                            "observed": "Sheet 4 overhang map shows zero steep overhangs.",
+                            "status": "PASS",
+                        },
+                        {
+                            "question": (
+                                "Does the 4.0 mm spine anchor hole clear the jaw walls cleanly?"
+                            ),
+                            "expected": "Centered 4.0 mm bore with >=2.0 mm surrounding wall",
+                            "observed": "Confirmed on Sheet 1 beauty view and Sheet 3 Z-slices.",
+                            "status": "PASS",
+                        },
                     ],
                     "evidence": {
                         "model_sha256": v2_model_sha,

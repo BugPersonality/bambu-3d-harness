@@ -11,20 +11,17 @@ description = "Mutable CAD, mesh, and TopOpt worker building unlocked vNNN itera
 config_file = ".agents/roles/cad-worker.toml"
 
 [agents.roles."critic-reviewer"]
-description = "Fresh-context read-only visual and DfAM critic running falsifiable VQA, Blind Read, and fail-closed log_critic_review."
+description = "Fresh-context read-only visual and DfAM critic running pixels-first Blind Read, falsifiable VQA, ergonomics/plate checks, and fail-closed log_critic_review."
 config_file = ".agents/roles/critic-reviewer.toml"
 
 [agents.roles."design-architect"]
-description = "Read-only 3D product & DfAM architect owning plain-language intake, Track x Tier routing, DfAM plans, and DecisionCards."
+description = "Read-only 3D product & DfAM architect owning plain-language intake, Track x Tier routing, plate/AMS strategy, closure mechanics, and DecisionCards."
 config_file = ".agents/roles/design-architect.toml"
 
 [agents.roles."research-scout"]
-description = "Read-only scout for reusable 3D model analogs, verified mating specs, workshop memory, and Bambu P2S telemetry."
+description = "Read-only scout for reusable 3D model analogs, verified mating specs, workshop truth, and Bambu P2S telemetry."
 config_file = ".agents/roles/research-scout.toml"
 
 [mcp_servers."3d-harness"]
-command = "/Users/danildubov/.local/bin/uv"
-args = ["--directory", "/Users/danildubov/Code/3d-harness", "run", "harness-mcp"]
-
-[mcp_servers."3d-harness".env]
-HARNESS_REPO_ROOT = "/Users/danildubov/Code/3d-harness"
+command = "uv"
+args = ["run", "harness-mcp"]

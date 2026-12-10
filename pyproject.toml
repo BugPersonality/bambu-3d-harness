@@ -6,6 +6,10 @@ build-backend = "hatchling.build"
 name = "bambu-3d-harness"
 version = "0.1.0"
 description = "Antigravity-first personal agentic 3D CAD, DfAM QA, 3D Studio MCP App, and Bambu Lab P2S + AMS 2 Pro printing harness"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Danil Dubov" }]
 requires-python = ">=3.12,<3.14"
 dependencies = [
     "build123d>=0.14.0,<0.15.0",
@@ -13,6 +17,7 @@ dependencies = [
     "numpy>=2.0.0",
     "scipy>=1.14.0",
     "trimesh>=4.5.0",
+    "networkx>=3.2",
     "manifold3d>=3.0.0",
     "shapely>=2.0.0",
     "lib3mf>=2.4.0",
@@ -25,6 +30,7 @@ dependencies = [
     "uvicorn>=0.34.0",
     "pyyaml>=6.0.0",
     "httpx>=0.28.0",
+    "py-gearworks>=0.0.25",
 ]
 
 [project.optional-dependencies]
@@ -92,8 +98,10 @@ module = [
     "keyring.*",
     "PIL.*",
     "scipy.*",
+    "networkx.*",
     "pyamg.*",
     "mcubes.*",
+    "py_gearworks.*",
 ]
 ignore_missing_imports = true
 
@@ -104,5 +112,6 @@ asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra"
 markers = [
     "e2e: full-lifecycle end-to-end tests including live Playwright 3D Studio verification",
+    "live_bambu: live integration tests invoking the host macOS BambuStudio.app CLI",
     "slow: slower tests (CAD subprocess builds, render packs, or headless Chromium runs)",
 ]

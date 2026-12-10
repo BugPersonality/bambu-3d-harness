@@ -5,9 +5,13 @@ import {
   DEFAULT_AMS_PLA_MAX_TEMP_C,
   evaluateAmsDryingInterlock,
   evaluatePrintNozzleStatus,
+  evaluatePrintPlateStatus,
+  formatPlateTypeLabel,
   isTrayPlaSensitiveOrUnknown,
+  normalizePlateType,
   resolveAmsPlaMaxTempC,
   resolveFlushWarnRatio,
+  resolvePrimaryAmsId,
   resolveTraysToCheck,
 } from "../src/lib/amsInterlock.ts";
 import type { CalibrationProfile, PrinterTelemetrySnapshot } from "../src/types/studio.ts";
@@ -415,4 +419,80 @@ test("evaluatePrintNozzleStatus handles null/non-finite/mismatched telemetry.noz
   assert.equal(noTel.reportedLabel, "Unknown");
   assert.equal(noTel.unknown, false);
   assert.equal(noTel.blockedReason, null);
+});
+
+test("evaluatePrintPlateStatus warns (amber) when unreported in IDLE and blocks (red) only on explicit mismatch", () => {
+  assert.equal(normalizePlateType("textured_plate"), "textured_pei");
+  assert.equal(normalizePlateType("hot_plate"), "smooth_pei");
+  assert.equal(normalizePlateType("eng_plate"), "engineering_plate");
+  assert.equal(normalizePlateType("auto"), "");
+  assert.equal(normalizePlateType(null), "");
+  assert.equal(formatPlateTypeLabel("textured_plate"), "Textured PEI");
+  assert.equal(formatPlateTypeLabel("hot_plate"), "Smooth PEI");
+  assert.equal(formatPlateTypeLabel("eng_plate"), "Engineering Plate");
+  assert.equal(formatPlateTypeLabel(null), "Unreported (IDLE)");
+
+  // 1. Unreported in IDLE (null / "" / "auto") -> amber warning, NOT hard-blocked!
+  for (const unreported of [null, "", "auto"]) {
+    const res = evaluatePrintPlateStatus(
+      makeIdleTelemetry({ plate_type: unreported }),
+      { expected_plate_type: "textured_pei" },
+      null
+    );
+    assert.equal(res.unreported, true);
+    assert.equal(res.mismatch, false);
+    assert.equal(res.blockedReason, null);
+    assert.match(res.warningReason ?? "", /unreported/i);
+    assert.equal(res.reportedLabel, "Unreported (IDLE)");
+    assert.equal(res.expectedLabel, "Textured PEI");
+  }
+
+  // 2. Explicit mismatch (hot_plate -> smooth_pei vs expected textured_pei) -> RED hard-block!
+  const mismatch = evaluatePrintPlateStatus(
+    makeIdleTelemetry({ plate_type: "hot_plate" }),
+    { expected_plate_type: "textured_pei" },
+    null
+  );
+  assert.equal(mismatch.unreported, false);
+  assert.equal(mismatch.mismatch, true);
+  assert.equal(mismatch.warningReason, null);
+  assert.match(mismatch.blockedReason ?? "", /Build plate mismatch/i);
+  assert.equal(mismatch.reportedLabel, "Smooth PEI");
+
+  // 3. Matching wire alias (textured_plate vs textured_pei) -> clean emerald match
+  const matched = evaluatePrintPlateStatus(
+    makeIdleTelemetry({ plate_type: "textured_plate" }),
+    { expected_plate_type: "textured_pei" },
+    null
+  );
+  assert.equal(matched.unreported, false);
+  assert.equal(matched.mismatch, false);
+  assert.equal(matched.warningReason, null);
+  assert.equal(matched.blockedReason, null);
+});
+
+test("resolvePrimaryAmsId prefers telemetry.primary_ams_id then falls back cleanly", () => {
+  assert.equal(resolvePrimaryAmsId(null), 0);
+  assert.equal(resolvePrimaryAmsId(makeIdleTelemetry({ primary_ams_id: 1 })), 1);
+  assert.equal(
+    resolvePrimaryAmsId(
+      makeIdleTelemetry({
+        primary_ams_id: null,
+        ams_trays: [{ ams_id: 2, slot: 1, present: true, material_type: "PETG-CF" }],
+      })
+    ),
+    2
+  );
+  assert.equal(
+    resolvePrimaryAmsId(
+      makeIdleTelemetry({
+        primary_ams_id: null,
+        ams_trays: [
+          { ams_id: 1, slot: 1, present: true, material_type: "PETG-CF" },
+          { ams_id: 0, slot: 1, present: true, material_type: "PLA" },
+        ],
+      })
+    ),
+    0
+  );
 });

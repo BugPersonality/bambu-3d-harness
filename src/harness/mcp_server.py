@@ -20,22 +20,27 @@ import logging
 import sys
 from pathlib import Path
 
-from harness.asset_server import LoopbackAssetServer
+from harness.asset_server import STANDALONE_SESSION_TTL_S, LoopbackAssetServer
 from harness.config import STUDIO_LOOPBACK_HOST, resolve_repo_root
 from harness.mcp import (
     APP_ONLY_META,
     APP_ONLY_TOOL_NAMES,
     MODEL_VISIBLE_TOOL_NAMES,
     STUDIO_PANE_META,
+    VALID_SERVER_ROLES,
     HarnessFastMCP,
+    ServerRole,
     build_default_adapter,
     register_cad_qa_tools,
+    register_library_tools,
     register_printer_tools,
     register_project_tools,
+    register_structural_fea_tool,
     register_studio_app_tools,
     register_studio_resource,
     register_topopt_tools,
 )
+from harness.printer.local_auth import LocalAuthVerifier
 from harness.printer.p2s_adapter import PrinterAdapter
 
 
@@ -47,13 +52,21 @@ def create_mcp_server(
     asset_host: str = STUDIO_LOOPBACK_HOST,
     asset_port: int = 0,
     allow_missing_studio_html: bool = False,
+    local_auth_verifier: LocalAuthVerifier | None = None,
+    ui_session_ttl_s: float | None = None,
+    server_role: ServerRole = "all",
 ) -> HarnessFastMCP:
     """Create and configure the unified ``3d-harness`` FastMCP server.
 
-    Starts the read-only loopback ``127.0.0.1`` asset server BEFORE registering
-    ``ui://3d-harness/studio.html`` so ``_meta.ui.csp`` contains the exact bound
-    origin ``http://127.0.0.1:<port>``.
+    Starts the loopback ``127.0.0.1`` asset & Touch-ID-gated standalone UI server
+    BEFORE registering ``ui://3d-harness/studio.html`` so ``_meta.ui.csp`` contains
+    the exact bound origin ``http://127.0.0.1:<port>``.
     """
+    if server_role not in VALID_SERVER_ROLES:
+        raise ValueError(
+            f"Invalid server_role {server_role!r}; expected one of {VALID_SERVER_ROLES}"
+        )
+
     resolved_root = (
         Path(repo_root).expanduser().resolve() if repo_root is not None else resolve_repo_root()
     )
@@ -67,6 +80,10 @@ def create_mcp_server(
         host=asset_host,
         port=asset_port,
         studio_html_path=explicit_html,
+        local_auth_verifier=local_auth_verifier,
+        ui_session_ttl_s=(
+            ui_session_ttl_s if ui_session_ttl_s is not None else STANDALONE_SESSION_TTL_S
+        ),
     )
     asset_origin = asset_server.start()
 
@@ -77,6 +94,7 @@ def create_mcp_server(
         adapter=resolved_adapter,
         studio_html_path=explicit_html,
         allow_missing_studio_html=allow_missing_studio_html,
+        server_role=server_role,
     )
     asset_server.set_studio_state_provider(
         lambda pid, it, origin: server.build_studio_state(
@@ -85,12 +103,15 @@ def create_mcp_server(
             asset_base_url=origin,
         )
     )
+    asset_server.set_ui_action_dispatcher(server.dispatch_app_tool)
 
     register_studio_resource(server, asset_origin)
     register_project_tools(server)
     register_cad_qa_tools(server)
     register_topopt_tools(server)
+    register_structural_fea_tool(server)
     register_printer_tools(server)
+    register_library_tools(server)
     register_studio_app_tools(server)
     return server
 
@@ -126,12 +147,22 @@ def main(argv: list[str] | None = None) -> int:
         default="stdio",
         help="MCP transport (default: stdio).",
     )
+    parser.add_argument(
+        "--role",
+        choices=VALID_SERVER_ROLES,
+        default="all",
+        help=(
+            "MCP tool surface role: 'all' (default), 'builder' (omits critic review write), "
+            "or 'critic' (exposes evidence read + critic review write only)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     server = create_mcp_server(
         repo_root=args.repo_root,
         studio_html_path=args.studio_html,
         asset_port=args.asset_port,
+        server_role=args.role,
     )
     try:
         server.run(transport=args.transport)
@@ -145,7 +176,9 @@ __all__ = [
     "APP_ONLY_TOOL_NAMES",
     "MODEL_VISIBLE_TOOL_NAMES",
     "STUDIO_PANE_META",
+    "VALID_SERVER_ROLES",
     "HarnessFastMCP",
+    "ServerRole",
     "create_mcp_server",
     "main",
 ]

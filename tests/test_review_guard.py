@@ -10,6 +10,7 @@ import pytest
 
 from harness.config import IterationFiles
 from harness.contracts import (
+    CeremonyTier,
     CriticReviewRecord,
     GeometryQAReport,
     ProjectPhase,
@@ -19,6 +20,11 @@ from harness.contracts import (
     VqaCheckItem,
 )
 from harness.guards import LockViolationError, ReviewGuardError, log_review
+from harness.guards.review_guard import (
+    CANONICAL_RENDER_SHEETS,
+    MIN_BLIND_READ_CHARS,
+    MIN_T2_VQA_CHECKS,
+)
 from harness.project import (
     create_project,
     load_project_state,
@@ -27,22 +33,35 @@ from harness.project import (
     set_project_phase,
     sha256_file,
 )
+from harness.render.render_pack import RENDER_SHEET_NAMES
 from tests.factories import populate_valid_iteration, write_real_png
 
+_VALID_BLIND_READ = (
+    "40x30x20 mm rectangular PLA bracket resting flat on Z=0 with clean 1.6 mm perimeter "
+    "walls, smooth bottom chamfer, and zero unsupported overhangs."
+)
 
-def _make_valid_pass_record(art: dict[str, Any]) -> CriticReviewRecord:
+
+def _populate_all_canonical_renders(v_dir: Path) -> dict[str, str]:
+    renders_dir = v_dir / IterationFiles.RENDERS_DIR
+    return {name: write_real_png(renders_dir / name) for name in CANONICAL_RENDER_SHEETS}
+
+
+def _make_valid_pass_record(
+    art: dict[str, Any],
+    *,
+    render_shas: dict[str, str] | None = None,
+) -> CriticReviewRecord:
     return CriticReviewRecord(
         iteration="v001",
         verdict=ReviewVerdict.PASS,
         summary="All checks verified.",
-        blind_read_description=(
-            "40x30x20 mm rectangular bracket resting flat on Z=0 with clean 1.6 mm walls."
-        ),
+        blind_read_description=_VALID_BLIND_READ,
         vqa_checks=[
             VqaCheckItem(
-                question="Are walls >= 1.2 mm?",
+                question="Are walls >= 1.2 mm across all vertical sections?",
                 expected=">= 1.2 mm",
-                observed="1.6 mm on sheet2",
+                observed="1.6 mm verified on sheet2 and sheet3",
                 status="PASS",
             )
         ],
@@ -51,7 +70,9 @@ def _make_valid_pass_record(art: dict[str, Any]) -> CriticReviewRecord:
             qa_geometry_sha256=art["geom_sha"],
             qa_slice_sha256=art["slice_sha"],
             plate_sha256=art["plate_sha"],
-            render_sha256={IterationFiles.SHEET1_ISO: art["render_sha"]},
+            render_sha256=render_shas
+            if render_shas is not None
+            else {IterationFiles.SHEET1_ISO: art["render_sha"]},
         ),
     )
 
@@ -66,7 +87,10 @@ def review_iteration(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], Critic
     )
     v1 = next_iteration(proj_dir, summary="Test review", repo_root=tmp_path)
     art = populate_valid_iteration(proj_dir, v1, include_slice=True)
-    return proj_dir, v1, art, _make_valid_pass_record(art)
+    all_renders = _populate_all_canonical_renders(v1)
+    art["all_renders"] = all_renders
+    art["render_sha"] = all_renders[IterationFiles.SHEET1_ISO]
+    return proj_dir, v1, art, _make_valid_pass_record(art, render_shas=all_renders)
 
 
 def test_review_guard_rejects_missing_or_failed_geometry_and_tampered_model(
@@ -101,7 +125,8 @@ def test_review_guard_rejects_missing_or_failed_geometry_and_tampered_model(
 
     # Restore valid artifacts & test Case C: Tampered model file (SHA-256 mismatch) -> REJECT
     art = populate_valid_iteration(proj_dir, v1, include_slice=True)
-    fresh_pass = _make_valid_pass_record(art)
+    all_renders = _populate_all_canonical_renders(v1)
+    fresh_pass = _make_valid_pass_record(art, render_shas=all_renders)
     art["model_path"].write_bytes(b"PK\x03\x04TAMPERED-1-BYTE")
     with pytest.raises(ReviewGuardError, match=r"tampered|mismatch"):
         log_review(proj_dir, fresh_pass, slicer_available=True)
@@ -316,3 +341,88 @@ def test_review_guard_concurrent_log_review_and_lock_iteration_serialized(
         assert v1_ref.review_verdict is ReviewVerdict.PASS
     else:
         assert not (v1 / IterationFiles.REVIEW_JSON).is_file()
+
+
+def test_review_guard_enforces_4_canonical_sheets_blind_read_len_and_t2_vqa_depth(
+    tmp_path: Path,
+) -> None:
+    """Default requires all 4 RENDER_SHEET_NAMES, >=80-char Blind Read, and >=3 VQA on T2."""
+    assert CANONICAL_RENDER_SHEETS == RENDER_SHEET_NAMES
+    assert MIN_BLIND_READ_CHARS == 80
+    assert MIN_T2_VQA_CHECKS == 3
+
+    proj_dir = create_project(
+        slug="t2-strict-review",
+        goal="Enforce strict Tier 3 critic quality gates on T2_studio",
+        tier=CeremonyTier.T2_STUDIO,
+        projects_dir=tmp_path / "projects",
+        date_str="2026-12-10",
+    )
+    v1 = next_iteration(proj_dir, summary="T2 build", repo_root=tmp_path)
+    art = populate_valid_iteration(proj_dir, v1, include_slice=True)
+    all_renders = _populate_all_canonical_renders(v1)
+
+    three_vqa = [
+        VqaCheckItem(
+            question="Are perimeter walls >= 1.2 mm across Sheet 3 sections?",
+            expected=">= 1.2 mm",
+            observed="1.6 mm uniform walls",
+            status="PASS",
+        ),
+        VqaCheckItem(
+            question="Is the bottom footprint seated flat at Z=0 on Sheet 4?",
+            expected="Z_min=0.0 mm flat contact",
+            observed="Full emerald contact footprint",
+            status="PASS",
+        ),
+        VqaCheckItem(
+            question="Are all outer dimensions 40x30x20 mm on Sheet 2 ortho callouts?",
+            expected="40x30x20 mm",
+            observed="Matches 40.0x30.0x20.0 mm callouts",
+            status="PASS",
+        ),
+    ]
+    base_pass = _make_valid_pass_record(art, render_shas=all_renders).model_copy(
+        update={"vqa_checks": three_vqa}
+    )
+
+    # 1. Missing any of the 4 canonical sheets rejected by default
+    only_three = {
+        k: v for k, v in all_renders.items() if k != IterationFiles.SHEET4_PRINTABILITY
+    }
+    missing_sheet_pass = base_pass.model_copy(
+        update={"evidence": base_pass.evidence.model_copy(update={"render_sha256": only_three})}
+    )
+    with pytest.raises(ReviewGuardError, match=r"sheet4_printability\.png"):
+        log_review(proj_dir, missing_sheet_pass, slicer_available=True)
+
+    # 2. Blind Read < 80 chars rejected (79 chars)
+    short_blind = base_pass.model_copy(update={"blind_read_description": "x" * 79})
+    with pytest.raises(ReviewGuardError, match="blind_read_description"):
+        log_review(proj_dir, short_blind, slicer_available=True)
+
+    # 3. T2_studio with < 3 VQA checks rejected
+    two_vqa_pass = base_pass.model_copy(update={"vqa_checks": three_vqa[:2]})
+    with pytest.raises(ReviewGuardError, match="T2_studio"):
+        log_review(proj_dir, two_vqa_pass, slicer_available=True)
+
+    # 4. T2_studio with 3 duplicate VQA questions (whitespace/case variants) rejected
+    dup_vqa_pass = base_pass.model_copy(
+        update={
+            "vqa_checks": [
+                three_vqa[0],
+                three_vqa[0].model_copy(
+                    update={
+                        "question": "  are perimeter   walls >= 1.2 mm across Sheet 3 sections? "
+                    }
+                ),
+                three_vqa[1],
+            ]
+        }
+    )
+    with pytest.raises(ReviewGuardError, match="distinct VQA checks"):
+        log_review(proj_dir, dup_vqa_pass, slicer_available=True)
+
+    # 5. All 4 sheets + >=80-char Blind Read + 3 distinct PASS VQA checks -> PASS succeeds!
+    saved = log_review(proj_dir, base_pass, slicer_available=True)
+    assert saved.verdict is ReviewVerdict.PASS

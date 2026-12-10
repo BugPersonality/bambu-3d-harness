@@ -140,6 +140,7 @@ class TestPostprocessConditioningRegressions:
     def test_langelaar_field_with_gray_base_and_top_crest_passes_tier1_qa(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("mcubes")
         spec_dict = _symmetric_bridge_spec(
             domain_mm=(48.0, 24.0, 20.0),
             voxel_size_mm=2.4,
@@ -241,9 +242,11 @@ class TestSolverSpeedupAndEtaRegressions:
     def test_updated_defaults_and_explicit_overrides(self) -> None:
         assert abs(SIMP_E_MIN - 1e-6) < 1e-12
         spec_def = TopOptSpec.model_validate(_symmetric_bridge_spec())
-        assert spec_def.amg_rebuild_interval == 1
+        assert spec_def.amg_rebuild_interval == 2
+        assert spec_def.amg_max_cg_iters_before_rebuild == 45
         assert spec_def.cg_rtol_end == pytest.approx(1e-5)
         assert spec_def.taubin_iterations == 0
+        assert spec_def.auto_fit_voxel_size is True
 
         overridden = _symmetric_bridge_spec()
         overridden["amg_rebuild_interval"] = 4
@@ -257,6 +260,7 @@ class TestSolverSpeedupAndEtaRegressions:
     def test_perturbation_rhs_channels_use_looser_cg_rtol(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("pyamg")
         import harness.topopt.solver as solver_mod
 
         real_cg = solver_mod.scipy_cg
@@ -332,15 +336,17 @@ class TestSolverSpeedupAndEtaRegressions:
             0.65 * estimate_solve_time_s(spec_full, compute_voxel_grid(spec_full))
         )
 
-    def test_timeout_cap_raised_to_600s(
+    def test_timeout_cap_clamped_below_mcp_wall_and_passes_max_wall_s(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert TOPOPT_MAX_TIMEOUT_S == 600
-        assert TOPOPT_DEFAULT_TIMEOUT_S == 300
+        assert TOPOPT_MAX_TIMEOUT_S == 155
+        assert TOPOPT_DEFAULT_TIMEOUT_S == 145
 
         seen_timeouts: list[int] = []
+        seen_cmds: list[list[str]] = []
 
         def _fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(args[0]))
             seen_timeouts.append(int(kwargs["timeout"]))
             return subprocess.CompletedProcess(args[0], 0, stdout='{"ok": true}\n', stderr="")
 
@@ -354,7 +360,7 @@ class TestSolverSpeedupAndEtaRegressions:
             out_dir=tmp_path,
             mode="solve",
             export_iteration_artifacts=False,
-            timeout_s=480,
+            timeout_s=120,
         )
         _run_topopt_worker_subprocess(
             repo_root=tmp_path,
@@ -364,7 +370,11 @@ class TestSolverSpeedupAndEtaRegressions:
             export_iteration_artifacts=False,
             timeout_s=999,
         )
-        assert seen_timeouts == [480, 600]
+        assert seen_timeouts == [120, 155]
+        assert "--max-wall-s" in seen_cmds[0]
+        assert seen_cmds[0][seen_cmds[0].index("--max-wall-s") + 1] == "105.0"
+        assert "--max-wall-s" in seen_cmds[1]
+        assert seen_cmds[1][seen_cmds[1].index("--max-wall-s") + 1] == "140.0"
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +435,7 @@ class TestTrueSymmetryDomainFEM:
     def test_half_and_quarter_domain_fem_match_full_reference_with_reduced_dofs(
         self, pert: bool
     ) -> None:
+        pytest.importorskip("pyamg")
         out_full = solve_topology_optimization(
             TopOptSpec.model_validate(
                 _symmetric_bridge_spec(
@@ -486,6 +497,7 @@ class TestTrueSymmetryDomainFEM:
             assert float(np.mean(np.abs(reduced.xi - out_full.xi))) < 1e-3
 
     def test_symmetry_voxel_relief_and_incompatible_bc_safe_fallback(self) -> None:
+        pytest.importorskip("pyamg")
         # 1. Voxel-cap relief: 16x16x10 = 2,560 > 2,000, but half-X = 1,280 <= 2,000
         with pytest.raises(Exception, match="exceeds max_voxels"):
             TopOptSpec.model_validate(
@@ -566,12 +578,13 @@ class TestMeshRegionAndHybridPipeline:
     def test_mesh_region_supports_stl_3mf_step_and_preserves_cold_import_hygiene(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
         # 1. Generate real build123d STEP, binary STL, and 3MF region fixtures
         # Fixed mount block at X in [0, 4], Y in [0, 12], Z in [0, 10] -> 3MF
         fixed_box = trimesh.creation.box(extents=(4.0, 12.0, 10.0))
         fixed_box.apply_translation((2.0, 6.0, 5.0))
         fixed_3mf = export_mesh_iteration_artifacts(
-            fixed_box, tmp_path / "fixed_export", seat_on_bed=False
+            fixed_box, tmp_path / "fixed_export", seat_on_bed=False, center_xy=False
         ).threemf_path
 
         # Keep-in solid pad at X in [0, 6], Y in [0, 12], Z in [0, 10] -> STL
@@ -662,6 +675,8 @@ class TestMeshRegionAndHybridPipeline:
     def test_mcp_tool_wires_keep_in_keep_out_non_design_step_and_blocks_escape(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         proj_dir = create_project(
             slug="hybrid-wiring",
             goal="Hybrid CAD + TopOpt bracket",
@@ -914,7 +929,7 @@ class TestPreviewReadabilityAndStage1Gate:
             assert props["mode"]["enum"] == ["preview", "solve"]
             assert props["preview_approved"]["type"] == "boolean"
             assert props["preview_approved"]["default"] is False
-            assert props["timeout_s"]["default"] == 300
+            assert props["timeout_s"]["default"] == TOPOPT_DEFAULT_TIMEOUT_S
             assert "keep_in_meshes" in props
             assert "keep_out_meshes" in props
             assert "non_design_step_path" in props

@@ -1,16 +1,16 @@
 {
   "mcpServers": {
     "harness": {
-      "command": "/Users/danildubov/.local/bin/uv",
+      "command": "/bin/sh",
       "args": [
-        "--directory",
-        "/Users/danildubov/Code/3d-harness",
+        "-c",
+        "ROOT=\"$1\"; shift; case \"$ROOT\" in \"\"|\\$*) ROOT=\"$PLUGIN_ROOT\"; [ -n \"$ROOT\" ] || ROOT=\"$PWD\" ;; esac; REPO=\"$HARNESS_REPO_ROOT\"; if [ -z \"$REPO\" ] && [ -f \"$ROOT/.repo_root\" ]; then REPO=$(cat \"$ROOT/.repo_root\"); fi; if [ -z \"$REPO\" ] && [ -f \"$ROOT/../pyproject.toml\" ]; then REPO=\"$ROOT/..\"; fi; [ -n \"$REPO\" ] || REPO=\"$PWD\"; export HARNESS_REPO_ROOT=\"$REPO\"; UV=$(command -v uv 2>/dev/null || true); for p in \"$HOME/.local/bin/uv\" /opt/homebrew/bin/uv /usr/local/bin/uv; do [ -z \"$UV\" ] && [ -x \"$p\" ] && UV=\"$p\"; done; [ -n \"$UV\" ] || { echo \"3d-harness: uv not found on PATH or ~/.local/bin\" >&2; exit 127; }; exec \"$UV\" --directory \"$REPO\" \"$@\"",
+        "harness-mcp-launcher",
+        "${PLUGIN_ROOT}",
         "run",
         "harness-mcp"
       ],
-      "env": {
-        "HARNESS_REPO_ROOT": "/Users/danildubov/Code/3d-harness"
-      }
+      "env": {}
     }
   }
 }

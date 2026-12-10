@@ -21,6 +21,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -37,8 +38,11 @@ from harness.config import (
     ProjectFiles,
 )
 from harness.contracts import (
+    MAX_AMS_SLOT,
+    VT_TRAY_SLOT,
     AmsTrayInfo,
     CalibrationProfile,
+    CeremonyTier,
     CriticReviewRecord,
     LedgerEntry,
     MaterialId,
@@ -53,6 +57,7 @@ from harness.contracts import (
     StagedAmsDryTicket,
     StagedPrintTicket,
     has_incompatible_monolithic_materials,
+    is_valid_ams_slot,
     normalize_material_id,
 )
 from harness.guards._artifact_proofs import (
@@ -64,6 +69,7 @@ from harness.printer.telemetry import (
     CLUMPING_HMS_CODES,
     FAULT_STAGE_CODES,
     USER_CANCEL_PRINT_ERROR_CODE,
+    normalize_plate_type,
 )
 from harness.project import (
     append_ledger,
@@ -95,23 +101,87 @@ class PrintGuardError(ValueError):
         super().__init__("Print safety gate blocked: " + "; ".join(reasons))
 
 
+@dataclass(frozen=True)
+class Tier3ReviewWaiver:
+    """Explicit UI-authenticated human waiver allowing ``T1_express`` print without Tier 3 PASS.
+
+    Must be minted exclusively by the UI-authenticated ``app_waive_tier3_review`` tool
+    and cryptographically bound to ``(project_id, iteration, ticket_id, plate_sha256)``.
+    """
+
+    project_id: str
+    iteration: str
+    ticket_id: str
+    plate_sha256: str
+    tier: CeremonyTier | str
+    reason: str
+    ui_authenticated: bool = False
+    waived_by: str = "user"
+    issued_by_tool: str = "app_waive_tier3_review"
+
+
+def _validate_tier3_waiver(
+    staged_ticket: StagedPrintTicket,
+    waiver: Tier3ReviewWaiver,
+    *,
+    project_tier: CeremonyTier | None = None,
+) -> list[str]:
+    """Verify a human ``Tier3ReviewWaiver`` fail-closed for ``T1_express`` only."""
+    errors: list[str] = []
+    if not isinstance(waiver, Tier3ReviewWaiver):
+        return ["Invalid Tier 3 waiver object (expected Tier3ReviewWaiver)"]
+    if project_tier is not None and project_tier is not CeremonyTier.T1_EXPRESS:
+        errors.append(
+            f"Tier 3 waiver is strictly restricted to T1_express projects "
+            f"(project tier is {project_tier.value!r})"
+        )
+    if waiver.ui_authenticated is not True:
+        errors.append(
+            "Tier 3 waiver must be UI-authenticated via app_waive_tier3_review "
+            "(ui_authenticated=True required)"
+        )
+    if waiver.issued_by_tool != "app_waive_tier3_review":
+        errors.append(
+            f"Tier 3 waiver issued_by_tool={waiver.issued_by_tool!r} is unauthorized; "
+            "expected 'app_waive_tier3_review'"
+        )
+    try:
+        waiver_tier = (
+            waiver.tier if isinstance(waiver.tier, CeremonyTier) else CeremonyTier(str(waiver.tier))
+        )
+    except ValueError:
+        waiver_tier = None
+    if waiver_tier is not CeremonyTier.T1_EXPRESS:
+        errors.append(
+            f"Tier 3 waiver is strictly restricted to T1_express projects "
+            f"(got tier={waiver.tier!r})"
+        )
+    if not waiver.reason.strip():
+        errors.append("Tier 3 waiver requires a non-empty human reason")
+    if waiver.project_id != staged_ticket.project_id:
+        errors.append(
+            f"Tier 3 waiver project_id mismatch ({waiver.project_id!r} != "
+            f"{staged_ticket.project_id!r})"
+        )
+    if waiver.iteration != staged_ticket.iteration:
+        errors.append(
+            f"Tier 3 waiver iteration mismatch ({waiver.iteration!r} != "
+            f"{staged_ticket.iteration!r})"
+        )
+    if waiver.ticket_id != staged_ticket.ticket_id:
+        errors.append(
+            f"Tier 3 waiver ticket_id mismatch ({waiver.ticket_id!r} != "
+            f"{staged_ticket.ticket_id!r})"
+        )
+    if not hmac.compare_digest(
+        waiver.plate_sha256.strip().lower(), staged_ticket.plate_sha256.strip().lower()
+    ):
+        errors.append("Tier 3 waiver plate_sha256 does not match staged ticket plate_sha256")
+    return errors
+
+
 def _normalize_plate_type(raw: str | None) -> str:
-    if not raw:
-        return ""
-    cleaned = re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
-    cleaned = re.sub(r"_plate$", "", cleaned)
-    aliases = {
-        "textured_pei": "textured_pei",
-        "pei_textured": "textured_pei",
-        "smooth_pei": "smooth_pei",
-        "high_temp": "smooth_pei",
-        "high_temp_pei": "smooth_pei",
-        "cool": "cool_plate",
-        "cool_plate": "cool_plate",
-        "supertack": "cool_plate",
-        "engineering": "engineering_plate",
-    }
-    return aliases.get(cleaned, cleaned)
+    return normalize_plate_type(raw)
 
 
 def _contains_petg_cf(material_ids: Sequence[str]) -> bool:
@@ -342,6 +412,60 @@ def stage_print_job(
     if has_petg_cf and math.isfinite(expected_nozzle) and expected_nozzle <= 0.25:
         reasons.append("PETG-CF is prohibited on <= 0.2 mm nozzles (guaranteed fiber clog)")
 
+    filament_slots: list[int] = []
+    if slice_report is not None:
+        raw_slice_slots = (
+            list(slice_report.filament_slots)
+            if slice_report.filament_slots
+            else [u.slot for u in slice_report.filament_usage]
+        )
+        valid_slice_slots: list[int] = []
+        for raw_slot in raw_slice_slots:
+            if isinstance(raw_slot, bool) or not isinstance(raw_slot, int):
+                reasons.append(f"Invalid slicer filament slot {raw_slot!r}")
+                continue
+            if not is_valid_ams_slot(raw_slot):
+                reasons.append(
+                    f"Slicer filament slot {raw_slot} out of bounds "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT})"
+                )
+                continue
+            if raw_slot not in valid_slice_slots:
+                valid_slice_slots.append(raw_slot)
+        filament_slots = sorted(valid_slice_slots)
+
+    required_slots: list[int] = []
+    required_slots_raw = info.get("required_ams_slots")
+    if isinstance(required_slots_raw, list):
+        for raw_slot in required_slots_raw:
+            if isinstance(raw_slot, bool) or not isinstance(raw_slot, int):
+                reasons.append(f"Invalid required_ams_slots entry {raw_slot!r}")
+                continue
+            if not is_valid_ams_slot(raw_slot):
+                reasons.append(
+                    f"Required AMS slot {raw_slot} out of bounds "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT})"
+                )
+                continue
+            if raw_slot not in required_slots:
+                required_slots.append(raw_slot)
+    elif filament_slots:
+        required_slots = list(filament_slots)
+    elif slice_report is not None:
+        required_slots = sorted(
+            {u.slot for u in slice_report.filament_usage if is_valid_ams_slot(u.slot)}
+        )
+
+    if VT_TRAY_SLOT in required_slots and any(1 <= s <= MAX_AMS_SLOT for s in required_slots):
+        reasons.append(
+            "Cannot mix external spool (vt_tray slot 254) with AMS slots (1..16) in one print"
+        )
+    if VT_TRAY_SLOT in filament_slots and any(1 <= s <= MAX_AMS_SLOT for s in filament_slots):
+        reasons.append(
+            "Cannot mix external spool (vt_tray slot 254) with slicer AMS slots (1..16) "
+            "in one print"
+        )
+
     if reasons:
         append_ledger(
             resolved_project,
@@ -362,12 +486,6 @@ def stage_print_job(
     assert actual_model_sha is not None
     assert geom_report is not None
     assert slice_report is not None
-
-    required_slots_raw = info.get("required_ams_slots")
-    if isinstance(required_slots_raw, list):
-        required_slots = [int(s) for s in required_slots_raw]
-    else:
-        required_slots = sorted({u.slot for u in slice_report.filament_usage})
 
     flush_warn_ratio = cal.ams_flush_warn_ratio
     if slice_report.flush_ratio > flush_warn_ratio or slice_report.flush_warning:
@@ -399,6 +517,7 @@ def stage_print_job(
             model_sha256=actual_model_sha,
             material_ids=material_ids,
             required_ams_slots=required_slots,
+            filament_slots=filament_slots,
             expected_nozzle_mm=expected_nozzle,
             expected_plate_type=expected_plate,
             estimated_time_s=slice_report.estimated_time_s,
@@ -432,6 +551,7 @@ def stage_print_job(
             summary=f"Staged print ticket {ticket.ticket_id} for {iteration}",
             details={
                 "material_ids": material_ids,
+                "filament_slots": ticket.filament_slots,
                 "estimated_time_s": ticket.estimated_time_s,
                 "total_weight_g": ticket.total_weight_g,
             },
@@ -449,11 +569,15 @@ def verify_print_execution(
     *,
     max_safe_nozzle_temp_c: float = 60.0,
     plate_bytes: bytes | None = None,
+    tier3_waiver: Tier3ReviewWaiver | None = None,
+    project_tier: CeremonyTier | None = None,
 ) -> SafetyGateResult:
     """Fail-closed physical Pre-Flight execution gate before transmitting a print job.
 
     Verifies:
-    1. Ticket status is ``staged`` and Tier 1 + Tier 2 QA passed
+    1. Ticket status is ``staged``, Tier 1 + Tier 2 QA passed, and Tier 3 critic review
+       is strictly ``ReviewVerdict.PASS`` (or an explicit UI-authenticated ``T1_express``
+       :class:`Tier3ReviewWaiver` from ``app_waive_tier3_review`` when verdict is not ``FAIL``)
     2. Exact SHA-256 of ``plate_path`` (or in-memory ``plate_bytes`` for zero-TOCTOU
        upload) matches ``staged_ticket.plate_sha256`` (blocks any 1-byte tamper)
     3. All four human Pre-Flight checklist boxes are confirmed
@@ -473,8 +597,40 @@ def verify_print_execution(
         reasons.append("Ticket does not have Tier 1 geometry QA approval")
     if not staged_ticket.tier2_slice_ok:
         reasons.append("Ticket does not have Tier 2 slicer QA approval")
-    if staged_ticket.tier3_review_verdict is ReviewVerdict.FAIL:
-        reasons.append("Ticket has Tier 3 critic review verdict FAIL; cannot execute print")
+    if staged_ticket.tier3_review_verdict is not ReviewVerdict.PASS:
+        if staged_ticket.tier3_review_verdict is ReviewVerdict.FAIL:
+            reasons.append(
+                "Ticket has Tier 3 critic review verdict FAIL; cannot execute print "
+                "(FAIL verdicts cannot be waived)"
+            )
+        elif tier3_waiver is not None:
+            waiver_errors = _validate_tier3_waiver(
+                staged_ticket, tier3_waiver, project_tier=project_tier
+            )
+            if waiver_errors:
+                reasons.extend(waiver_errors)
+            else:
+                verdict_label = (
+                    staged_ticket.tier3_review_verdict.value
+                    if staged_ticket.tier3_review_verdict is not None
+                    else "None"
+                )
+                warnings.append(
+                    f"Tier 3 critic review ({verdict_label}) waived for T1_express by "
+                    f"{tier3_waiver.waived_by} via app_waive_tier3_review: "
+                    f"{tier3_waiver.reason.strip()}"
+                )
+        else:
+            verdict_label = (
+                staged_ticket.tier3_review_verdict.value
+                if staged_ticket.tier3_review_verdict is not None
+                else "None"
+            )
+            reasons.append(
+                f"Ticket has Tier 3 critic review verdict {verdict_label}; "
+                "ReviewVerdict.PASS is strictly required before executing print "
+                "(or an explicit UI-authenticated T1_express waiver via app_waive_tier3_review)"
+            )
 
     # 1. Cryptographic SHA-256 binding against non-empty plate.gcode.3mf bytes
     if plate_bytes is not None:
@@ -554,24 +710,117 @@ def verify_print_execution(
     actual_plate = _normalize_plate_type(telemetry.plate_type)
     expected_plate = _normalize_plate_type(staged_ticket.expected_plate_type)
     if not actual_plate:
-        reasons.append(
-            f"Printer telemetry did not report installed plate_type (expected {expected_plate!r})"
+        warnings.append(
+            "Printer telemetry did not report installed plate_type (common in IDLE before "
+            f"marker scan; expected {expected_plate or staged_ticket.expected_plate_type!r}) — "
+            "relying on human Pre-Flight plate confirmation."
         )
-    elif actual_plate != expected_plate:
+        if checklist_ack.plate_clean_and_correct is not True:
+            reasons.append(
+                "Build plate unreported in telemetry and human confirmation "
+                "(plate_clean_and_correct=True) is missing"
+            )
+    elif expected_plate and actual_plate != expected_plate:
         reasons.append(
             f"Build plate mismatch: printer reports {telemetry.plate_type!r} ({actual_plate}) "
             f"but plate expects {staged_ticket.expected_plate_type!r} ({expected_plate})"
         )
 
-    # 5. Required AMS slots presence check (fail-closed even if ams_trays is empty)
+    # 5. Required AMS slots presence check (multi-AMS 1..16 + external vt_tray 254; fail-closed)
+    if VT_TRAY_SLOT in staged_ticket.filament_slots and any(
+        1 <= s <= MAX_AMS_SLOT for s in staged_ticket.filament_slots
+    ):
+        reasons.append(
+            "HARD BLOCK: Cannot mix external spool (vt_tray slot 254) with slicer AMS slots "
+            "(1..16) in one print job"
+        )
     if staged_ticket.required_ams_slots:
-        ams0_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == 0]
-        scoped_trays = ams0_trays if ams0_trays else list(telemetry.ams_trays)
-        tray_by_slot = {tray.slot: tray for tray in scoped_trays}
+        if VT_TRAY_SLOT in staged_ticket.required_ams_slots and any(
+            1 <= s <= MAX_AMS_SLOT for s in staged_ticket.required_ams_slots
+        ):
+            reasons.append(
+                "HARD BLOCK: Cannot mix external spool (vt_tray slot 254) with AMS slots (1..16) "
+                "in one print job"
+            )
+        is_multi_ams_ticket = any(
+            5 <= s <= MAX_AMS_SLOT for s in staged_ticket.required_ams_slots
+        )
+        preferred_ams_id = (
+            0
+            if is_multi_ams_ticket
+            else (telemetry.primary_ams_id if telemetry.primary_ams_id is not None else 0)
+        )
+        preferred_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == preferred_ams_id]
+        scoped_trays = (
+            preferred_trays
+            if (preferred_trays or is_multi_ams_ticket)
+            else list(telemetry.ams_trays)
+        )
+        local_tray_by_slot = {tray.slot: tray for tray in scoped_trays}
         for req_slot in staged_ticket.required_ams_slots:
-            tray = tray_by_slot.get(req_slot)
-            if tray is None or not tray.present:
-                reasons.append(f"Required AMS slot {req_slot} is empty or not reported")
+            if not is_valid_ams_slot(req_slot):
+                reasons.append(
+                    f"Invalid required AMS slot {req_slot} "
+                    f"(expected 1..{MAX_AMS_SLOT} or {VT_TRAY_SLOT} for external vt_tray)"
+                )
+                continue
+            if req_slot == VT_TRAY_SLOT:
+                vt = telemetry.vt_tray
+                if vt is None:
+                    vt = next(
+                        (
+                            t
+                            for t in telemetry.ams_trays
+                            if t.tray_id == VT_TRAY_SLOT or t.slot == VT_TRAY_SLOT
+                        ),
+                        None,
+                    )
+                if vt is None or not vt.present:
+                    reasons.append(
+                        "Required external spool (vt_tray slot 254) is empty or not reported"
+                    )
+                continue
+            if req_slot <= 4:
+                tray = local_tray_by_slot.get(req_slot)
+                if tray is None or not tray.present:
+                    reasons.append(f"Required AMS slot {req_slot} is empty or not reported")
+                continue
+
+            target_ams_id = (req_slot - 1) // 4
+            target_tray_id = (req_slot - 1) % 4
+            target_local_slot = target_tray_id + 1
+            matched = next(
+                (
+                    t
+                    for t in telemetry.ams_trays
+                    if 0 <= t.ams_id <= 3
+                    and t.ams_id == target_ams_id
+                    and (
+                        t.slot == req_slot
+                        or t.slot == target_local_slot
+                        or t.tray_id == target_tray_id
+                    )
+                ),
+                None,
+            )
+            if matched is None or not matched.present:
+                reasons.append(
+                    f"Required AMS slot {req_slot} (AMS {target_ams_id} slot {target_local_slot}) "
+                    "is empty or not reported"
+                )
+    elif VT_TRAY_SLOT in staged_ticket.filament_slots:
+        vt = telemetry.vt_tray
+        if vt is None:
+            vt = next(
+                (
+                    t
+                    for t in telemetry.ams_trays
+                    if t.tray_id == VT_TRAY_SLOT or t.slot == VT_TRAY_SLOT
+                ),
+                None,
+            )
+        if vt is None or not vt.present:
+            reasons.append("Required external spool (vt_tray slot 254) is empty or not reported")
 
     # 6. Non-blocking operational advisories / warnings
     if telemetry.nozzle_temp_c > max_safe_nozzle_temp_c:
@@ -594,7 +843,8 @@ def verify_print_execution(
                 f"AMS humidity is {telemetry.ams_humidity_pct}% RH (> 40%): consider a 45 °C "
                 "maintenance dry cycle."
             )
-    if _contains_petg_cf(staged_ticket.material_ids) and actual_plate == "smooth_pei":
+    effective_plate = actual_plate or expected_plate
+    if _contains_petg_cf(staged_ticket.material_ids) and effective_plate == "smooth_pei":
         warnings.append("Smooth PEI with PETG-CF requires glue-stick release agent.")
 
     return SafetyGateResult(
@@ -613,7 +863,8 @@ def validate_ams_drying(
     printer_state: PrinterRunState | str,
     rotate_tray: bool = False,
     *,
-    ams_id: int = 0,
+    ams_id: int | None = None,
+    primary_ams_id: int | None = None,
     profile: CalibrationProfile | None = None,
     repo_root: Path | None = None,
 ) -> SafetyGateResult:
@@ -642,10 +893,17 @@ def validate_ams_drying(
     reasons: list[str] = []
     warnings: list[str] = []
 
-    ams_id_valid = isinstance(ams_id, int) and not isinstance(ams_id, bool) and ams_id >= 0
+    resolved_ams_id: Any = (
+        ams_id if ams_id is not None else (primary_ams_id if primary_ams_id is not None else 0)
+    )
+    ams_id_valid = (
+        isinstance(resolved_ams_id, int)
+        and not isinstance(resolved_ams_id, bool)
+        and resolved_ams_id >= 0
+    )
     if not ams_id_valid:
         reasons.append(
-            f"HARD BLOCK: Invalid ams_id {ams_id!r}; expected non-negative integer >= 0"
+            f"HARD BLOCK: Invalid ams_id {resolved_ams_id!r}; expected non-negative integer >= 0"
         )
 
     temp_finite = (
@@ -675,7 +933,7 @@ def validate_ams_drying(
         state = PrinterRunState.UNKNOWN
         reasons.append(f"HARD BLOCK: Unrecognized printer state {printer_state!r} (fail-closed)")
 
-    scoped_trays = [t for t in trays if t.ams_id == ams_id] if ams_id_valid else []
+    scoped_trays = [t for t in trays if t.ams_id == resolved_ams_id] if ams_id_valid else []
     reported_ams_ids = sorted({t.ams_id for t in trays})
 
     # 1. Shared-chamber PLA/TPU/PVA/BVOH/unknown spool-melt interlock (> 48 °C)
@@ -688,9 +946,9 @@ def validate_ams_drying(
             )
         elif ams_id_valid and not scoped_trays:
             reasons.append(
-                f"HARD BLOCK: No tray telemetry reported for target AMS unit {ams_id} "
+                f"HARD BLOCK: No tray telemetry reported for target AMS unit {resolved_ams_id} "
                 f"(reported AMS units: {reported_ams_ids}); refusing > {pla_max_temp_c:g} °C "
-                f"drying without verified slot state for AMS {ams_id}."
+                f"drying without verified slot state for AMS {resolved_ams_id}."
             )
         for tray in scoped_trays:
             if tray.is_low_temp_meltable():
@@ -715,7 +973,7 @@ def validate_ams_drying(
             )
     elif trays and ams_id_valid and not scoped_trays:
         warnings.append(
-            f"No tray telemetry reported for AMS unit {ams_id} "
+            f"No tray telemetry reported for AMS unit {resolved_ams_id} "
             f"(reported AMS units: {reported_ams_ids})."
         )
 
@@ -763,7 +1021,8 @@ def stage_ams_dry(
     temp_c: float,
     duration_h: float,
     *,
-    ams_id: int = 0,
+    ams_id: int | None = None,
+    telemetry: PrinterTelemetrySnapshot | None = None,
     project_id: str | None = None,
     rotate_tray: bool = False,
     has_external_24v_adapter: bool | None = None,
@@ -784,8 +1043,21 @@ def stage_ams_dry(
         or not math.isfinite(duration_h)
     ):
         raise ValueError(f"Drying duration must be a finite number; got {duration_h!r}")
-    if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
-        raise ValueError(f"ams_id must be a non-negative integer; got {ams_id!r}")
+    resolved_ams_id = (
+        ams_id
+        if ams_id is not None
+        else (
+            telemetry.primary_ams_id
+            if (telemetry is not None and telemetry.primary_ams_id is not None)
+            else 0
+        )
+    )
+    if (
+        isinstance(resolved_ams_id, bool)
+        or not isinstance(resolved_ams_id, int)
+        or resolved_ams_id < 0
+    ):
+        raise ValueError(f"ams_id must be a non-negative integer; got {resolved_ams_id!r}")
 
     cal = profile if profile is not None else load_calibration_profile(repo_root=repo_root)
     pla_max_temp_c = min(cal.ams_pla_max_dry_temp_c, AMS_PLA_DRYING_MAX_TEMP_C)
@@ -809,7 +1081,7 @@ def stage_ams_dry(
 
     return StagedAmsDryTicket(
         ticket_id=ticket_id or f"dry-{int(temp_c)}c-{int(duration_h)}h",
-        ams_id=ams_id,
+        ams_id=resolved_ams_id,
         project_id=project_id,
         target_material=target_material,
         temp_c=temp_c,
@@ -955,7 +1227,6 @@ def verify_pause_print(
     reason: str = "",
     evidence_frames: Sequence[str | Path] | None = None,
     evidence_kind: str | None = None,
-    human_requested: bool = False,
     allowed_root: Path | None = None,
     watchdog_status: PrintMonitorStatus | None = None,
 ) -> tuple[SafetyGateResult, str | None, list[str]]:
@@ -963,7 +1234,8 @@ def verify_pause_print(
 
     Rules:
     - Printer MUST be ``online`` and ``state == RUNNING``.
-    - ``human_requested=True`` is allowed while ``RUNNING``.
+    - Manual human pauses are enforced exclusively via ``verify_app_pause_print`` /
+      ``app_pause_print`` (UI session token or macOS Touch ID).
     - ``evidence_kind="hms_critical"`` / ``"thermal"`` MUST match live telemetry (anti-spoof).
     - Visual / unspecified autonomous pauses REQUIRE ``>= 2`` distinct readable image files on
       disk with unique SHA-256 digests (0 or 1 frame rejected with
@@ -987,9 +1259,6 @@ def verify_pause_print(
             "printer_not_running",
             [],
         )
-
-    if human_requested is True:
-        return SafetyGateResult(allowed=True), None, []
 
     kind = (evidence_kind or "").strip().lower()
     if kind in {"hms_critical", "hms"}:
@@ -1068,7 +1337,7 @@ def verify_pause_print(
             unique_digests,
         )
 
-    # Unspecified autonomous pause (no frames, no explicit kind, human_requested=False)
+    # Unspecified autonomous pause (no frames, no explicit kind)
     if _has_live_hms_critical(telemetry) or _has_live_thermal_anomaly(telemetry, watchdog_status):
         return SafetyGateResult(allowed=True), None, []
 
@@ -1077,12 +1346,31 @@ def verify_pause_print(
             allowed=False,
             reasons=[
                 "FAIL-CLOSED: Autonomous pause_print requires >= 2 distinct visual evidence "
-                "frames, a verified live critical HMS/thermal fault, or human_requested=True."
+                "frames or a verified live critical HMS/thermal fault (use app_pause_print "
+                "for manual UI pause)."
             ],
         ),
         "insufficient_visual_evidence",
         [],
     )
+
+
+def verify_app_pause_print(
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    reason: str = "",
+) -> SafetyGateResult:
+    """Fail-closed human-only gate for ``app_pause_print`` (UI / Touch ID manual pause)."""
+    _ = reason
+    reasons: list[str] = []
+    if not telemetry.online:
+        reasons.append("Printer is offline; cannot pause print.")
+    if telemetry.state not in {PrinterRunState.RUNNING, PrinterRunState.PREPARE}:
+        reasons.append(
+            f"Printer state is {telemetry.state.value}; "
+            "app_pause_print requires RUNNING or PREPARE."
+        )
+    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons)
 
 
 def verify_resume_print(
@@ -1239,10 +1527,12 @@ def verify_skip_objects(
 
 __all__ = [
     "PrintGuardError",
+    "Tier3ReviewWaiver",
     "build_air_quality_advisory",
     "stage_ams_dry",
     "stage_print_job",
     "validate_ams_drying",
+    "verify_app_pause_print",
     "verify_pause_print",
     "verify_print_execution",
     "verify_resume_print",

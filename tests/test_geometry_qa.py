@@ -283,8 +283,9 @@ def test_p2s_build_volume_and_cutter_exclusion_zone(tmp_path: Path) -> None:
     assert qa_wide.intersects_cutter_zone is False
     assert any(f.code == "EXCEEDS_SAFE_AMS_ENVELOPE" for f in qa_wide.findings)
 
-    # 5C: Explicitly placed inside front-left 18x28 mm cutter exclusion zone (x=4..16, y=4..20)
-    cutter_hit = bd.Pos(10.0, 12.0, 0.0) * bd.Box(
+    # 5C: Explicitly placed inside canonical front-left 18x28 mm cutter exclusion zone
+    #     ([-128, -110] x [-128, -100] mm -> x=-124..-112, y=-124..-108)
+    cutter_hit = bd.Pos(-118.0, -116.0, 0.0) * bd.Box(
         12.0, 16.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
     )
     stl_cut = _export_stl(cutter_hit, tmp_path / "cutter_zone.stl")
@@ -460,10 +461,10 @@ def test_mesh_repair_cascade_and_fast_footprint_png(tmp_path: Path) -> None:
 
 def test_open_non_watertight_shell_and_multisolid_stl_without_networkx(tmp_path: Path) -> None:
     """Blocker 1: Open shell fails cleanly (no networkx crash), pinhole fills, STL solid_count=2."""
-    # 1A: Open box shell missing entire top face (2 triangles -> 4-edge open boundary)
+    # 1A: Open box missing top & +X faces (non-planar boundary unfillable even with networkx)
     box_tm = trimesh.creation.box(extents=(20.0, 20.0, 10.0))
     box_tm.apply_translation([0.0, 0.0, 5.0])
-    keep_mask = box_tm.face_normals[:, 2] < 0.9
+    keep_mask = (box_tm.face_normals[:, 2] < 0.9) & (box_tm.face_normals[:, 0] < 0.9)
     open_shell = trimesh.Trimesh(
         vertices=box_tm.vertices, faces=box_tm.faces[keep_mask], process=False
     )
@@ -700,3 +701,368 @@ def test_geometry_checks_pure_helper_unit_paths(tmp_path: Path) -> None:
     b_span2, cant2 = measure_bridges_and_cantilevers(stem, arm, 0.4, 45.0)
     assert b_span2 == pytest.approx(0.0)
     assert cant2 > 15.0
+
+
+def test_tall_part_over_200mm_never_skips_bridge_check_and_prioritizes_ceilings(
+    tmp_path: Path,
+) -> None:
+    """P1-C regression: >200 mm tall part maintains eff_step <= 1.0 mm and detects high bridge."""
+    from harness.validators.geometry_checks import build_slice_heights
+
+    # 220 mm tall dual-pillar frame with a 30 mm unsupported bridge roof at Z = 185..190 mm
+    with bd.BuildPart() as bp_tall:
+        with bd.Locations((-19.0, 0.0, 0.0)):
+            bd.Box(8.0, 24.0, 220.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((19.0, 0.0, 0.0)):
+            bd.Box(8.0, 24.0, 220.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 185.0)):
+            bd.Box(46.0, 24.0, 5.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        # Wide base tying both pillars together on the bed
+        bd.Box(54.0, 32.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    tall_stl = _export_stl(bp_tall.part, tmp_path / "tall_220_bridge.stl")
+    tm = trimesh.load(str(tall_stl), force="mesh")
+    assert isinstance(tm, trimesh.Trimesh)
+
+    heights = build_slice_heights(tm, 0.0, 220.0, slice_step_mm=0.4)
+    diffs = np.diff(np.asarray(heights, dtype=np.float64))
+    assert float(diffs.max()) <= 1.05
+    # Downward ceiling at Z=185.0 must be straddled tightly (184.92 & 185.08)
+    assert any(abs(z - 184.92) < 0.05 for z in heights)
+    assert any(abs(z - 185.08) < 0.05 for z in heights)
+
+    qa_tall = run_geometry_qa(tall_stl, material="pla_basic", render_footprint=False)
+    assert qa_tall.max_bridge_span_mm == pytest.approx(30.0, abs=2.5)
+    assert any(f.code == "BRIDGE_SPAN_WARN" for f in qa_tall.findings)
+
+    # Even with coarse caller slice_step_mm=2.5, max_bridge_dz = max(2.0, 1.5*eff_step) catches it
+    qa_coarse = run_geometry_qa(
+        tall_stl, material="pla_basic", slice_step_mm=2.5, render_footprint=False
+    )
+    assert qa_coarse.max_bridge_span_mm == pytest.approx(30.0, abs=2.5)
+
+    # Downward ceilings (nz < -0.98) take priority over >100 upward ridges (cap raised 40 -> 120)
+    up_boxes = [
+        trimesh.creation.box(
+            extents=(10.0, 10.0, 0.5),
+            transform=trimesh.transformations.translation_matrix([0, 0, i * 2.0 + 0.25]),
+        )
+        for i in range(65)
+    ]
+    ceiling_slab = trimesh.creation.box(
+        extents=(40.0, 40.0, 2.0),
+        transform=trimesh.transformations.translation_matrix([0, 0, 191.0]),  # bottom at Z=190
+    )
+    stacked_mesh = trimesh.util.concatenate([*up_boxes, ceiling_slab])
+    assert isinstance(stacked_mesh, trimesh.Trimesh)
+    pri_heights = build_slice_heights(stacked_mesh, 0.0, 210.0, slice_step_mm=0.4)
+    assert any(abs(z - 189.92) < 0.05 for z in pri_heights)
+    assert any(abs(z - 190.08) < 0.05 for z in pri_heights)
+
+
+def test_estimate_min_wall_no_slice_truncation_and_deduplication(tmp_path: Path) -> None:
+    """P1-C regression: estimate_min_wall_mm never truncates at [:4] and finds thinnest slice."""
+    from shapely.geometry import box as shapely_box
+
+    from harness.validators.geometry_checks import estimate_min_wall_mm
+
+    # 1. Thinnest warn wall (0.52 mm) placed at index 10 (well past old [:4] truncation!)
+    warn_thick = shapely_box(0.0, 0.0, 0.78, 20.0)
+    warn_thin = shapely_box(0.0, 0.0, 0.52, 20.0)
+    warn_list = [warn_thick] * 10 + [warn_thin]
+    slices = [(float(i + 1), g) for i, g in enumerate(warn_list)]
+    est = estimate_min_wall_mm(slices, warn_geoms=warn_list)
+    assert est is not None
+    assert est == pytest.approx(0.52, abs=0.04)
+
+    # 2. All slices > target_mm (1.2 mm): 30 identical 20 mm slabs + 1 thin 1.5 mm rib
+    thick_slab = shapely_box(0.0, 0.0, 20.0, 20.0)
+    thin_rib_gt_target = shapely_box(0.0, 0.0, 1.50, 20.0)
+    gt_slices = [(float(i + 1), thick_slab) for i in range(30)] + [(31.0, thin_rib_gt_target)]
+    est_gt = estimate_min_wall_mm(gt_slices, target_mm=1.2)
+    assert est_gt is not None
+    assert est_gt == pytest.approx(1.50, abs=0.06)
+
+    # 3. End-to-end 3D part: tall 0.78 mm wall topped by a shorter 0.54 mm wall segment
+    with bd.BuildPart() as bp_stepped_wall:
+        bd.Box(25.0, 25.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Box(0.78, 12.0, 5.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 9.0)):
+            bd.Box(0.54, 12.0, 1.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    qa_stepped = run_geometry_qa(
+        _export_stl(bp_stepped_wall.part, tmp_path / "stepped_warn_wall.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_stepped.walls is not None
+    assert qa_stepped.walls.min_detected_mm is not None
+    assert qa_stepped.walls.min_detected_mm == pytest.approx(0.54, abs=0.06)
+
+
+def test_p2s_purge_and_wrapping_exclude_zones_qa_and_sheet4(tmp_path: Path) -> None:
+    """P1-C: Front purge strip and rear-right wrapping zone emit WARN & render on Sheet 4."""
+    from harness.render.panels import render_bed_footprint_panel
+
+    # 1. Part placed inside front purge strip: centered Y in [-126, -118] (bed Y in [2, 10])
+    purge_hit = bd.Pos(0.0, -122.0, 0.0) * bd.Box(
+        30.0, 8.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_purge = run_geometry_qa(
+        _export_stl(purge_hit, tmp_path / "purge_hit.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    purge_findings = [f for f in qa_purge.findings if f.code == "PURGE_EXCLUSION_ZONE"]
+    assert len(purge_findings) == 1
+    assert purge_findings[0].severity is Severity.WARN
+    assert "+Y" in purge_findings[0].suggestion or "+10.0" in purge_findings[0].suggestion
+
+    # 2. Part placed in rear-right wrapping_exclude_area:
+    #    bed X in [153, 216], Y in [235, 256] -> centered X in [25, 88], Y in [107, 128]
+    wrap_hit = bd.Pos(56.0, 117.0, 0.0) * bd.Box(
+        30.0, 14.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_wrap = run_geometry_qa(
+        _export_stl(wrap_hit, tmp_path / "wrap_hit.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    wrap_findings = [f for f in qa_wrap.findings if f.code == "WRAPPING_EXCLUSION_ZONE"]
+    assert len(wrap_findings) == 1
+    assert wrap_findings[0].severity is Severity.WARN
+    assert "Shift placement" in wrap_findings[0].suggestion
+
+    # 3. Rear-left mirrored position (X=-56, Y=+117) does NOT hit wrapping or purge zones
+    rear_left = bd.Pos(-56.0, 117.0, 0.0) * bd.Box(
+        30.0, 14.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_rl = run_geometry_qa(
+        _export_stl(rear_left, tmp_path / "rear_left.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert not any(
+        f.code in {"PURGE_EXCLUSION_ZONE", "WRAPPING_EXCLUSION_ZONE"} for f in qa_rl.findings
+    )
+
+    # 4. Sheet 4 footprint panel & map visibly render both amber purge and violet wrapping zones
+    clean_box = bd.Box(30.0, 30.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    clean_stl = _export_stl(clean_box, tmp_path / "sheet4_zones.stl")
+    fp_png = tmp_path / "sheet4_footprint.png"
+    qa_clean = run_geometry_qa(
+        clean_stl, material="pla_basic", render_footprint=True, footprint_out_path=fp_png
+    )
+    tm_clean = trimesh.load(str(clean_stl), force="mesh")
+    assert isinstance(tm_clean, trimesh.Trimesh)
+
+    panel_img = render_bed_footprint_panel(tm_clean, None, qa_clean, width=760, height=420)
+    panel_arr = np.asarray(panel_img.convert("RGB"), dtype=np.int16)
+    # Amber purge pixels (warm yellow-orange: R > 90, G > 55, B < 35)
+    amber_px = int(
+        ((panel_arr[:, :, 0] > 90) & (panel_arr[:, :, 1] > 55) & (panel_arr[:, :, 2] < 35)).sum()
+    )
+    # Violet wrapping pixels (R in [65..220], G < 150, B > 100 and B > G + 25)
+    violet_px = int(
+        (
+            (panel_arr[:, :, 0] > 65)
+            & (panel_arr[:, :, 2] > 100)
+            & (panel_arr[:, :, 2] > panel_arr[:, :, 1] + 25)
+        ).sum()
+    )
+    assert amber_px > 500, f"Expected visible amber front purge strip on Sheet 4, got {amber_px} px"
+    assert violet_px > 300, f"Expected visible violet wrapping zone on Sheet 4, got {violet_px} px"
+
+    fp_arr = np.asarray(Image.open(fp_png).convert("RGB"), dtype=np.int16)
+    fp_amber = int(((fp_arr[:, :, 0] > 90) & (fp_arr[:, :, 1] > 55) & (fp_arr[:, :, 2] < 45)).sum())
+    fp_violet = int(
+        (
+            (fp_arr[:, :, 0] > 60)
+            & (fp_arr[:, :, 2] > 100)
+            & (fp_arr[:, :, 2] > fp_arr[:, :, 1] + 25)
+        ).sum()
+    )
+    assert fp_amber > 1000
+    assert fp_violet > 500
+
+
+def test_compute_lever_play_clearance_stackup_and_wobble_advisory() -> None:
+    """P2-B: compute_lever_play solves exact pin-bore tilt, stackup, and wobble warning."""
+    from harness.cad_lib.joints import compute_lever_play
+    from harness.cad_lib.profiles import load_calibration_profile
+    from harness.contracts import FitClass
+
+    cal = load_calibration_profile()
+
+    # 1. Calibrated PLA Basic sliding fit (0.28 mm/side, 0.56 mm diametral) on short hub -> warns
+    short_hub = compute_lever_play(
+        pin_diameter_mm=6.0,
+        engagement_length_mm=8.0,
+        lever_length_mm=80.0,
+        material="pla_basic",
+        fit=FitClass.SLIDING,
+        max_tip_wobble_mm=2.0,
+        profile=cal,
+    )
+    assert short_hub.material_id == "pla_basic"
+    assert short_hub.bore_diameter_mm == pytest.approx(6.56, abs=1e-4)
+    assert short_hub.radial_clearance_mm == pytest.approx(0.28, abs=1e-4)
+    assert short_hub.diametral_clearance_mm == pytest.approx(0.56, abs=1e-4)
+    assert short_hub.axial_clearance_mm == pytest.approx(0.28, abs=1e-4)
+    # Exact pin-bore contact invariant: D * cos(theta) - h * sin(theta) == d
+    theta = math.radians(short_hub.half_angle_deg)
+    assert short_hub.bore_diameter_mm * math.cos(
+        theta
+    ) - short_hub.engagement_length_mm * math.sin(theta) == pytest.approx(6.0, abs=1e-3)
+    assert short_hub.angular_play_deg == pytest.approx(2.0 * short_hub.half_angle_deg, abs=1e-3)
+    assert short_hub.tip_wobble_mm > 10.0
+    assert short_hub.within_tolerance is False
+    assert len(short_hub.warnings) == 1
+    assert "engagement_length_mm" in short_hub.warnings[0]
+
+    # 2. Tighter snug fit + deeper engagement + shorter lever stays cleanly within tolerance
+    deep_hub = compute_lever_play(
+        pin_diameter_mm=6.0,
+        engagement_length_mm=24.0,
+        lever_length_mm=30.0,
+        material="pla_basic",
+        fit=FitClass.SNUG,
+        axial_clearance_mm=0.15,
+        max_tip_wobble_mm=1.5,
+        profile=cal,
+    )
+    assert deep_hub.within_tolerance is True
+    assert deep_hub.warnings == []
+    assert deep_hub.tip_wobble_mm < 1.5
+
+    # 3. PETG-CF calibrated sliding clearance (0.30 mm) + manufacturing tolerance stackup
+    petg_res = compute_lever_play(
+        pin_diameter_mm=5.0,
+        engagement_length_mm=12.0,
+        lever_length_mm=50.0,
+        material="petg_cf",
+        fit="sliding",
+        manufacturing_tolerance_mm=0.05,
+        profile=cal,
+    )
+    assert petg_res.bore_diameter_mm == pytest.approx(5.60, abs=1e-4)
+    assert petg_res.radial_clearance_mm == pytest.approx(0.35, abs=1e-4)
+    assert petg_res.axial_clearance_mm == pytest.approx(0.35, abs=1e-4)
+
+    # 4. Zero clearance (bore == pin, axial == 0) yields exact 0.0 angular play and tip wobble
+    zero_play = compute_lever_play(
+        pin_diameter_mm=6.0,
+        bore_diameter_mm=6.0,
+        engagement_length_mm=10.0,
+        lever_length_mm=50.0,
+        axial_clearance_mm=0.0,
+        profile=cal,
+    )
+    assert zero_play.angular_play_deg == pytest.approx(0.0)
+    assert zero_play.tip_wobble_mm == pytest.approx(0.0)
+    assert zero_play.within_tolerance is True
+
+    # 5. Interference bore < pin raises ValueError
+    with pytest.raises(ValueError, match="bore_diameter_mm"):
+        compute_lever_play(
+            pin_diameter_mm=6.0,
+            bore_diameter_mm=5.8,
+            engagement_length_mm=10.0,
+            lever_length_mm=40.0,
+        )
+
+
+def test_2d_flex_slot_fusion_risk_detects_narrow_slots_and_ignores_normal_parts(
+    tmp_path: Path,
+) -> None:
+    """P2-B: <0.45 mm flex slots emit NARROW_SLOT_FUSION_RISK while wide slots & brackets pass."""
+    # 1. Plate with a narrow 0.26 mm compliant flex slot -> emits NARROW_SLOT_FUSION_RISK (WARN)
+    with bd.BuildPart() as bp_narrow:
+        bd.Box(30.0, 24.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 4.0, 0.0)):
+            bd.Box(
+                0.26,
+                16.0,
+                8.0,
+                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                mode=bd.Mode.SUBTRACT,
+            )
+    qa_narrow = run_geometry_qa(
+        _export_stl(bp_narrow.part, tmp_path / "narrow_flex_slot.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_narrow.ok is True
+    assert qa_narrow.status == "warn"
+    slot_findings = [f for f in qa_narrow.findings if f.code == "NARROW_SLOT_FUSION_RISK"]
+    assert len(slot_findings) == 1
+    sf = slot_findings[0]
+    assert sf.severity is Severity.WARN
+    assert sf.metric_value is not None and 0.20 <= sf.metric_value <= 0.32
+    assert sf.threshold_value == pytest.approx(0.45, abs=1e-3)
+    assert sf.location_cad_mm is not None
+    assert abs(sf.location_cad_mm[0]) < 0.5
+    assert 0.0 < sf.location_cad_mm[2] < 8.0
+
+    # 2. Same plate with a safe 0.70 mm wide flex slot -> ZERO NARROW_SLOT_FUSION_RISK warnings
+    with bd.BuildPart() as bp_wide:
+        bd.Box(30.0, 24.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 4.0, 0.0)):
+            bd.Box(
+                0.70,
+                16.0,
+                8.0,
+                align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+                mode=bd.Mode.SUBTRACT,
+            )
+    qa_wide = run_geometry_qa(
+        _export_stl(bp_wide.part, tmp_path / "wide_flex_slot.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_wide.ok is True
+    assert qa_wide.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_wide.findings)
+
+    # 3. Sharp 90-deg L-bracket AND concave-filleted L-bracket -> ZERO false positives!
+    with bd.BuildPart() as bp_l:
+        with bd.BuildSketch(bd.Plane.XY):
+            with bd.BuildLine():
+                bd.Polyline(
+                    (-15.0, -15.0),
+                    (15.0, -15.0),
+                    (15.0, -5.0),
+                    (-5.0, -5.0),
+                    (-5.0, 15.0),
+                    (-15.0, 15.0),
+                    close=True,
+                )
+            bd.make_face()
+        bd.extrude(amount=10.0)
+    qa_l = run_geometry_qa(
+        _export_stl(bp_l.part, tmp_path / "sharp_l_bracket.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_l.ok is True
+    assert qa_l.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_l.findings)
+
+    # Concave interior fillet (R=2.0 mm) + rounded exterior corners (R=2.0 mm)
+    assert bp_l.part is not None
+    vert_edges = bp_l.part.edges().filter_by(bd.Axis.Z)
+    filleted_l = bd.fillet(vert_edges, radius=2.0)
+    qa_fil_l = run_geometry_qa(
+        _export_stl(filleted_l, tmp_path / "filleted_l_bracket.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_fil_l.ok is True
+    assert qa_fil_l.status == "pass"
+    assert not any(f.code == "NARROW_SLOT_FUSION_RISK" for f in qa_fil_l.findings)
+

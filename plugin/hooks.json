@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "SCRIPT=\"${PLUGIN_ROOT:-$PWD}/hooks/pre_tool_guard.py\"; exec /Users/danildubov/.local/bin/uv --directory /Users/danildubov/Code/3d-harness run --no-sync python \"$SCRIPT\"",
+            "command": "ROOT=\"${PLUGIN_ROOT:-$PWD}\"; REPO=\"${HARNESS_REPO_ROOT:-}\"; if [ -z \"$REPO\" ] && [ -f \"$ROOT/.repo_root\" ]; then REPO=$(cat \"$ROOT/.repo_root\"); fi; if [ -z \"$REPO\" ] && [ -f \"$ROOT/../pyproject.toml\" ]; then REPO=\"$ROOT/..\"; fi; [ -n \"$REPO\" ] || REPO=\"$PWD\"; export HARNESS_REPO_ROOT=\"$REPO\"; UV=$(command -v uv 2>/dev/null || true); for p in \"$HOME/.local/bin/uv\" /opt/homebrew/bin/uv /usr/local/bin/uv; do [ -z \"$UV\" ] && [ -x \"$p\" ] && UV=\"$p\"; done; [ -n \"$UV\" ] || { printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"3d-harness PreToolUse guard failed closed: uv not found\"}'; exit 0; }; exec \"$UV\" --directory \"$REPO\" run --no-sync python \"$ROOT/hooks/pre_tool_guard.py\"",
             "timeout": 10
           }
         ]

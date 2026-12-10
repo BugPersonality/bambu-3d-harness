@@ -53,6 +53,7 @@ from harness.project import (
 from harness.render.render_pack import RENDER_SHEET_NAMES
 from tests.factories import (
     full_checklist_ack_dict,
+    log_valid_pass_review,
     setup_isolated_workspace,
     setup_staged_print_project,
     valid_png_bytes,
@@ -222,12 +223,11 @@ def test_tools_printer_checklist_ack_and_stage_edges(tmp_path: Path) -> None:
             assert res.structuredContent["error"] == "invalid_ams_dry_ticket"
 
         # Phase non-regression from PRINT / DONE on stage_print_job
-        pid, proj_dir, _iter_dir = setup_staged_print_project(repo)
+        pid, proj_dir, iter_dir = setup_staged_print_project(repo)
+        log_valid_pass_review(proj_dir, iter_dir)
         for terminal_phase in (ProjectPhase.PRINT, ProjectPhase.DONE):
             set_project_phase(proj_dir, terminal_phase)
-            st_res = tools_printer.handle_stage_print_job(
-                srv, pid, "v001", require_tier3_pass=False
-            )
+            st_res = tools_printer.handle_stage_print_job(srv, pid, "v001")
             assert not st_res.isError
             assert load_project_state(proj_dir).phase is terminal_phase
 
@@ -238,7 +238,8 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
     repo, srv = _create_server(tmp_path)
     with srv:
         pid, proj_dir, iter_dir = setup_staged_print_project(repo)
-        st_res = tools_printer.handle_stage_print_job(srv, pid, "v001", require_tier3_pass=False)
+        log_valid_pass_review(proj_dir, iter_dir)
+        st_res = tools_printer.handle_stage_print_job(srv, pid, "v001")
         assert not st_res.isError
         assert st_res.structuredContent is not None
         print_id = st_res.structuredContent["ticket"]["ticket_id"]
@@ -313,13 +314,11 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
         assert r_dup.structuredContent["started"] is False
         assert iter_dir.is_dir()
 
-        # pause_print catches adapter RuntimeError cleanly
+        # app_pause_print catches adapter RuntimeError cleanly
         monkeypatch.setattr(
             srv.adapter, "pause_print", lambda: (_ for _ in ()).throw(RuntimeError("MQTT down"))
         )
-        r_pause_err = tools_printer.handle_pause_print(
-            srv, project_id=pid, human_requested=True
-        )
+        r_pause_err = tools_printer.handle_app_pause_print(srv, project_id=pid)
         assert r_pause_err.isError and r_pause_err.structuredContent is not None
         assert r_pause_err.structuredContent["error"] == "printer_adapter_error"
 

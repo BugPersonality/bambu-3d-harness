@@ -107,7 +107,8 @@ def test_render_pack_on_m1_calibration_coupon_and_review_guard_integration(tmp_p
         verdict=ReviewVerdict.PASS,
         summary="Calibration coupon passed all 4 diagnostic sheets and Tier 1 QA.",
         blind_read_description=(
-            "Rounded 78x46 mm calibration plate with 8 holes, 3 ribs, and 6 mm gauge pin."
+            "Rounded 78x46 mm calibration plate resting flat on the build bed with 8 circular "
+            "clearance holes, 3 stiffening ribs, and a 6 mm gauge pin."
         ),
         vqa_checks=[
             VqaCheckItem(

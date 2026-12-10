@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -16,6 +20,7 @@ from harness.adapter_sync import (
     render_plugin_mcp_config,
     sync_adapters,
 )
+from tests.factories import REPO_ROOT
 
 
 def _write_minimal_canonical_repo(root: Path) -> None:
@@ -245,7 +250,24 @@ def test_render_agents_and_codex_toml_quotes_non_bare_env_keys() -> None:
         },
     }
     plugin_json = json.loads(render_plugin_mcp_config(mcp_spec))
-    assert "harness" in plugin_json["mcpServers"]
+    srv = plugin_json["mcpServers"]["harness"]
+    assert srv["command"] == "/bin/sh"
+    assert "${PLUGIN_ROOT}" in srv["args"]
+    assert srv["args"][-2:] == ["run", "harness-mcp"]
+    assert srv["env"] == mcp_spec["env"]
+
+    # Non-uv custom command passes through directly
+    custom_spec = {"command": "/usr/bin/custom-mcp", "args": ["--stdio"], "env": {}}
+    custom_plugin = json.loads(render_plugin_mcp_config(custom_spec))
+    assert custom_plugin["mcpServers"]["harness"] == custom_spec
+
+    # Empty env omits [mcp_servers."3d-harness".env] table cleanly
+    empty_env_toml = render_codex_config_toml(
+        {"command": "uv", "args": ["run", "harness-mcp"], "env": {}}, [role_ro]
+    )
+    assert '[mcp_servers."3d-harness".env]' not in empty_env_toml
+    parsed_empty = tomllib.loads(empty_env_toml)
+    assert parsed_empty["mcp_servers"]["3d-harness"]["command"] == "uv"
 
     toml_text = render_codex_config_toml(mcp_spec, [role_ro, role_rw])
     parsed = tomllib.loads(toml_text)
@@ -287,3 +309,109 @@ def test_sync_adapters_writes_prunes_empty_dirs_and_reports_missing_sources(tmp_
     assert pruned.ok is True
     assert not stale_file.exists()
     assert not (repo / "plugin" / "skills" / "obsolete-skill").exists()
+
+
+def test_repo_cross_client_configs_are_portable_and_launch_under_minimal_path(
+    tmp_path: Path,
+) -> None:
+    """Tracked client configs contain zero personal paths and run with minimal GUI PATH."""
+    personal_path_re = re.compile(r"(?:/Users/|/home/|C:\\Users\\)[A-Za-z0-9._-]+")
+    for rel in (
+        ".mcp.json",
+        ".codex/config.toml",
+        "plugin/mcp_config.json",
+        "plugin/hooks.json",
+        "plugin/README.md",
+    ):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert personal_path_re.search(text) is None, f"Hardcoded personal path in {rel}"
+
+    # Simulate an installed Antigravity plugin dir outside the repo with a stripped launchd PATH
+    installed = tmp_path / "installed-plugin"
+    (installed / "hooks").mkdir(parents=True)
+    shutil.copy2(
+        REPO_ROOT / "plugin" / "hooks" / "pre_tool_guard.py",
+        installed / "hooks" / "pre_tool_guard.py",
+    )
+    (installed / ".repo_root").write_text(f"{REPO_ROOT}\n", encoding="utf-8")
+
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None
+    standard_uv_paths = (
+        Path.home() / ".local" / "bin" / "uv",
+        Path("/opt/homebrew/bin/uv"),
+        Path("/usr/local/bin/uv"),
+    )
+    minimal_path = (
+        "/usr/bin:/bin:/usr/sbin:/sbin"
+        if any(p.is_file() for p in standard_uv_paths)
+        else f"{Path(uv_bin).parent}:/usr/bin:/bin"
+    )
+    minimal_env = {
+        "HOME": str(Path.home()),
+        "PATH": minimal_path,
+        "PLUGIN_ROOT": str(installed),
+    }
+
+    # 1. Portable plugin/mcp_config.json launcher finds uv + repo and runs harness-mcp --help
+    #    both when ${PLUGIN_ROOT} is expanded in args AND when passed unexpanded via env from an
+    #    unrelated working directory (Antigravity GUI/launchd behavior).
+    mcp_cfg = json.loads((REPO_ROOT / "plugin" / "mcp_config.json").read_text(encoding="utf-8"))
+    srv = mcp_cfg["mcpServers"]["harness"]
+    expanded_args = [
+        str(installed) if a == "${PLUGIN_ROOT}" else a for a in srv["args"]
+    ] + ["--help"]
+    proc_mcp = subprocess.run(
+        [srv["command"], *expanded_args],
+        cwd=str(installed),
+        env=minimal_env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_mcp.returncode == 0, proc_mcp.stderr
+    assert "harness-mcp" in proc_mcp.stdout or "usage:" in proc_mcp.stdout.lower()
+
+    unrelated_cwd = tmp_path / "unrelated-cwd"
+    unrelated_cwd.mkdir()
+    proc_mcp_unexpanded = subprocess.run(
+        [srv["command"], *srv["args"], "--help"],
+        cwd=str(unrelated_cwd),
+        env=minimal_env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_mcp_unexpanded.returncode == 0, proc_mcp_unexpanded.stderr
+    assert (
+        "harness-mcp" in proc_mcp_unexpanded.stdout
+        or "usage:" in proc_mcp_unexpanded.stdout.lower()
+    )
+
+    # 2. Portable plugin/hooks.json launcher finds uv + repo and denies raw MQTT :8883
+    hooks_cfg = json.loads((REPO_ROOT / "plugin" / "hooks.json").read_text(encoding="utf-8"))
+    hook_cmd = hooks_cfg["3d-harness-safety-guard"]["PreToolUse"][0]["hooks"][0]["command"]
+    payload = {
+        "hookEventName": "PreToolUse",
+        "cwd": str(REPO_ROOT),
+        "toolCall": {
+            "id": "call_portable",
+            "name": "run_command",
+            "args": {"CommandLine": "mosquitto_pub -h 192.168.1.50 -p 8883 -t x -m y"},
+        },
+    }
+    proc_hook = subprocess.run(
+        ["/bin/sh", "-c", hook_cmd],
+        input=json.dumps(payload),
+        cwd=str(installed),
+        env=minimal_env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc_hook.returncode == 0, proc_hook.stderr
+    assert json.loads(proc_hook.stdout)["decision"] == "deny"
+    assert os.environ.get("HARNESS_REPO_ROOT") != str(installed)

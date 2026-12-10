@@ -8,7 +8,9 @@ without paying OpenCASCADE startup overhead.
 from __future__ import annotations
 
 import json
+import math
 import struct
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -65,6 +67,218 @@ def compute_vertex_normals_from_tris(
     if np.any(zero_mask):
         acc[zero_mask] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     return acc
+
+
+def compute_creased_vertices_and_normals(
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    crease_angle_deg: float = 35.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split vertices across sharp dihedral seams (> ``crease_angle_deg``) for crisp shading.
+
+    Returns ``(out_vertices, out_normals, out_triangles)`` in CAD coordinates while
+    preserving exact 0..T-1 triangle ordering. Smooth regions (dihedral <= ``crease_angle_deg``)
+    stay welded with area-weighted smooth normals; sharp edges (e.g. 90-degree CAD faces
+    joining organic TopOpt ribs) split cleanly to eliminate pillow shading.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    t = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    if len(t) == 0:
+        empty_n = compute_vertex_normals_from_tris(v, t)
+        return v.copy(), empty_n, np.empty((0, 3), dtype=np.uint32)
+
+    if crease_angle_deg >= 180.0:
+        return v.copy(), compute_vertex_normals_from_tris(v, t), t.astype(np.uint32)
+
+    v0 = v[t[:, 0]]
+    v1 = v[t[:, 1]]
+    v2 = v[t[:, 2]]
+    fa = np.cross(v1 - v0, v2 - v0)
+    fl = np.linalg.norm(fa, axis=1, keepdims=True)
+    safe_fl = np.where(fl > 1e-12, fl, 1.0)
+    fn = np.where(fl > 1e-12, fa / safe_fl, np.array([0.0, 0.0, 1.0], dtype=np.float64))
+
+    if crease_angle_deg <= 0.0:
+        out_v = v[t.reshape(-1)].copy()
+        out_n = np.repeat(fn, 3, axis=0)
+        out_t = np.arange(len(out_v), dtype=np.uint32).reshape(-1, 3)
+        return out_v, out_n, out_t
+
+    vn = compute_vertex_normals_from_tris(v, t)
+    n_tris = len(t)
+    n_verts = len(v)
+    flat_vid = t.reshape(-1)
+    flat_tid = np.repeat(np.arange(n_tris, dtype=np.int64), 3)
+
+    # Fast path: if every incident face at vertex u lies within crease_angle_deg / 2 of vn[u],
+    # all incident face pairs are within crease_angle_deg by the spherical triangle inequality.
+    corner_dots = np.sum(fn[flat_tid] * vn[flat_vid], axis=1)
+    min_dot_per_vert = np.ones(n_verts, dtype=np.float64)
+    np.minimum.at(min_dot_per_vert, flat_vid, corner_dots)
+
+    cos_half = math.cos(math.radians(crease_angle_deg * 0.5))
+    crease_vert_mask = min_dot_per_vert < (cos_half - 1e-9)
+    if not np.any(crease_vert_mask):
+        return v.copy(), vn, t.astype(np.uint32)
+
+    cos_thr = math.cos(math.radians(crease_angle_deg))
+    crease_corner_indices = np.flatnonzero(crease_vert_mask[flat_vid])
+    crease_corner_vids = flat_vid[crease_corner_indices]
+    order = np.argsort(crease_corner_vids, kind="mergesort")
+    sorted_corners = crease_corner_indices[order]
+    sorted_vids = crease_corner_vids[order]
+    unique_vids, split_starts = np.unique(sorted_vids, return_index=True)
+
+    out_tris_flat = flat_vid.astype(np.uint32, copy=True)
+    out_norms = vn.copy()
+    extra_verts: list[np.ndarray] = []
+    extra_norms: list[np.ndarray] = []
+    next_vid = n_verts
+
+    n_groups = len(unique_vids)
+    for g_idx in range(n_groups):
+        vid = int(unique_vids[g_idx])
+        s = int(split_starts[g_idx])
+        e = int(split_starts[g_idx + 1]) if g_idx + 1 < n_groups else len(sorted_corners)
+        c_slice = sorted_corners[s:e]
+        t_slice = flat_tid[c_slice]
+
+        u_fn = fn[t_slice]
+        u_fa = fa[t_slice]
+        compat = (u_fn @ u_fn.T) >= (cos_thr - 1e-9)
+
+        # Compute per-corner smoothed normal over compatible incident faces and deduplicate
+        assigned_norms: list[np.ndarray] = []
+        assigned_vids: list[int] = []
+
+        for local_i, corner_idx in enumerate(c_slice):
+            acc = np.sum(u_fa[compat[local_i]], axis=0)
+            norm_len = float(np.linalg.norm(acc))
+            cn = acc / norm_len if norm_len > 1e-12 else u_fn[local_i]
+
+            matched_vid: int | None = None
+            for prev_n, prev_vid in zip(assigned_norms, assigned_vids, strict=True):
+                if float(np.dot(cn, prev_n)) >= 0.999999:
+                    matched_vid = prev_vid
+                    break
+
+            if matched_vid is None:
+                if not assigned_vids:
+                    matched_vid = vid
+                    out_norms[vid] = cn
+                else:
+                    matched_vid = next_vid
+                    next_vid += 1
+                    extra_verts.append(v[vid])
+                    extra_norms.append(cn)
+                assigned_norms.append(cn)
+                assigned_vids.append(matched_vid)
+
+            out_tris_flat[int(corner_idx)] = np.uint32(matched_vid)
+
+    if extra_verts:
+        out_verts = np.vstack([v, np.asarray(extra_verts, dtype=np.float64)])
+        out_norms = np.vstack([out_norms, np.asarray(extra_norms, dtype=np.float64)])
+    else:
+        out_verts = v.copy()
+
+    return out_verts, out_norms, out_tris_flat.reshape(-1, 3)
+
+
+def apply_z_band_colors_to_mesh(
+    vertices: np.ndarray,
+    normals: np.ndarray,
+    triangles: np.ndarray,
+    z_band_specs: Sequence[tuple[float, float, tuple[float, float, float, float]]],
+    default_rgba: tuple[float, float, float, float],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Assign crisp per-triangle Z-band RGBA vertex colors, splitting vertices along band seams.
+
+    ``z_band_specs`` is a sequence of ``(z_min_mm, z_max_mm, (r, g, b, a))``.
+    Returns ``(out_vertices, out_normals, out_triangles, out_vertex_colors)``.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    n = np.asarray(normals, dtype=np.float64)
+    t = np.asarray(triangles, dtype=np.uint32).reshape(-1, 3)
+    n_tris = len(t)
+
+    if n_tris == 0 or not z_band_specs:
+        cols = np.tile(np.asarray(default_rgba, dtype=np.float32), (len(v), 1))
+        return v, n, t, cols
+
+    tri_cz = np.mean(v[t, 2], axis=1)
+    tri_color_idx = np.zeros(n_tris, dtype=np.int32)  # 0 == default
+    palette = [np.asarray(default_rgba, dtype=np.float32)]
+    sorted_bands = sorted(enumerate(z_band_specs), key=lambda item: (item[1][0], item[1][1]))
+    max_band_top = max(b[1] for _, b in sorted_bands)
+
+    for idx_pos, (_, (z_lo, z_hi, rgba)) in enumerate(sorted_bands, start=1):
+        palette.append(np.asarray(rgba, dtype=np.float32))
+        if z_hi >= max_band_top - 1e-9:
+            mask = (tri_cz >= z_lo - 1e-6) & (tri_cz <= z_hi + 1e-6)
+        else:
+            mask = (tri_cz >= z_lo - 1e-6) & (tri_cz < z_hi - 1e-6)
+        tri_color_idx[mask] = idx_pos
+
+    unique_used = np.unique(tri_color_idx)
+    if len(unique_used) == 1:
+        cols = np.tile(palette[int(unique_used[0])], (len(v), 1))
+        return v, n, t, cols
+
+    # Un-weld only vertices shared across multiple Z-band color indices
+    flat_vid = t.reshape(-1).astype(np.int64)
+    flat_cidx = np.repeat(tri_color_idx, 3)
+    n_verts = len(v)
+    min_c = np.full(n_verts, np.iinfo(np.int32).max, dtype=np.int32)
+    max_c = np.full(n_verts, -1, dtype=np.int32)
+    np.minimum.at(min_c, flat_vid, flat_cidx)
+    np.maximum.at(max_c, flat_vid, flat_cidx)
+
+    palette_arr = np.vstack(palette)
+    # Default vertex color for non-seam vertices
+    vert_cidx = np.where(max_c >= 0, max_c, 0)
+    out_cols = palette_arr[vert_cidx]
+    seam_mask = (max_c >= 0) & (min_c != max_c)
+    if not np.any(seam_mask):
+        return v, n, t, out_cols
+
+    out_tris_flat = t.reshape(-1).copy()
+    seam_corners = np.flatnonzero(seam_mask[flat_vid])
+    extra_v: list[np.ndarray] = []
+    extra_n: list[np.ndarray] = []
+    extra_c: list[np.ndarray] = []
+    vid_color_map: dict[tuple[int, int], int] = {}
+    first_color_for_vid: dict[int, int] = {}
+    next_vid = n_verts
+
+    for c_pos in seam_corners:
+        vid = int(flat_vid[c_pos])
+        cidx = int(flat_cidx[c_pos])
+        if vid not in first_color_for_vid:
+            first_color_for_vid[vid] = cidx
+            vid_color_map[(vid, cidx)] = vid
+            out_cols[vid] = palette_arr[cidx]
+            continue
+        key = (vid, cidx)
+        mapped = vid_color_map.get(key)
+        if mapped is None:
+            mapped = next_vid
+            next_vid += 1
+            vid_color_map[key] = mapped
+            extra_v.append(v[vid])
+            extra_n.append(n[vid])
+            extra_c.append(palette_arr[cidx])
+        out_tris_flat[int(c_pos)] = np.uint32(mapped)
+
+    if extra_v:
+        out_v = np.vstack([v, np.asarray(extra_v, dtype=np.float64)])
+        out_n = np.vstack([n, np.asarray(extra_n, dtype=np.float64)])
+        out_cols = np.vstack([out_cols, np.asarray(extra_c, dtype=np.float32)])
+    else:
+        out_v = v
+        out_n = n
+
+    return out_v, out_n, out_tris_flat.reshape(-1, 3), out_cols
 
 
 def write_glb_from_cad_arrays(
@@ -380,6 +594,8 @@ __all__ = [
     "CHUNK_TYPE_JSON",
     "GLB_MAGIC",
     "GLB_VERSION",
+    "apply_z_band_colors_to_mesh",
+    "compute_creased_vertices_and_normals",
     "compute_vertex_normals_from_tris",
     "hex_to_rgba_float",
     "normalize_glb",

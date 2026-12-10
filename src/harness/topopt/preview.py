@@ -17,9 +17,9 @@ import functools
 import io
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -27,9 +27,12 @@ from PIL import Image, ImageDraw, ImageFont
 from harness.contracts import CalibrationProfile, Vec3
 from harness.io_atomic import atomic_write_bytes
 from harness.topopt.spec import (
+    PASSIVE_SOLID_WARN_THRESHOLD,
+    BoxRegion,
     CylinderRegion,
     MeshRegion,
     RegionSpec,
+    TopOptMetrics,
     TopOptSpec,
     VoxelGrid,
     estimate_solve_time_s,
@@ -60,6 +63,8 @@ _VOID_FILL: Final[tuple[int, int, int, int]] = (232, 121, 249, 85)
 _VOID_LINE: Final[tuple[int, int, int, int]] = (232, 121, 249, 255)
 _BUILD_BADGE: Final[tuple[int, int, int, int]] = (59, 130, 246, 255)
 _OVERHANG_BADGE: Final[tuple[int, int, int, int]] = (16, 185, 129, 255)
+_WARN_BADGE: Final[tuple[int, int, int, int]] = (217, 119, 6, 255)
+_DANGER_BADGE: Final[tuple[int, int, int, int]] = (220, 38, 38, 255)
 
 _FONT_CANDIDATES: Final[tuple[str, ...]] = (
     "/System/Library/Fonts/SFNSMono.ttf",
@@ -751,21 +756,47 @@ def _draw_iso_and_legend_panel(
     )
     sym_text = f"{sym_axes} ({sym_div}x FEM)" if sym_axes else "OFF"
 
-    spec_lines = [
-        f"Material: {spec.material_id.value} (Ez/Exy={mat_el.ez_over_exy:.2f})",
-        f"Domain:   {lx:.1f} x {ly:.1f} x {lz:.1f} mm",
-        f"Grid:     {grid.nx}x{grid.ny}x{grid.nz} ({grid.active_voxels:,} vox)",
-        f"Aspect:   build/trans = {grid.aspect_ratio_build_over_trans:.4f}",
-        f"Vol Frac: {spec.volume_fraction * 100:.0f}% (rib >= {spec.min_member_size_mm:.1f} mm)",
-        f"Overhang: {oh_text}",
-        f"Perturb:  {pert_text}  | Sym: {sym_text}",
-        "RBM:      6/6 DOF constrained (OK)",
-        f"Solver:   FP64 SA-AMG PCG (~{est_s:.1f} s)",
+    non_void = (
+        grid.active_non_void_voxels if grid.active_non_void_voxels > 0 else grid.active_voxels
+    )
+    tot_vox = grid.total_grid_voxels if grid.total_grid_voxels > 0 else grid.active_voxels
+    void_pct = 100.0 * float(grid.passive_void_voxels) / float(max(1, tot_vox))
+    free_pct = grid.free_design_fraction * 100.0
+    solid_pct = grid.passive_solid_fraction * 100.0
+    high_solid = grid.passive_solid_fraction > PASSIVE_SOLID_WARN_THRESHOLD
+    fit_tag = (
+        f" [fit {grid.auto_fitted_voxel_size_mm:.2f}mm]"
+        if grid.auto_fitted_voxel_size_mm is not None
+        else ""
+    )
+
+    spec_lines: list[tuple[str, tuple[int, int, int, int]]] = [
+        (f"Material: {spec.material_id.value} (Ez/Exy={mat_el.ez_over_exy:.2f})", _TEXT_MUTED),
+        (f"Domain:   {lx:.1f} x {ly:.1f} x {lz:.1f} mm", _TEXT_MUTED),
+        (
+            f"Grid:     {grid.nx}x{grid.ny}x{grid.nz} ({non_void:,} act/{tot_vox:,} tot, "
+            f"{void_pct:.0f}% void){fit_tag}",
+            _TEXT_MUTED,
+        ),
+        (
+            f"Design:   {free_pct:.0f}% free | {solid_pct:.0f}% keep-in"
+            + ("  [WARN >30%!]" if high_solid else "  (OK)"),
+            _PERTURB_COLOR if high_solid else _SUPPORT_LINE,
+        ),
+        (
+            f"Vol Frac: {spec.volume_fraction * 100:.0f}% "
+            f"(rib >= {spec.min_member_size_mm:.1f} mm)",
+            _TEXT_MUTED,
+        ),
+        (f"Overhang: {oh_text} | asp={grid.aspect_ratio_build_over_trans:.3f}", _TEXT_MUTED),
+        (f"Perturb:  {pert_text} | Sym: {sym_text}", _TEXT_MUTED),
+        ("RBM:      6/6 DOF constrained (OK)", _TEXT_MUTED),
+        (f"Solver:   FP64 Active-DOF SA-AMG (~{est_s:.1f} s)", _TEXT_MUTED),
     ]
-    for line in spec_lines:
+    for line, line_color in spec_lines:
         fitted = _fit_text_word_boundary(draw, line, font_spec, col_w)
-        draw.text((rx, ry), fitted, fill=_TEXT_MUTED, font=font_spec)
-        ry += 18
+        draw.text((rx, ry), fitted, fill=line_color, font=font_spec)
+        ry += 17
 
     ry += 5
     draw.line([(rx, ry), (x1 - 14, ry)], fill=_BORDER, width=1)
@@ -845,10 +876,17 @@ def render_bc_preview(
         if spec.overhang_filter
         else "OVERHANG: OFF"
     )
+    high_solid = grid.passive_solid_fraction > PASSIVE_SOLID_WARN_THRESHOLD
+    free_badge_text = (
+        f"KEEP-IN {grid.passive_solid_fraction * 100:.0f}% (>30%!)"
+        if high_solid
+        else f"FREE {grid.free_design_fraction * 100:.0f}%"
+    )
     badges: list[tuple[str, tuple[int, int, int, int]]] = [
         (f"MAT: {spec.material_id.value.upper()}", (71, 85, 105, 255)),
         (f"BUILD {spec.build_direction}", _BUILD_BADGE),
-        (oh_badge, _OVERHANG_BADGE if spec.overhang_filter else _PERTURB_COLOR),
+        (oh_badge, _OVERHANG_BADGE if spec.overhang_filter else _WARN_BADGE),
+        (free_badge_text, _WARN_BADGE if high_solid else (15, 118, 110, 255)),
         (f"VF {spec.volume_fraction * 100:.0f}%", (99, 102, 241, 255)),
     ]
     badge_widths = [round(_text_size(draw, b_text, font_badge)[0]) + 20 for b_text, _ in badges]
@@ -889,7 +927,460 @@ def render_bc_preview(
 
 render_topopt_setup_preview = render_bc_preview
 
+
+def _points_in_region_preview(pts: np.ndarray, region: RegionSpec, tol: float = 0.5) -> np.ndarray:
+    """Pure-NumPy point-in-region test for preview tinting (zero trimesh/scipy imports)."""
+    if isinstance(region, BoxRegion):
+        lo, hi = region.min_mm, region.max_mm
+        return (
+            (pts[:, 0] >= lo[0] - tol)
+            & (pts[:, 0] <= hi[0] + tol)
+            & (pts[:, 1] >= lo[1] - tol)
+            & (pts[:, 1] <= hi[1] + tol)
+            & (pts[:, 2] >= lo[2] - tol)
+            & (pts[:, 2] <= hi[2] + tol)
+        )
+    if isinstance(region, CylinderRegion):
+        dx = pts[:, 0] - region.center_mm[0]
+        dy = pts[:, 1] - region.center_mm[1]
+        dz = pts[:, 2] - region.center_mm[2]
+        h2 = 0.5 * region.height_mm + tol
+        r2 = (region.radius_mm + tol) ** 2
+        if region.axis == "x":
+            return (np.abs(dx) <= h2) & (dy * dy + dz * dz <= r2)
+        if region.axis == "y":
+            return (np.abs(dy) <= h2) & (dx * dx + dz * dz <= r2)
+        return (np.abs(dz) <= h2) & (dx * dx + dy * dy <= r2)
+    lo, hi = region.bounds_mm()
+    return (
+        (pts[:, 0] >= lo[0] - tol)
+        & (pts[:, 0] <= hi[0] + tol)
+        & (pts[:, 1] >= lo[1] - tol)
+        & (pts[:, 1] <= hi[1] + tol)
+        & (pts[:, 2] >= lo[2] - tol)
+        & (pts[:, 2] <= hi[2] + tol)
+    )
+
+
+def _draw_shaded_mesh_view(
+    draw: ImageDraw.ImageDraw,
+    view_box: tuple[int, int, int, int],
+    tris: np.ndarray,
+    normals: np.ndarray,
+    centroids: np.ndarray,
+    base_rgb: np.ndarray,
+    dom_corners: np.ndarray,
+    center: np.ndarray,
+    right_vec: np.ndarray,
+    up_vec: np.ndarray,
+    view_dir: np.ndarray,
+) -> None:
+    """Render a fast flat-shaded orthographic/isometric mesh panel via painter's algorithm."""
+    vx0, vy0, vx1, vy1 = view_box
+    if vx1 <= vx0 + 10 or vy1 <= vy0 + 10:
+        return
+
+    # Project domain bounds to determine uniform scale
+    rel_dom = dom_corners - center
+    dom_u = rel_dom @ right_vec
+    dom_v = rel_dom @ up_vec
+    u_min, u_max = float(dom_u.min()), float(dom_u.max())
+    v_min, v_max = float(dom_v.min()), float(dom_v.max())
+    span_u = max(u_max - u_min, 1.0) * 1.18
+    span_v = max(v_max - v_min, 1.0) * 1.18
+    scale = min((vx1 - vx0) / span_u, (vy1 - vy0) / span_v)
+    cx_px = 0.5 * (vx0 + vx1)
+    cy_px = 0.5 * (vy0 + vy1)
+    cu = 0.5 * (u_min + u_max)
+    cv = 0.5 * (v_min + v_max)
+
+    # Subtle domain envelope wireframe behind mesh
+    dom_px = [
+        (cx_px + (float(dom_u[i]) - cu) * scale, cy_px - (float(dom_v[i]) - cv) * scale)
+        for i in range(8)
+    ]
+    dom_col = (72, 86, 112, 120)
+    for a, b in _BOX_EDGES:
+        draw.line([dom_px[a], dom_px[b]], fill=dom_col, width=1)
+
+    if len(tris) == 0:
+        return
+
+    # Backface cull (camera sits at +inf along view_dir looking toward -view_dir)
+    facing = normals @ view_dir
+    vis_mask = facing > 0.0
+    if not np.any(vis_mask):
+        return
+
+    vis_tris = tris[vis_mask]
+    vis_norms = normals[vis_mask]
+    vis_centroids = centroids[vis_mask]
+    vis_rgb = base_rgb[vis_mask]
+
+    # Sort back-to-front by centroid depth along view_dir
+    depth = vis_centroids @ view_dir
+    order = np.argsort(depth)
+    # Cap draw count on extraordinarily dense meshes while preserving painter's order
+    max_draw = 36_000
+    if len(order) > max_draw:
+        stride = max(1, len(order) // max_draw)
+        order = order[::stride]
+
+    sorted_tris = vis_tris[order]
+    sorted_norms = vis_norms[order]
+    sorted_rgb = vis_rgb[order]
+
+    # Key + fill two-point studio lighting anchored to camera basis
+    key_light = 0.65 * view_dir + 0.45 * right_vec + 0.60 * up_vec
+    key_light /= max(float(np.linalg.norm(key_light)), 1e-9)
+    fill_light = 0.55 * view_dir - 0.65 * right_vec - 0.35 * up_vec
+    fill_light /= max(float(np.linalg.norm(fill_light)), 1e-9)
+
+    ndotl1 = np.maximum(0.0, sorted_norms @ key_light)
+    ndotl2 = np.maximum(0.0, sorted_norms @ fill_light)
+    shade = np.clip(0.24 + 0.64 * ndotl1 + 0.18 * ndotl2, 0.18, 1.0)
+    shaded = np.clip(sorted_rgb * shade[:, None], 0.0, 255.0).astype(np.uint8)
+
+    rel_v = sorted_tris - center[None, None, :]
+    px = cx_px + (rel_v @ right_vec - cu) * scale
+    py = cy_px - (rel_v @ up_vec - cv) * scale
+
+    # Fast draw loop using pre-converted Python tuples
+    poly_fn = draw.polygon
+    px_list = px.tolist()
+    py_list = py.tolist()
+    col_list = shaded.tolist()
+    for pxs, pys, rgb in zip(px_list, py_list, col_list, strict=True):
+        poly_fn(
+            ((pxs[0], pys[0]), (pxs[1], pys[1]), (pxs[2], pys[2])),
+            fill=(rgb[0], rgb[1], rgb[2], 255),
+        )
+
+
+def render_topopt_result_preview(
+    mesh_or_vf: Any,
+    spec: TopOptSpec,
+    grid: VoxelGrid,
+    out_path: Path | str,
+    *,
+    metrics: TopOptMetrics | None = None,
+    warnings_list: Sequence[str] = (),
+    bed_band_mm: float = 0.25,
+) -> Path:
+    """Render a 4-view shaded post-solve diagnostic sheet (``topopt_preview.png``).
+
+    Highlights overhangs exceeding ``grid.overhang_safe_deg`` in red and ``passive_solid``
+    keep-in zones in cyan, alongside scalar convergence, overhang, and component metrics.
+    Strictly zero ``trimesh``/``scipy``/``pyamg``/``OCP`` imports (pure NumPy + Pillow).
+    """
+    if isinstance(mesh_or_vf, tuple) and len(mesh_or_vf) == 2:
+        verts = np.asarray(mesh_or_vf[0], dtype=np.float64)
+        faces = np.asarray(mesh_or_vf[1], dtype=np.int64)
+    else:
+        verts = np.asarray(mesh_or_vf.vertices, dtype=np.float64)
+        faces = np.asarray(mesh_or_vf.faces, dtype=np.int64)
+
+    target = Path(out_path)
+    width, height = 1600, 1000
+    img = Image.new("RGBA", (width, height), _BG_CANVAS)
+    draw = ImageDraw.Draw(img, "RGBA")
+
+    font_h1 = _load_font(22)
+    font_title = _load_font(16)
+    font_badge = _load_font(13)
+    font_small = _load_font(12)
+    font_spec = _load_font(12)
+
+    if len(verts) > 0 and len(faces) > 0:
+        tris = verts[faces]
+        v01 = tris[:, 1] - tris[:, 0]
+        v02 = tris[:, 2] - tris[:, 0]
+        cross = np.cross(v01, v02)
+        cross_norm = np.linalg.norm(cross, axis=1)
+        valid_f = cross_norm > 1e-12
+        tris = tris[valid_f]
+        areas = 0.5 * cross_norm[valid_f]
+        normals = cross[valid_f] / cross_norm[valid_f, None]
+        centroids = tris.mean(axis=1)
+    else:
+        tris = np.zeros((0, 3, 3), dtype=np.float64)
+        areas = np.zeros((0,), dtype=np.float64)
+        normals = np.zeros((0, 3), dtype=np.float64)
+        centroids = np.zeros((0, 3), dtype=np.float64)
+
+    # Classify face colors: organic bone (ivory), passive_solid (cyan), overhang > safe_deg (red)
+    n_tris = len(tris)
+    base_rgb = np.tile(np.array([216.0, 224.0, 234.0], dtype=np.float64), (n_tris, 1))
+    overhang_pct = 0.0
+    max_oh_deg = 0.0
+
+    if n_tris > 0:
+        if spec.passive_solid:
+            in_solid = np.zeros(n_tris, dtype=bool)
+            for ps in spec.passive_solid:
+                in_solid |= _points_in_region_preview(centroids, ps.region, tol=0.35)
+            base_rgb[in_solid] = np.array([56.0, 189.0, 248.0], dtype=np.float64)
+
+        build_axis = {"X": 0, "Y": 1, "Z": 2}[spec.build_direction[1]]
+        build_sign = 1.0 if spec.build_direction.startswith("+") else -1.0
+        n_build = build_sign * normals[:, build_axis]
+        if build_sign > 0.0:
+            above_bed = centroids[:, build_axis] > (float(verts[:, build_axis].min()) + bed_band_mm)
+        else:
+            above_bed = centroids[:, build_axis] < (float(verts[:, build_axis].max()) - bed_band_mm)
+        down_mask = above_bed & (n_build < -1e-6)
+        if np.any(down_mask):
+            angles = np.degrees(np.arcsin(np.clip(-n_build[down_mask], 0.0, 1.0)))
+            max_oh_deg = float(np.max(angles))
+            over_local = angles > float(grid.overhang_safe_deg)
+            down_idx = np.flatnonzero(down_mask)
+            over_idx = down_idx[over_local]
+            base_rgb[over_idx] = np.array([239.0, 68.0, 68.0], dtype=np.float64)
+            tot_area = float(np.sum(areas))
+            if tot_area > 0.0:
+                overhang_pct = 100.0 * float(np.sum(areas[over_idx])) / tot_area
+
+    if metrics is not None and metrics.overhang_area_pct is not None:
+        overhang_pct = metrics.overhang_area_pct
+    if metrics is not None and metrics.max_overhang_deg is not None:
+        max_oh_deg = metrics.max_overhang_deg
+
+    # Header bar
+    header_h = 68
+    draw.rectangle((0, 0, width, header_h), fill=_BG_HEADER)
+    draw.line([(0, header_h), (width, header_h)], fill=_BORDER, width=1)
+    draw.text(
+        (20, 20),
+        "3D TOPOLOGY OPTIMIZATION — SOLVED MESH DIAGNOSTIC PREVIEW",
+        fill=_TEXT_PRIMARY,
+        font=font_h1,
+    )
+
+    oh_color = (
+        _OVERHANG_BADGE
+        if overhang_pct < 1.0
+        else (_WARN_BADGE if overhang_pct < 5.0 else _DANGER_BADGE)
+    )
+    comp_count = metrics.component_count if (metrics and metrics.component_count is not None) else 1
+    comp_ok = comp_count == 1 and (metrics is None or metrics.bc_connected is not False)
+    vf_label = (
+        f"VF {metrics.achieved_volume_fraction * 100:.1f}%"
+        if metrics is not None
+        else f"VF {spec.volume_fraction * 100:.0f}%"
+    )
+    badges: list[tuple[str, tuple[int, int, int, int]]] = [
+        (f"MAT: {spec.material_id.value.upper()}", (71, 85, 105, 255)),
+        (f"OVERHANG {overhang_pct:.2f}% (>{grid.overhang_safe_deg:.0f} deg)", oh_color),
+        (f"COMPS: {comp_count}", _OVERHANG_BADGE if comp_ok else _WARN_BADGE),
+        (vf_label, (99, 102, 241, 255)),
+    ]
+    badge_widths = [round(_text_size(draw, b_text, font_badge)[0]) + 20 for b_text, _ in badges]
+    bx = width - 20 - (sum(badge_widths) + 10 * (len(badges) - 1))
+    for b_text, b_color in badges:
+        bx = _draw_badge(draw, bx, 20, b_text, b_color, font_badge)
+
+    # Compute mesh + domain envelope
+    if len(verts) > 0:
+        bmin = verts.min(axis=0)
+        bmax = verts.max(axis=0)
+    else:
+        ox, oy, oz = spec.origin_mm
+        lx, ly, lz = spec.domain_mm
+        bmin = np.array([ox, oy, oz], dtype=np.float64)
+        bmax = np.array([ox + lx, oy + ly, oz + lz], dtype=np.float64)
+    center = 0.5 * (bmin + bmax)
+    dom_corners = _box_corners(
+        (float(bmin[0]), float(bmin[1]), float(bmin[2])),
+        (float(bmax[0]), float(bmax[1]), float(bmax[2])),
+    )
+
+    # 2x2 Panel grid
+    gap = 16
+    top = header_h + gap
+    pw = (width - 3 * gap) // 2
+    ph = (height - top - 2 * gap) // 2
+
+    panels = [
+        (
+            (gap, top, gap + pw, top + ph),
+            "Front View (X-Z, Looking +Y)",
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, -1.0, 0.0]),
+        ),
+        (
+            (2 * gap + pw, top, width - gap, top + ph),
+            "Top View (X-Y, Looking -Z)",
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+        ),
+        (
+            (gap, top + ph + gap, gap + pw, height - gap),
+            "Right View (Y-Z, Looking -X)",
+            np.array([0.0, 1.0, 0.0]),
+            np.array([0.0, 0.0, 1.0]),
+            np.array([1.0, 0.0, 0.0]),
+        ),
+    ]
+
+    for pbox, title, r_vec, u_vec, v_dir in panels:
+        x0, y0, x1, y1 = pbox
+        draw.rounded_rectangle(pbox, radius=10, fill=_BG_PANEL, outline=_BORDER, width=1)
+        draw.text((x0 + 14, y0 + 10), title, fill=_TEXT_PRIMARY, font=font_title)
+        _draw_shaded_mesh_view(
+            draw,
+            (x0 + 14, y0 + 40, x1 - 14, y1 - 24),
+            tris,
+            normals,
+            centroids,
+            base_rgb,
+            dom_corners,
+            center,
+            r_vec,
+            u_vec,
+            v_dir,
+        )
+        ext = bmax - bmin
+        footer = f"BBox: {ext[0]:.1f} x {ext[1]:.1f} x {ext[2]:.1f} mm | {n_tris:,} tris"
+        draw.text((x0 + 14, y1 - 22), footer, fill=_TEXT_MUTED, font=font_small)
+
+    # Bottom-right panel: 3D Isometric view + diagnostic metrics summary
+    p_br = (2 * gap + pw, top + ph + gap, width - gap, height - gap)
+    x0, y0, x1, y1 = p_br
+    draw.rounded_rectangle(p_br, radius=10, fill=_BG_PANEL, outline=_BORDER, width=1)
+    draw.text(
+        (x0 + 14, y0 + 10),
+        "3D Isometric Mesh & Printability Diagnostics",
+        fill=_TEXT_PRIMARY,
+        font=font_title,
+    )
+    iso_x1 = x0 + int((x1 - x0) * 0.54)
+    az = math.radians(38.0)
+    el = math.radians(28.0)
+    iso_r = np.array([math.cos(az), -math.sin(az), 0.0], dtype=np.float64)
+    iso_u = np.array(
+        [-math.sin(az) * math.sin(el), -math.cos(az) * math.sin(el), math.cos(el)],
+        dtype=np.float64,
+    )
+    iso_v = np.cross(iso_r, iso_u)
+    iso_v /= max(float(np.linalg.norm(iso_v)), 1e-9)
+    _draw_shaded_mesh_view(
+        draw,
+        (x0 + 14, y0 + 40, iso_x1 - 8, y1 - 14),
+        tris,
+        normals,
+        centroids,
+        base_rgb,
+        dom_corners,
+        center,
+        iso_r,
+        iso_u,
+        iso_v,
+    )
+
+    rx = iso_x1 + 12
+    ry = y0 + 44
+    col_w = float(x1 - 14 - rx)
+    draw.line([(iso_x1 + 2, y0 + 40), (iso_x1 + 2, y1 - 14)], fill=_BORDER, width=1)
+
+    oh_line_col = (
+        _LOAD_COLOR
+        if overhang_pct >= 5.0
+        else (_PERTURB_COLOR if overhang_pct >= 1.0 else _SUPPORT_LINE)
+    )
+    high_solid_diag = grid.passive_solid_fraction > PASSIVE_SOLID_WARN_THRESHOLD
+    diag_lines: list[tuple[str, tuple[int, int, int, int]]] = [
+        (
+            f"Grid:       {grid.nx}x{grid.ny}x{grid.nz} ({grid.active_non_void_voxels:,} active)",
+            _TEXT_MUTED,
+        ),
+        (
+            f"Design Spc: {grid.free_design_fraction * 100:.0f}% free | "
+            f"{grid.passive_solid_fraction * 100:.0f}% keep-in",
+            _PERTURB_COLOR if high_solid_diag else _TEXT_MUTED,
+        ),
+        (f"Triangles:  {n_tris:,} | Comps: {comp_count}", _TEXT_MUTED),
+        (
+            f"Overhangs:  {overhang_pct:.2f}% area (max {max_oh_deg:.1f} deg)",
+            oh_line_col,
+        ),
+    ]
+    if metrics is not None:
+        mf_ok = bool(metrics.is_watertight and metrics.is_manifold)
+        diag_lines.extend(
+            [
+                (
+                    f"Solve:      {metrics.iterations_completed} iters in "
+                    f"{metrics.elapsed_solve_s:.1f} s "
+                    f"({'conv' if metrics.converged else 'partial'})",
+                    _TEXT_MUTED,
+                ),
+                (
+                    f"Compliance: ratio={metrics.compliance_ratio:.3f} | "
+                    f"MND={metrics.grayness_mnd:.3f}",
+                    _TEXT_MUTED,
+                ),
+                (
+                    f"Linear:     {metrics.active_fem_dofs:,} DOFs | {metrics.total_cg_iters} CG "
+                    f"| {metrics.amg_rebuilds} AMG",
+                    _TEXT_MUTED,
+                ),
+                (
+                    f"Manifold:   wt={metrics.is_watertight} mf={metrics.is_manifold} "
+                    f"z_min={metrics.z_min_mm}",
+                    _SUPPORT_LINE if mf_ok else _LOAD_COLOR,
+                ),
+            ]
+        )
+        if metrics.bc_connected is not None:
+            diag_lines.append(
+                (
+                    f"BC Path:    {'CONNECTED (OK)' if metrics.bc_connected else 'DISCONNECTED!'} "
+                    f"(dropped {metrics.dropped_island_count})",
+                    _SUPPORT_LINE if metrics.bc_connected else _LOAD_COLOR,
+                )
+            )
+
+    for line, color in diag_lines:
+        fitted = _fit_text_word_boundary(draw, line, font_spec, col_w)
+        draw.text((rx, ry), fitted, fill=color, font=font_spec)
+        ry += 18
+
+    ry += 6
+    draw.line([(rx, ry), (x1 - 14, ry)], fill=_BORDER, width=1)
+    ry += 10
+    swatch_items = [
+        ((216, 224, 234, 255), "Organic optimized structure"),
+        ((56, 189, 248, 255), "Passive solid (keep-in zones)"),
+        ((239, 68, 68, 255), f"Overhang > {grid.overhang_safe_deg:.0f} deg (above bed)"),
+    ]
+    for col, lbl in swatch_items:
+        draw.rectangle((rx, ry + 2, rx + 11, ry + 13), fill=col)
+        fitted_lbl = _fit_text_word_boundary(draw, lbl, font_small, col_w - 20)
+        draw.text((rx + 18, ry), fitted_lbl, fill=_TEXT_PRIMARY, font=font_small)
+        ry += 19
+
+    if warnings_list and ry + 24 < y1 - 12:
+        ry += 6
+        warn_hdr = f"Warnings ({len(warnings_list)}):"
+        draw.text((rx, ry), warn_hdr, fill=_PERTURB_COLOR, font=font_small)
+        ry += 16
+        for w_msg in warnings_list[:3]:
+            if ry + 16 > y1 - 10:
+                break
+            fitted_w = _fit_text_word_boundary(draw, f"- {w_msg}", font_small, col_w)
+            draw.text((rx, ry), fitted_w, fill=_PERTURB_COLOR, font=font_small)
+            ry += 16
+
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="PNG", optimize=False)
+    atomic_write_bytes(target, buf.getvalue())
+    return target
+
+
 __all__ = [
     "render_bc_preview",
+    "render_topopt_result_preview",
     "render_topopt_setup_preview",
 ]

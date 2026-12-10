@@ -36,6 +36,8 @@ export interface UseStudioBridgeResult {
   appendLocalPin: (pin: FeedbackPin) => void;
   refreshState: (projectId?: string | null, iteration?: string | null) => Promise<void>;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
+  unlockStandalone: () => Promise<boolean>;
+  lockStandalone: () => Promise<void>;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -226,6 +228,10 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
           if (!active) return;
           showToast("info", msg);
         },
+        onCapabilitiesChange: (nextCaps) => {
+          if (!active) return;
+          setCapabilities(nextCaps);
+        },
       });
       if (!active) return;
       setCapabilities(caps);
@@ -262,6 +268,17 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     [bridge, payload?.asset_base_url]
   );
 
+  const unlockStandalone = useCallback(async (): Promise<boolean> => {
+    const res = await bridge.unlockStandalone();
+    showToast(res.ok ? "ok" : "error", res.message);
+    return res.ok;
+  }, [bridge, showToast]);
+
+  const lockStandalone = useCallback(async (): Promise<void> => {
+    const res = await bridge.lockStandalone();
+    showToast("info", res.message);
+  }, [bridge, showToast]);
+
   return {
     bridge,
     queryConfig,
@@ -277,5 +294,7 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     appendLocalPin,
     refreshState,
     resolveAssetUrl,
+    unlockStandalone,
+    lockStandalone,
   };
 }

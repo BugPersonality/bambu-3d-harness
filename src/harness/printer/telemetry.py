@@ -163,6 +163,7 @@ _TRAY_IDENTITY_FIELDS: Final[tuple[str, ...]] = (
     "remain",
     "tray_sub_brands",
     "tag_uid",
+    "tray_uuid",
     "tray_color",
     "tray_info_idx",
     "drying_temp",
@@ -170,6 +171,43 @@ _TRAY_IDENTITY_FIELDS: Final[tuple[str, ...]] = (
     "nozzle_temp_min",
     "nozzle_temp_max",
 )
+
+_PLATE_TYPE_ALIASES: Final[dict[str, str]] = {
+    "textured_plate": "textured_pei",
+    "textured_pei": "textured_pei",
+    "textured_pei_plate": "textured_pei",
+    "pei_textured": "textured_pei",
+    "hot_plate": "smooth_pei",
+    "smooth_pei": "smooth_pei",
+    "smooth_pei_plate": "smooth_pei",
+    "high_temp": "smooth_pei",
+    "high_temp_plate": "smooth_pei",
+    "high_temp_pei": "smooth_pei",
+    "eng_plate": "engineering_plate",
+    "engineering": "engineering_plate",
+    "engineering_plate": "engineering_plate",
+    "cool_plate": "cool_plate",
+    "cool": "cool_plate",
+    "supertack": "cool_plate",
+    "supertack_plate": "cool_plate",
+}
+
+
+def normalize_plate_type(raw: str | None) -> str:
+    """Normalize Bambu MQTT / Studio plate aliases to canonical harness names.
+
+    Returns ``""`` for unset / ``"auto"`` / ``"none"`` / ``"unknown"`` values.
+    """
+    if not raw:
+        return ""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", str(raw).strip().lower()).strip("_")
+    if not cleaned or cleaned in {"auto", "none", "unknown"}:
+        return ""
+    direct = _PLATE_TYPE_ALIASES.get(cleaned)
+    if direct is not None:
+        return direct
+    stripped = re.sub(r"_plate$", "", cleaned)
+    return _PLATE_TYPE_ALIASES.get(stripped, stripped)
 
 
 def _delta_has_tray_presence_signal(delta_item: Mapping[str, Any]) -> bool:
@@ -182,6 +220,9 @@ def _delta_has_tray_presence_signal(delta_item: Mapping[str, Any]) -> bool:
         return True
     tag_raw = str(delta_item.get("tag_uid") or "").strip()
     if tag_raw and set(tag_raw) != {"0"}:
+        return True
+    uuid_raw = str(delta_item.get("tray_uuid") or "").strip()
+    if uuid_raw and set(uuid_raw) != {"0"}:
         return True
     if str(delta_item.get("tray_info_idx") or "").strip():
         return True
@@ -391,7 +432,15 @@ def deep_merge_bambu_state(
     for key, val in delta.items():
         existing = result.get(key)
         if isinstance(existing, dict) and isinstance(val, Mapping):
-            result[key] = deep_merge_bambu_state(existing, val)
+            if (
+                key == "vt_tray"
+                and "tray_type" in val
+                and str(val.get("tray_type") or "") != str(existing.get("tray_type") or "")
+            ):
+                cleaned_vt = {k: v for k, v in existing.items() if k not in _TRAY_IDENTITY_FIELDS}
+                result[key] = deep_merge_bambu_state(cleaned_vt, val)
+            else:
+                result[key] = deep_merge_bambu_state(existing, val)
         elif isinstance(existing, list) and isinstance(val, list):
             if key == "tray":
                 result[key] = _merge_dict_list_by_key(existing, val, "id", is_tray_list=True)
@@ -462,6 +511,85 @@ def _normalize_bambu_color(raw: Any) -> str | None:
     return None
 
 
+def _parse_single_tray(
+    raw: Mapping[str, Any],
+    *,
+    ams_id: int,
+    forced_tray_id: int | None = None,
+) -> AmsTrayInfo | None:
+    if forced_tray_id is not None:
+        tray_id = forced_tray_id
+        slot = 254 if tray_id == 254 else tray_id + 1
+    else:
+        parsed_id = _as_opt_int(raw.get("id"))
+        if parsed_id is None or not (0 <= parsed_id <= 3):
+            return None
+        tray_id = parsed_id
+        slot = tray_id + 1
+
+    material_type = str(raw.get("tray_type") or "").strip()
+    sub_brands = str(raw.get("tray_sub_brands") or "").strip()
+    color_hex = _normalize_bambu_color(raw.get("tray_color"))
+    tag_uid_raw = str(raw.get("tag_uid") or "").strip()
+    tag_uid = tag_uid_raw if tag_uid_raw and set(tag_uid_raw) != {"0"} else None
+    tray_uuid_raw = str(raw.get("tray_uuid") or "").strip()
+    tray_uuid = tray_uuid_raw if tray_uuid_raw and set(tray_uuid_raw) != {"0"} else None
+    remain_raw = _as_opt_int(raw.get("remain"))
+    remain_pct = remain_raw if (remain_raw is not None and 0 <= remain_raw <= 100) else None
+
+    # Explicit boolean present field if provided; otherwise infer conservatively.
+    # Note: a loaded non-RFID spool may report remain >= 0 or tray_info_idx / color
+    # without tray_type -> present=True & is_unknown_material()=True (fail-closed!).
+    if isinstance(raw.get("present"), bool):
+        present = bool(raw["present"])
+    else:
+        tray_info_idx = str(raw.get("tray_info_idx") or "").strip()
+        has_presence_signal = bool(
+            material_type
+            or sub_brands
+            or color_hex
+            or tag_uid
+            or tray_uuid
+            or tray_info_idx
+            or (remain_pct is not None and remain_pct > 0)
+        )
+        present = has_presence_signal
+
+    nozzle_min_raw = _as_opt_int(raw.get("nozzle_temp_min"))
+    nozzle_min = (
+        nozzle_min_raw if (nozzle_min_raw is not None and 0 <= nozzle_min_raw <= 350) else None
+    )
+    nozzle_max_raw = _as_opt_int(raw.get("nozzle_temp_max"))
+    nozzle_max = (
+        nozzle_max_raw if (nozzle_max_raw is not None and 0 <= nozzle_max_raw <= 350) else None
+    )
+    dry_temp_raw = _as_opt_float(raw.get("drying_temp"))
+    dry_temp = (
+        dry_temp_raw if (dry_temp_raw is not None and 0.0 <= dry_temp_raw <= 100.0) else None
+    )
+    dry_time_raw = _as_opt_float(raw.get("drying_time"))
+    dry_time = (
+        dry_time_raw if (dry_time_raw is not None and 0.0 <= dry_time_raw <= 48.0) else None
+    )
+
+    return AmsTrayInfo(
+        ams_id=ams_id,
+        slot=slot,
+        tray_id=tray_id,
+        present=present,
+        material_type=material_type,
+        tray_sub_brands=sub_brands,
+        color_hex=color_hex,
+        remain_pct=remain_pct,
+        nozzle_temp_min_c=nozzle_min,
+        nozzle_temp_max_c=nozzle_max,
+        drying_temp_c=dry_temp,
+        drying_time_h=dry_time,
+        tag_uid=tag_uid,
+        tray_uuid=tray_uuid,
+    )
+
+
 def _parse_ams_trays(ams_unit: Mapping[str, Any], ams_id: int) -> list[AmsTrayInfo]:
     raw_trays = ams_unit.get("tray")
     if not isinstance(raw_trays, list):
@@ -471,71 +599,61 @@ def _parse_ams_trays(ams_unit: Mapping[str, Any], ams_id: int) -> list[AmsTrayIn
     for raw in raw_trays:
         if not isinstance(raw, Mapping):
             continue
-        tray_id = _as_opt_int(raw.get("id"))
-        if tray_id is None or not (0 <= tray_id <= 3):
-            continue
-        material_type = str(raw.get("tray_type") or "").strip()
-        sub_brands = str(raw.get("tray_sub_brands") or "").strip()
-        color_hex = _normalize_bambu_color(raw.get("tray_color"))
-        tag_uid_raw = str(raw.get("tag_uid") or "").strip()
-        tag_uid = tag_uid_raw if tag_uid_raw and set(tag_uid_raw) != {"0"} else None
-        remain_raw = _as_opt_int(raw.get("remain"))
-        remain_pct = remain_raw if (remain_raw is not None and 0 <= remain_raw <= 100) else None
-
-        # Explicit boolean present field if provided; otherwise infer conservatively.
-        # Note: a loaded non-RFID spool may report remain >= 0 or tray_info_idx / color
-        # without tray_type -> present=True & is_unknown_material()=True (fail-closed!).
-        if isinstance(raw.get("present"), bool):
-            present = bool(raw["present"])
-        else:
-            tray_info_idx = str(raw.get("tray_info_idx") or "").strip()
-            has_presence_signal = bool(
-                material_type
-                or sub_brands
-                or color_hex
-                or tag_uid
-                or tray_info_idx
-                or (remain_pct is not None and remain_pct > 0)
-            )
-            present = has_presence_signal
-
-        nozzle_min_raw = _as_opt_int(raw.get("nozzle_temp_min"))
-        nozzle_min = (
-            nozzle_min_raw if (nozzle_min_raw is not None and 0 <= nozzle_min_raw <= 350) else None
-        )
-        nozzle_max_raw = _as_opt_int(raw.get("nozzle_temp_max"))
-        nozzle_max = (
-            nozzle_max_raw if (nozzle_max_raw is not None and 0 <= nozzle_max_raw <= 350) else None
-        )
-        dry_temp_raw = _as_opt_float(raw.get("drying_temp"))
-        dry_temp = (
-            dry_temp_raw if (dry_temp_raw is not None and 0.0 <= dry_temp_raw <= 100.0) else None
-        )
-        dry_time_raw = _as_opt_float(raw.get("drying_time"))
-        dry_time = (
-            dry_time_raw if (dry_time_raw is not None and 0.0 <= dry_time_raw <= 48.0) else None
-        )
-
-        trays.append(
-            AmsTrayInfo(
-                ams_id=ams_id,
-                slot=tray_id + 1,
-                tray_id=tray_id,
-                present=present,
-                material_type=material_type,
-                tray_sub_brands=sub_brands,
-                color_hex=color_hex,
-                remain_pct=remain_pct,
-                nozzle_temp_min_c=nozzle_min,
-                nozzle_temp_max_c=nozzle_max,
-                drying_temp_c=dry_temp,
-                drying_time_h=dry_time,
-                tag_uid=tag_uid,
-            )
-        )
+        parsed = _parse_single_tray(raw, ams_id=ams_id)
+        if parsed is not None:
+            trays.append(parsed)
 
     trays.sort(key=lambda t: t.slot)
     return trays
+
+
+def _extract_nozzle_diameter_mm(data: Mapping[str, Any]) -> float | None:
+    """Extract nozzle diameter (mm) from top-level or ``print.device.extruder.*``."""
+    direct = _as_opt_float(data.get("nozzle_diameter"))
+    if direct is not None and direct > 0.0:
+        return direct
+
+    device = data.get("device")
+    if not isinstance(device, Mapping):
+        return None
+
+    def _from_entry(entry: Any) -> float | None:
+        if not isinstance(entry, Mapping):
+            return None
+        for key in ("nozzle_diameter", "diameter"):
+            val = _as_opt_float(entry.get(key))
+            if val is not None and val > 0.0:
+                return val
+        return None
+
+    for section_key in ("extruder", "nozzle"):
+        section = device.get(section_key)
+        if not isinstance(section, Mapping):
+            continue
+        found = _from_entry(section)
+        if found is not None:
+            return found
+        found = _from_entry(section.get("nozzle"))
+        if found is not None:
+            return found
+        info = section.get("info")
+        if isinstance(info, Mapping):
+            found = _from_entry(info)
+            if found is not None:
+                return found
+        elif isinstance(info, list):
+            ordered = sorted(
+                (item for item in info if isinstance(item, Mapping)),
+                key=lambda item: (0 if _as_opt_int(item.get("id")) == 0 else 1),
+            )
+            for item in ordered:
+                found = _from_entry(item)
+                if found is not None:
+                    return found
+                sub = _from_entry(item.get("nozzle"))
+                if sub is not None:
+                    return sub
+    return None
 
 
 def parse_p2s_telemetry_payload(
@@ -558,10 +676,7 @@ def parse_p2s_telemetry_payload(
         except ValueError:
             run_state = PrinterRunState.UNKNOWN
 
-    raw_nozzle = _as_opt_float(data.get("nozzle_diameter"))
-    nozzle_diam: float | None = (
-        raw_nozzle if (raw_nozzle is not None and raw_nozzle > 0.0) else None
-    )
+    nozzle_diam: float | None = _extract_nozzle_diameter_mm(data)
 
     chamber_light_on: bool | None = None
     lights = data.get("lights_report")
@@ -578,7 +693,9 @@ def parse_p2s_telemetry_payload(
     ams_humidity_level: int | None = None
     ams_temp_c: float | None = None
     ams_dry_time_min = 0
+    primary_ams_id: int | None = None
     ams_trays: list[AmsTrayInfo] = []
+    vt_tray: AmsTrayInfo | None = None
     active_ams_tray: int | None = None
 
     ams_root = data.get("ams")
@@ -597,9 +714,9 @@ def parse_p2s_telemetry_payload(
                 parsed_units.append((unit_id, unit))
 
             if parsed_units:
-                primary_unit = next(
-                    (unit for uid, unit in parsed_units if uid == 0),
-                    parsed_units[0][1],
+                primary_ams_id, primary_unit = next(
+                    ((uid, unit) for uid, unit in parsed_units if uid == 0),
+                    parsed_units[0],
                 )
                 hum_raw = _as_opt_int(primary_unit.get("humidity_raw"))
                 if hum_raw is not None and 0 <= hum_raw <= 100:
@@ -612,6 +729,10 @@ def parse_p2s_telemetry_payload(
 
                 for unit_id, unit in sorted(parsed_units, key=lambda pair: pair[0]):
                     ams_trays.extend(_parse_ams_trays(unit, unit_id))
+
+    raw_vt_tray = data.get("vt_tray")
+    if isinstance(raw_vt_tray, Mapping):
+        vt_tray = _parse_single_tray(raw_vt_tray, ams_id=255, forced_tray_id=254)
 
     stage_code = _as_opt_int(data.get("stg_cur"))
     stage_label = get_stage_label(stage_code)
@@ -679,7 +800,8 @@ def parse_p2s_telemetry_payload(
                 xcam_enabled = any(detector_flags)
 
     plate_raw = data.get("plate_type") or data.get("bed_type")
-    plate_type = str(plate_raw).strip() if plate_raw else None
+    plate_norm = normalize_plate_type(str(plate_raw)) if plate_raw else ""
+    plate_type = plate_norm or None
 
     job_raw = data.get("subtask_name") or data.get("gcode_file")
     active_job = str(job_raw).strip() if job_raw else None
@@ -713,7 +835,9 @@ def parse_p2s_telemetry_payload(
         ams_humidity_level=ams_humidity_level,
         ams_temp_c=ams_temp_c,
         ams_dry_time_remaining_min=ams_dry_time_min,
+        primary_ams_id=primary_ams_id,
         ams_trays=ams_trays,
+        vt_tray=vt_tray,
         hms_alerts=parse_hms_alerts(data.get("hms")),
         has_external_24v_adapter=has_external_24v_adapter,
         stage_code=stage_code,
@@ -747,6 +871,7 @@ __all__ = [
     "decode_print_error",
     "deep_merge_bambu_state",
     "get_stage_label",
+    "normalize_plate_type",
     "parse_hms_alerts",
     "parse_p2s_telemetry_payload",
     "redact_secrets",

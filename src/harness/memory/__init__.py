@@ -14,6 +14,7 @@ from harness.memory.fts_search import MemorySearchHit, MemorySearchIndex, search
 from harness.memory.retro_harvest import (
     AceBulletProposal,
     CalibrationPatchProposal,
+    MechanicsPatchProposal,
     PostmortemMeasurement,
     PrintPostmortemRecord,
     RetroHarvestPacket,
@@ -26,6 +27,7 @@ __all__ = [
     "DesignCompileError",
     "DesignCompileResult",
     "DesignLogEntry",
+    "MechanicsPatchProposal",
     "MemorySearchHit",
     "MemorySearchIndex",
     "PostmortemMeasurement",

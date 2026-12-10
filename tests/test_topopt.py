@@ -467,6 +467,8 @@ class TestEndToEndTopOptAndGeometryQA:
         material_id: str,
         expected_safe_deg: float,
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         spec_dict = _cantilever_spec_dict(
             material_id=material_id,
             domain_mm=(32.0, 20.0, 16.0),
@@ -692,6 +694,8 @@ class TestMcpTopologyOptimizationTool:
     """Exercise tool_run_topology_optimization directly with fail-closed lock & ledger checks."""
 
     def test_preview_solve_locked_rejection_and_ledger(self, tmp_path: Path) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         proj_dir = create_project(
             slug="bracket-topopt",
             goal="Cantilever shelf bracket",
@@ -941,6 +945,7 @@ class TestTopOptAuditRegressions:
         self, tmp_path: Path
     ) -> None:
         """HIGH #4: origin_mm[2] < 0 must NOT chop Z < 0; taubin pins spec.build_direction face."""
+        pytest.importorskip("mcubes")
         from harness.topopt.postprocess import extract_isosurface_mesh, taubin_smooth_pinned
 
         spec_dict = _cantilever_spec_dict(
@@ -1034,6 +1039,7 @@ class TestTopOptAuditRegressions:
 
     def test_discrete_grid_collinear_rbm_collapse_rejected_before_amg(self) -> None:
         """MEDIUM #7a: Collinear discrete grid supports (rank 5/6) raise ValueError before AMG."""
+        pytest.importorskip("pyamg")
         spec_dict = _cantilever_spec_dict(
             domain_mm=(16.0, 16.0, 12.0),
             voxel_size_mm=2.0,

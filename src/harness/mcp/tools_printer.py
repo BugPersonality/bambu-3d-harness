@@ -14,18 +14,23 @@ from harness.cad_lib.profiles import load_calibration_profile
 from harness.config import (
     PRINT_ID_RE,
     STAGED_AMS_DRY_FILENAME,
+    VERSION_RE,
+    IterationFiles,
     PrintFiles,
     ProjectFiles,
     get_cache_dir,
     get_projects_dir,
 )
 from harness.contracts import (
+    CeremonyTier,
+    CriticReviewRecord,
     LedgerEntry,
     PrintChecklistAck,
     PrinterRunState,
     PrintMonitorStatus,
     ProjectPhase,
     ProjectState,
+    ReviewVerdict,
     StagedAmsDryTicket,
     StagedPrintTicket,
     WatchdogHealth,
@@ -33,6 +38,8 @@ from harness.contracts import (
 )
 from harness.guards.print_guard import (
     PrintGuardError,
+    Tier3ReviewWaiver,
+    verify_app_pause_print,
     verify_pause_print,
     verify_resume_print,
     verify_skip_objects,
@@ -49,7 +56,14 @@ from harness.mcp.runtime import (
     tool_result,
 )
 from harness.printer.watchdog import load_persisted_print_monitor_status
-from harness.project import ProjectError, append_ledger, load_project_state, update_project_state
+from harness.project import (
+    ProjectError,
+    append_ledger,
+    get_iteration_dir,
+    load_project_state,
+    lock_iteration,
+    update_project_state,
+)
 from harness.studio_state import (
     resolve_strict_project_dir,
     sanitize_bed_snapshot_url,
@@ -260,9 +274,8 @@ def handle_stage_print_job(
     project_id: str,
     iteration: str,
     material_info: dict[str, Any] | None = None,
-    require_tier3_pass: bool = True,
 ) -> types.CallToolResult:
-    """Verify Tier 1/2/3 proofs and stage ``prints/pNNN/staged.json`` (no actuation)."""
+    """Verify strict Tier 1/2/3 PASS proofs, auto-lock iteration, and stage ``staged.json``."""
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
     except (AssetSecurityError, FileNotFoundError) as exc:
@@ -273,7 +286,7 @@ def handle_stage_print_job(
             proj_dir,
             iteration,
             material_info=material_info,
-            require_tier3_pass=require_tier3_pass,
+            require_tier3_pass=True,
             actor="mcp",
             repo_root=server.repo_root,
         )
@@ -285,6 +298,14 @@ def handle_stage_print_job(
         )
     except (ProjectError, ValueError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="print_staging_error")
+
+    lock_item = lock_iteration(
+        proj_dir,
+        ticket.iteration,
+        locked_by="mcp",
+        reason=f"Auto-locked upon staging print ticket {ticket.ticket_id}",
+        actor="mcp",
+    )
 
     phase_changed_from: ProjectPhase | None = None
 
@@ -321,9 +342,256 @@ def handle_stage_print_job(
 
     return tool_result(
         f"Staged print ticket {ticket.ticket_id} for {proj_dir.name}/{iteration} "
-        f"(plate SHA-256: {ticket.plate_sha256[:12]}...). "
+        f"(plate SHA-256: {ticket.plate_sha256[:12]}..., iteration auto-locked). "
         "Open 3D Studio Pre-Flight to confirm & start.",
-        {"ok": True, "staged": True, "ticket": ticket.model_dump(mode="json")},
+        {
+            "ok": True,
+            "staged": True,
+            "iteration_locked": True,
+            "lock": lock_item.model_dump(mode="json"),
+            "ticket": ticket.model_dump(mode="json"),
+        },
+    )
+
+
+def handle_app_waive_tier3_review(
+    server: HarnessFastMCP,
+    project_id: str,
+    iteration: str,
+    reason: str,
+    material_info: dict[str, Any] | None = None,
+    print_id: str | None = None,
+) -> types.CallToolResult:
+    """Human-only ``T1_express`` Tier 3 critic review waiver (app-only; UI token / Touch ID)."""
+    try:
+        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
+    except (AssetSecurityError, FileNotFoundError) as exc:
+        return error_result(str(exc), error_code="project_not_found")
+
+    clean_reason = reason.strip() if isinstance(reason, str) else ""
+    if not clean_reason:
+        return error_result(
+            "Tier 3 waiver requires a non-empty human reason.",
+            error_code="invalid_waiver_reason",
+            details={"waived": False},
+        )
+
+    clean_iter = iteration.strip() if isinstance(iteration, str) else ""
+    if not VERSION_RE.fullmatch(clean_iter):
+        return error_result(
+            f"Invalid iteration tag {iteration!r}; expected vNNN (e.g. v001).",
+            error_code="invalid_iteration",
+            details={"waived": False},
+        )
+
+    try:
+        state = load_project_state(proj_dir)
+    except (FileNotFoundError, ValidationError, ValueError, ProjectError) as exc:
+        return error_result(str(exc), error_code="project_state_error", details={"waived": False})
+
+    if state.tier is not CeremonyTier.T1_EXPRESS:
+        msg = (
+            f"Tier 3 waiver is strictly restricted to T1_express projects "
+            f"(project {state.project_id!r} has tier={state.tier.value!r})."
+        )
+        append_ledger(
+            proj_dir,
+            LedgerEntry(
+                event_type="print_blocked",
+                project_id=state.project_id,
+                actor="user",
+                iteration=clean_iter,
+                status="blocked",
+                summary=f"Blocked app_waive_tier3_review on {state.tier.value}",
+                details={"reason": clean_reason, "tier": state.tier.value},
+            ),
+        )
+        return error_result(
+            msg,
+            error_code="tier3_waiver_tier_forbidden",
+            details={"waived": False},
+        )
+
+    iter_dir = get_iteration_dir(proj_dir, clean_iter)
+    if not iter_dir.is_dir():
+        return error_result(
+            f"Iteration {clean_iter!r} does not exist in {state.project_id}.",
+            error_code="iteration_not_found",
+            details={"waived": False},
+        )
+
+    review_path = iter_dir / IterationFiles.REVIEW_JSON
+    if review_path.is_file():
+        try:
+            review = CriticReviewRecord.model_validate_json(
+                review_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValidationError, ValueError) as exc:
+            return error_result(
+                f"Corrupt {IterationFiles.REVIEW_JSON}: {exc}",
+                error_code="corrupt_review",
+                details={"waived": False},
+            )
+        if review.verdict is ReviewVerdict.FAIL:
+            return error_result(
+                "Tier 3 critic review verdict FAIL cannot be waived; "
+                "resolve defects in a new iteration.",
+                error_code="tier3_fail_unwaivable",
+                details={"waived": False, "verdict": review.verdict.value},
+            )
+
+    staged_fresh = False
+    if print_id is not None and print_id.strip():
+        clean_pid = print_id.strip()
+        if not PRINT_ID_RE.fullmatch(clean_pid):
+            return error_result(
+                f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001).",
+                error_code="invalid_print_id",
+                details={"waived": False},
+            )
+        staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_pid / PrintFiles.STAGED_JSON
+        if not staged_path.is_file():
+            return error_result(
+                f"Staged print ticket not found: {clean_pid}",
+                error_code="ticket_not_found",
+                details={"waived": False},
+            )
+        try:
+            ticket = StagedPrintTicket.model_validate_json(
+                staged_path.read_text(encoding="utf-8")
+            )
+        except (OSError, ValidationError, ValueError) as exc:
+            return error_result(
+                f"Corrupt staged print ticket: {exc}",
+                error_code="corrupt_ticket",
+                details={"waived": False},
+            )
+        if ticket.project_id != proj_dir.name or ticket.iteration != clean_iter:
+            return error_result(
+                f"Staged ticket {clean_pid} does not match {proj_dir.name}/{clean_iter}.",
+                error_code="ticket_mismatch",
+                details={"waived": False},
+            )
+        if ticket.status != "staged":
+            return error_result(
+                f"Ticket {clean_pid} is in status {ticket.status!r}; "
+                "only 'staged' tickets can be waived.",
+                error_code="ticket_not_staged",
+                details={"waived": False},
+            )
+        if ticket.tier3_review_verdict is ReviewVerdict.FAIL:
+            return error_result(
+                "Ticket has Tier 3 critic review verdict FAIL; FAIL verdicts cannot be waived.",
+                error_code="tier3_fail_unwaivable",
+                details={"waived": False},
+            )
+    else:
+        try:
+            ticket = guard_stage_print_job(
+                proj_dir,
+                clean_iter,
+                material_info=material_info,
+                require_tier3_pass=False,
+                actor="user",
+                repo_root=server.repo_root,
+            )
+        except PrintGuardError as exc:
+            return error_result(
+                str(exc),
+                error_code="print_staging_blocked",
+                details={"waived": False, "staged": False, "reasons": exc.reasons},
+            )
+        except (ProjectError, ValueError, FileNotFoundError) as exc:
+            return error_result(
+                str(exc),
+                error_code="print_staging_error",
+                details={"waived": False, "staged": False},
+            )
+        staged_fresh = True
+
+    lock_item = lock_iteration(
+        proj_dir,
+        ticket.iteration,
+        locked_by="user",
+        reason=f"Auto-locked upon T1_express Tier 3 waiver ({ticket.ticket_id})",
+        actor="user",
+    )
+
+    if staged_fresh:
+        def _advance_to_preflight(st: ProjectState) -> ProjectState:
+            if st.phase in {
+                ProjectPhase.PREFLIGHT,
+                ProjectPhase.PRINT,
+                ProjectPhase.RETRO,
+                ProjectPhase.DONE,
+            }:
+                return st
+            return st.model_copy(update={"phase": ProjectPhase.PREFLIGHT})
+
+        update_project_state(proj_dir, _advance_to_preflight)
+
+    waiver = Tier3ReviewWaiver(
+        project_id=proj_dir.name,
+        iteration=ticket.iteration,
+        ticket_id=ticket.ticket_id,
+        plate_sha256=ticket.plate_sha256,
+        tier=state.tier,
+        reason=clean_reason,
+        ui_authenticated=True,
+        waived_by="user",
+        issued_by_tool="app_waive_tier3_review",
+    )
+    server.register_tier3_waiver(waiver)
+
+    append_ledger(
+        proj_dir,
+        LedgerEntry(
+            event_type="tier3_waived",
+            project_id=proj_dir.name,
+            actor="user",
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            status="warn",
+            artifact_sha256=ticket.plate_sha256,
+            summary=(
+                f"Human waived Tier 3 critic review for T1_express ticket {ticket.ticket_id}: "
+                f"{clean_reason}"
+            ),
+            details={
+                "tier": state.tier.value,
+                "reason": clean_reason,
+                "prior_verdict": (
+                    ticket.tier3_review_verdict.value
+                    if ticket.tier3_review_verdict is not None
+                    else None
+                ),
+                "issued_by_tool": "app_waive_tier3_review",
+            },
+        ),
+    )
+
+    return tool_result(
+        f"Waived Tier 3 critic review for T1_express ticket {ticket.ticket_id} "
+        f"({proj_dir.name}/{ticket.iteration}; plate SHA-256: {ticket.plate_sha256[:12]}...).",
+        {
+            "ok": True,
+            "waived": True,
+            "staged": True,
+            "iteration_locked": True,
+            "ticket_id": ticket.ticket_id,
+            "lock": lock_item.model_dump(mode="json"),
+            "ticket": ticket.model_dump(mode="json"),
+            "waiver": {
+                "project_id": waiver.project_id,
+                "iteration": waiver.iteration,
+                "ticket_id": waiver.ticket_id,
+                "plate_sha256": waiver.plate_sha256,
+                "tier": state.tier.value,
+                "reason": waiver.reason,
+                "issued_by_tool": waiver.issued_by_tool,
+            },
+        },
+        enforce_model_cap=False,
     )
 
 
@@ -332,7 +600,7 @@ def handle_stage_ams_dry(
     target_material: str,
     temp_c: float,
     duration_h: float,
-    ams_id: int = 0,
+    ams_id: int | None = None,
     project_id: str | None = None,
     rotate_tray: bool = False,
     has_external_24v_adapter: bool = False,
@@ -347,12 +615,19 @@ def handle_stage_ams_dry(
         except (AssetSecurityError, FileNotFoundError) as exc:
             return error_result(str(exc), error_code="project_not_found")
 
+    telemetry = None
+    try:
+        telemetry = server.adapter.get_telemetry()
+    except Exception:
+        telemetry = None
+
     try:
         ticket = guard_stage_ams_dry(
             target_material=target_material,
             temp_c=temp_c,
             duration_h=duration_h,
             ams_id=ams_id,
+            telemetry=telemetry,
             project_id=resolved_pid,
             rotate_tray=rotate_tray,
             has_external_24v_adapter=has_external_24v_adapter,
@@ -383,7 +658,7 @@ def handle_stage_ams_dry(
                     f"{_fmt_num(duration_h)} h ({target_material})"
                 ),
                 details={
-                    "ams_id": ams_id,
+                    "ams_id": ticket.ams_id,
                     "temp_c": temp_c,
                     "duration_h": duration_h,
                     "requires_pla_removal": ticket.requires_pla_removal,
@@ -498,9 +773,13 @@ def handle_pause_print(
     reason: str = "",
     evidence_frames: list[str] | None = None,
     evidence_kind: str | None = None,
-    human_requested: bool = False,
 ) -> types.CallToolResult:
-    """Pause the currently running Bambu P2S print job with fail-closed evidence verification."""
+    """Pause the currently running Bambu P2S print job with fail-closed evidence verification.
+
+    Model-visible autonomous pause strictly requires verified fault/anomaly preconditions
+    (>= 2 distinct image frames or live critical HMS/thermal telemetry). Manual human pause
+    is exposed exclusively via ``app_pause_print`` under UI session token / Touch ID auth.
+    """
     proj_dir: Path | None = None
     if project_id is not None:
         if not project_id.strip():
@@ -518,13 +797,6 @@ def handle_pause_print(
                 details={"paused": False},
             )
 
-    if not isinstance(human_requested, bool):
-        return error_result(
-            f"Invalid human_requested {human_requested!r}; expected boolean.",
-            error_code="invalid_human_requested",
-            details={"paused": False},
-        )
-
     snap = server.adapter.get_telemetry()
     wd = (
         server.get_watchdog(project_id=proj_dir.name)
@@ -539,7 +811,6 @@ def handle_pause_print(
         reason=reason,
         evidence_frames=evidence_frames,
         evidence_kind=evidence_kind,
-        human_requested=human_requested,
         allowed_root=allowed_root,
         watchdog_status=wd_status,
     )
@@ -600,7 +871,7 @@ def handle_pause_print(
             LedgerEntry(
                 event_type="print_paused",
                 project_id=proj_dir.name,
-                actor="user" if human_requested else "mcp",
+                actor="mcp",
                 status="ok" if paused else "warn",
                 artifact_sha256=verified_digests[0] if verified_digests else None,
                 summary=(
@@ -612,7 +883,6 @@ def handle_pause_print(
                     "printer_state": after_snap.state.value,
                     "reason": reason,
                     "evidence_kind": evidence_kind,
-                    "human_requested": human_requested,
                     "evidence_digests": verified_digests,
                 },
             ),
@@ -626,6 +896,105 @@ def handle_pause_print(
             "verified_evidence_count": len(verified_digests),
             "telemetry": after_snap.model_dump(mode="json"),
         },
+    )
+
+
+def handle_app_pause_print(
+    server: HarnessFastMCP,
+    project_id: str | None = None,
+    reason: str = "Paused by user in 3D Studio",
+) -> types.CallToolResult:
+    """Human-only manual print pause gate (app-only; requires UI session token or Touch ID)."""
+    proj_dir: Path | None = None
+    if project_id is not None:
+        if not project_id.strip():
+            return error_result(
+                f"Invalid empty project_id {project_id!r}; omit it or pass a valid project.",
+                error_code="project_not_found",
+                details={"paused": False},
+            )
+        try:
+            proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
+        except (AssetSecurityError, FileNotFoundError) as exc:
+            return error_result(
+                str(exc),
+                error_code="project_not_found",
+                details={"paused": False},
+            )
+
+    snap = server.adapter.get_telemetry()
+    gate = verify_app_pause_print(snap, reason=reason)
+    if not gate.allowed:
+        err_code = "printer_offline" if not snap.online else "printer_not_running"
+        if proj_dir is not None:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="print_paused",
+                    project_id=proj_dir.name,
+                    actor="user",
+                    status="blocked",
+                    summary=f"Blocked app_pause_print ({err_code})",
+                    details={"error": err_code, "reason": reason, "reasons": gate.reasons},
+                ),
+            )
+        return error_result(
+            "; ".join(gate.reasons) or "app_pause_print blocked by safety gate",
+            error_code=err_code,
+            details={"paused": False, "state": snap.state.value, "reasons": gate.reasons},
+        )
+
+    try:
+        paused = server.adapter.pause_print()
+        after_snap = server.adapter.get_telemetry()
+    except (RuntimeError, OSError, OverflowError, ValueError) as exc:
+        if proj_dir is not None:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="print_paused",
+                    project_id=proj_dir.name,
+                    actor="user",
+                    status="fail",
+                    summary="Printer adapter failed pausing print (app_pause_print)",
+                    details={"error": str(exc)},
+                ),
+            )
+        return error_result(
+            f"Failed to pause print: {exc}",
+            error_code="printer_adapter_error",
+            details={"paused": False},
+        )
+
+    clean_reason = reason.strip() if isinstance(reason, str) else ""
+    if proj_dir is not None:
+        append_ledger(
+            proj_dir,
+            LedgerEntry(
+                event_type="print_paused",
+                project_id=proj_dir.name,
+                actor="user",
+                status="ok" if paused else "warn",
+                summary=(
+                    f"Paused active print ({clean_reason or 'human UI request'})"
+                    if paused
+                    else "Pause requested (printer did not transition to PAUSE)"
+                ),
+                details={
+                    "printer_state": after_snap.state.value,
+                    "reason": clean_reason,
+                },
+            ),
+        )
+    return tool_result(
+        f"app_pause_print -> paused={paused}, printer state={after_snap.state.value}.",
+        {
+            "ok": True,
+            "paused": paused,
+            "state": after_snap.state.value,
+            "telemetry": after_snap.model_dump(mode="json"),
+        },
+        enforce_model_cap=False,
     )
 
 
@@ -702,8 +1071,17 @@ def handle_app_start_print(
             }
         else:
             # Single verification + zero-TOCTOU upload & execution via PrinterAdapter.start_print
+            cur_state = load_project_state(proj_dir)
+            tier3_waiver = server.get_tier3_waiver(proj_dir.name, ticket.ticket_id)
             try:
-                gate = server.adapter.start_print(ticket, plate_path, ack, raise_on_block=False)
+                gate = server.adapter.start_print(
+                    ticket,
+                    plate_path,
+                    ack,
+                    raise_on_block=False,
+                    tier3_waiver=tier3_waiver,
+                    project_tier=cur_state.tier,
+                )
             except (RuntimeError, OSError, OverflowError, ValueError) as exc:
                 adapter_error = (ticket, str(exc))
             else:
@@ -720,7 +1098,6 @@ def handle_app_start_print(
                     atomic_write_text(
                         staged_path, started_ticket.model_dump_json(indent=2) + "\n"
                     )
-                    cur_state = load_project_state(proj_dir)
                     old_phase = cur_state.phase
                     if old_phase is not ProjectPhase.PRINT:
                         updated_state = cur_state.model_copy(
@@ -815,11 +1192,13 @@ def handle_app_start_ams_drying(
     human_pla_removed_confirmed: bool = False,
     has_external_24v_adapter: bool = False,
     rotate_tray: bool = False,
-    ams_id: int = 0,
+    ams_id: int | None = None,
     project_id: str | None = None,
 ) -> types.CallToolResult:
     """Human-only AMS 2 Pro active drying command with >48 C PLA-melt & 24V interlocks."""
-    if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
+    if ams_id is not None and (
+        isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0
+    ):
         return error_result(
             f"Invalid ams_id {ams_id!r}; expected non-negative integer >= 0.",
             error_code="invalid_ams_id",
@@ -848,6 +1227,17 @@ def handle_app_start_ams_drying(
     caller_24v = has_external_24v_adapter is True
     cal_profile = load_calibration_profile(repo_root=server.repo_root)
 
+    if ams_id is not None:
+        resolved_ams_id = ams_id
+    else:
+        try:
+            tel_snap = server.adapter.get_telemetry()
+            resolved_ams_id = (
+                tel_snap.primary_ams_id if tel_snap.primary_ams_id is not None else 0
+            )
+        except Exception:
+            resolved_ams_id = 0
+
     try:
         gate = server.adapter.start_ams_drying(
             temp_c,
@@ -872,7 +1262,7 @@ def handle_app_start_ams_drying(
                         f"Printer adapter failed starting AMS dry "
                         f"{_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h"
                     ),
-                    details={"ams_id": ams_id, "error": str(exc)},
+                    details={"ams_id": resolved_ams_id, "error": str(exc)},
                 ),
             )
         return error_result(
@@ -886,7 +1276,7 @@ def handle_app_start_ams_drying(
             server,
             proj_dir,
             pla_confirmed=pla_confirmed,
-            ams_id=ams_id,
+            ams_id=resolved_ams_id,
             temp_c=temp_c,
             duration_h=duration_h,
             summary=f"Blocked AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
@@ -900,7 +1290,7 @@ def handle_app_start_ams_drying(
         proj_dir,
         "started",
         pla_confirmed=pla_confirmed,
-        ams_id=ams_id,
+        ams_id=resolved_ams_id,
         temp_c=temp_c,
         duration_h=duration_h,
     )
@@ -914,7 +1304,7 @@ def handle_app_start_ams_drying(
                 status="ok",
                 summary=f"Started AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
                 details={
-                    "ams_id": ams_id,
+                    "ams_id": resolved_ams_id,
                     "temp_c": temp_c,
                     "duration_h": duration_h,
                     "rotate_tray": rotate_flag,
@@ -1472,22 +1862,22 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         name="stage_print_job",
         title="Stage Print Job (No Physical Actuation)",
         description=(
-            "Verify Tier 1/2/3 proofs and SHA-256 of plate.gcode.3mf, and stage "
-            "prints/pNNN/staged.json for human confirmation in 3D Studio. Never starts printing."
+            "Verify strict Tier 1/2/3 PASS proofs and SHA-256 of plate.gcode.3mf, auto-lock "
+            "the iteration, and stage prints/pNNN/staged.json for human confirmation in 3D "
+            "Studio. Never starts printing; T1_express Tier 3 waiver is human-only via "
+            "app_waive_tier3_review."
         ),
     )
     def tool_stage_print_job(
         project_id: str,
         iteration: str,
         material_info: dict[str, Any] | None = None,
-        require_tier3_pass: bool = True,
     ) -> types.CallToolResult:
         return handle_stage_print_job(
             server,
             project_id=project_id,
             iteration=iteration,
             material_info=material_info,
-            require_tier3_pass=require_tier3_pass,
         )
 
     @server.tool(
@@ -1502,7 +1892,7 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         target_material: str,
         temp_c: float,
         duration_h: float,
-        ams_id: int = 0,
+        ams_id: int | None = None,
         project_id: str | None = None,
         rotate_tray: bool = False,
         has_external_24v_adapter: bool = False,
@@ -1550,9 +1940,9 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         name="pause_print",
         title="Pause Active Print (Fail-Closed Evidence Gate)",
         description=(
-            "Pause a RUNNING Bambu P2S print job (reversible). Requires >= 2 distinct existing "
-            "image evidence frames (visual), verified live critical HMS/thermal telemetry, or "
-            "human_requested=True."
+            "Pause a RUNNING Bambu P2S print job (reversible). Strictly requires >= 2 distinct "
+            "existing image evidence frames (visual) or verified live critical HMS/thermal "
+            "telemetry. Manual human pause is exposed exclusively via app_pause_print."
         ),
     )
     def tool_pause_print(
@@ -1578,9 +1968,6 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
                 )
             ),
         ] = None,
-        human_requested: Annotated[
-            bool, Field(description="True only when the human explicitly requested a pause.")
-        ] = False,
     ) -> types.CallToolResult:
         return handle_pause_print(
             server,
@@ -1588,7 +1975,25 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
             reason=reason,
             evidence_frames=evidence_frames,
             evidence_kind=evidence_kind,
-            human_requested=human_requested,
+        )
+
+    @server.tool(
+        name="app_pause_print",
+        title="Pause Active Print (App-Only)",
+        description=(
+            "Human-only manual print pause gate for an active RUNNING or PREPARE Bambu P2S "
+            "print job (requires UI session token or Touch ID confirmation)."
+        ),
+        meta=APP_ONLY_META,
+    )
+    def tool_app_pause_print(
+        project_id: str | None = None,
+        reason: str = "Paused by user in 3D Studio",
+    ) -> types.CallToolResult:
+        return handle_app_pause_print(
+            server,
+            project_id=project_id,
+            reason=reason,
         )
 
     @server.tool(
@@ -1627,7 +2032,7 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         human_pla_removed_confirmed: bool = False,
         has_external_24v_adapter: bool = False,
         rotate_tray: bool = False,
-        ams_id: int = 0,
+        ams_id: int | None = None,
         project_id: str | None = None,
     ) -> types.CallToolResult:
         return handle_app_start_ams_drying(
@@ -1760,17 +2165,59 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
             dismiss=dismiss,
         )
 
+    @server.tool(
+        name="app_waive_tier3_review",
+        title="Waive Tier 3 Critic Review (T1_express Only, App-Only)",
+        description=(
+            "Human-only T1_express Tier 3 critic review waiver (requires UI session token or "
+            "Touch ID). Strictly rejects T2_studio projects and Tier 3 FAIL verdicts; verifies "
+            "Tier 1/2 proofs, auto-locks the iteration, and binds an authenticated waiver to "
+            "the staged print ticket."
+        ),
+        meta=APP_ONLY_META,
+    )
+    def tool_app_waive_tier3_review(
+        project_id: str,
+        iteration: str,
+        reason: str,
+        material_info: dict[str, Any] | None = None,
+        print_id: str | None = None,
+    ) -> types.CallToolResult:
+        return handle_app_waive_tier3_review(
+            server,
+            project_id=project_id,
+            iteration=iteration,
+            reason=reason,
+            material_info=material_info,
+            print_id=print_id,
+        )
+
+    server.register_app_tool_handler("app_start_print", tool_app_start_print)
+    server.register_app_tool_handler("app_start_ams_drying", tool_app_start_ams_drying)
+    server.register_app_tool_handler("app_capture_bed_snapshot", tool_app_capture_bed_snapshot)
+    server.register_app_tool_handler("app_pause_print", tool_app_pause_print)
+    server.register_app_tool_handler("app_resume_print", tool_app_resume_print)
+    server.register_app_tool_handler("app_stop_print", tool_app_stop_print)
+    server.register_app_tool_handler("app_skip_objects", tool_app_skip_objects)
+    server.register_app_tool_handler("app_set_chamber_light", tool_app_set_chamber_light)
+    server.register_app_tool_handler(
+        "app_acknowledge_watchdog_alert", tool_app_acknowledge_watchdog_alert
+    )
+    server.register_app_tool_handler("app_waive_tier3_review", tool_app_waive_tier3_review)
+
 
 __all__ = [
     "PauseEvidenceKind",
     "handle_app_acknowledge_watchdog_alert",
     "handle_app_capture_bed_snapshot",
+    "handle_app_pause_print",
     "handle_app_resume_print",
     "handle_app_set_chamber_light",
     "handle_app_skip_objects",
     "handle_app_start_ams_drying",
     "handle_app_start_print",
     "handle_app_stop_print",
+    "handle_app_waive_tier3_review",
     "handle_get_print_monitor_status",
     "handle_get_printer_telemetry",
     "handle_pause_print",

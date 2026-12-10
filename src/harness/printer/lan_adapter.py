@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -21,6 +22,8 @@ import paho.mqtt.client as mqtt
 
 from harness.config import P2S_FTPS_PORT, P2S_MQTT_PORT, P2S_RTSPS_PORT
 from harness.contracts import (
+    MAX_AMS_SLOT,
+    VT_TRAY_SLOT,
     PrinterConnectionMode,
     PrinterRunState,
     PrinterTelemetrySnapshot,
@@ -36,6 +39,7 @@ from harness.printer.ftps import (
 from harness.printer.keychain import CredentialStore, PrinterCredentials
 from harness.printer.telemetry import (
     deep_merge_bambu_state,
+    normalize_plate_type,
     parse_p2s_telemetry_payload,
     redact_secrets,
 )
@@ -44,6 +48,172 @@ logger = logging.getLogger(__name__)
 _MAX_BED_SNAPSHOT_BYTES: Final[int] = 10 * 1024 * 1024  # 10 MiB hard download/frame cap
 _LISTENER_QUEUE_MAXSIZE: Final[int] = 128
 _DEFAULT_HTTPX_GET: Final[Any] = httpx.get
+_HARNESS_TO_BAMBU_BED_TYPE: Final[dict[str, str]] = {
+    "textured_pei": "textured_plate",
+    "smooth_pei": "hot_plate",
+    "engineering_plate": "eng_plate",
+    "cool_plate": "cool_plate",
+}
+_AMS_HT_UNVERIFIED_MIN_ID: Final[int] = 128
+
+
+def _to_bambu_bed_type(plate_type: str | None) -> str:
+    """Convert canonical harness plate type (or Bambu alias) to MQTT ``bed_type`` wire value."""
+    norm = normalize_plate_type(plate_type)
+    return _HARNESS_TO_BAMBU_BED_TYPE.get(norm, "auto")
+
+
+def _extract_plate_md5_from_3mf_bytes(
+    plate_bytes: bytes,
+    plate_gcode_param: str = "Metadata/plate_1.gcode",
+) -> str:
+    """Extract 32-char hex MD5 from ``Metadata/plate_N.gcode.md5`` inside a ``.gcode.3mf``."""
+    target_member = f"{plate_gcode_param}.md5".lower()
+    try:
+        with zipfile.ZipFile(io.BytesIO(plate_bytes), "r") as zf:
+            for name in zf.namelist():
+                if name.lower() == target_member:
+                    raw = zf.read(name).decode("ascii", errors="ignore").strip()
+                    if len(raw) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in raw):
+                        return raw.upper()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        pass
+    return ""
+
+
+def build_positional_ams_mapping(
+    staged_ticket: StagedPrintTicket,
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    ams_id: int | None = None,
+) -> list[int]:
+    """Build Bambu MQTT positional ``ams_mapping`` from 1-based slicer filament slots.
+
+    Creates ``[-1] * max_slot`` and places ``(ams_id * 4) + tray_id`` at index ``slot - 1``
+    for each used 1-based slicer filament slot (supporting multi-AMS slots ``1..16`` across
+    AMS units ``0..3``). Fails closed when ``vt_tray=254`` is requested under AMS mapping,
+    when ``ams_id >= 128`` (AMS HT / unverified mapping), or when any required tray is missing
+    or empty.
+    """
+    if (
+        VT_TRAY_SLOT in staged_ticket.required_ams_slots
+        or VT_TRAY_SLOT in staged_ticket.filament_slots
+    ):
+        raise ValueError(
+            "FAIL-CLOSED: External spool (vt_tray slot 254) cannot be mapped via AMS "
+            "build_positional_ams_mapping; use use_ams=False"
+        )
+
+    raw_slots = (
+        list(staged_ticket.filament_slots)
+        if staged_ticket.filament_slots
+        else list(staged_ticket.required_ams_slots)
+    )
+    if not raw_slots and staged_ticket.filament_usage:
+        raw_slots = sorted({u.slot for u in staged_ticket.filament_usage})
+    if not raw_slots:
+        raw_slots = [1]
+
+    clean_slots: list[int] = []
+    for raw_slot in raw_slots:
+        if (
+            isinstance(raw_slot, bool)
+            or not isinstance(raw_slot, int)
+            or not (1 <= raw_slot <= MAX_AMS_SLOT)
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED: Invalid 1-based AMS filament slot {raw_slot!r} "
+                f"(expected 1..{MAX_AMS_SLOT})"
+            )
+        if raw_slot not in clean_slots:
+            clean_slots.append(raw_slot)
+    clean_slots.sort()
+
+    resolved_ams_id = ams_id
+    if resolved_ams_id is None:
+        if telemetry.primary_ams_id is not None:
+            resolved_ams_id = telemetry.primary_ams_id
+        elif telemetry.ams_trays:
+            resolved_ams_id = telemetry.ams_trays[0].ams_id
+        else:
+            resolved_ams_id = 0
+
+    if (
+        isinstance(resolved_ams_id, bool)
+        or not isinstance(resolved_ams_id, int)
+        or resolved_ams_id < 0
+    ):
+        raise ValueError(f"Invalid AMS unit id: {resolved_ams_id!r}")
+    if resolved_ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+        raise ValueError(
+            f"FAIL-CLOSED: AMS unit id {resolved_ams_id} (>= {_AMS_HT_UNVERIFIED_MIN_ID}, "
+            "AMS HT / unverified mapping) cannot be mapped automatically to ams_mapping"
+        )
+
+    max_slot = max(clean_slots)
+    is_multi_ams = max_slot > 4
+    low_slot_ams_id = 0 if (is_multi_ams and ams_id is None) else resolved_ams_id
+    scoped_trays = {
+        tray.slot: tray for tray in telemetry.ams_trays if tray.ams_id == low_slot_ams_id
+    }
+    mapping = [-1] * max_slot
+    for slot in clean_slots:
+        if slot <= 4:
+            tray = scoped_trays.get(slot)
+            if tray is None or not tray.present:
+                raise ValueError(
+                    f"FAIL-CLOSED: Required AMS slot {slot} on AMS unit {low_slot_ams_id} "
+                    "is missing or empty in live telemetry"
+                )
+            if tray.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+                raise ValueError(
+                    f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {tray.ams_id} "
+                    f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
+                )
+            tray_id = tray.tray_id if tray.tray_id is not None else (slot - 1)
+            if not (0 <= tray_id <= 3):
+                raise ValueError(
+                    f"FAIL-CLOSED: Unsupported tray_id {tray_id} for AMS slot {slot} "
+                    f"on AMS unit {low_slot_ams_id}"
+                )
+            mapping[slot - 1] = (low_slot_ams_id * 4) + tray_id
+            continue
+
+        target_ams_id = (slot - 1) // 4
+        target_tray_id = (slot - 1) % 4
+        target_local_slot = target_tray_id + 1
+        matched = next(
+            (
+                t
+                for t in telemetry.ams_trays
+                if 0 <= t.ams_id <= 3
+                and t.ams_id == target_ams_id
+                and (
+                    t.slot == slot
+                    or t.slot == target_local_slot
+                    or t.tray_id == target_tray_id
+                )
+            ),
+            None,
+        )
+        if matched is None or not matched.present:
+            raise ValueError(
+                f"FAIL-CLOSED: Required AMS slot {slot} (AMS {target_ams_id} slot "
+                f"{target_local_slot}) is missing or empty in live telemetry"
+            )
+        if matched.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+            raise ValueError(
+                f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {matched.ams_id} "
+                f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
+            )
+        resolved_tray_id = matched.tray_id if matched.tray_id is not None else target_tray_id
+        if not (0 <= resolved_tray_id <= 3):
+            raise ValueError(
+                f"FAIL-CLOSED: Unsupported tray_id {resolved_tray_id} for AMS slot {slot} "
+                f"on AMS unit {target_ams_id}"
+            )
+        mapping[slot - 1] = (target_ams_id * 4) + resolved_tray_id
+    return mapping
 
 
 def _validate_bed_snapshot_image(raw: bytes) -> None:
@@ -190,20 +360,37 @@ class BambuP2SLanAdapter(PrinterAdapter):
         use_ams: bool = True,
         ams_mapping: list[int] | None = None,
         plate_gcode_param: str = "Metadata/plate_1.gcode",
+        file: str | None = None,
+        md5: str = "",
+        bed_type: str | None = None,
+        layer_inspect: bool = True,
     ) -> dict[str, Any]:
         """Build MQTT ``project_file`` payload to start an uploaded ``.gcode.3mf``."""
+        if file is not None and file.strip():
+            file_basename = Path(file.strip()).name
+        else:
+            parsed_path = urllib.parse.urlsplit(plate_uri).path or plate_uri
+            file_basename = Path(parsed_path).name
         return {
             "print": {
                 "sequence_id": self._next_seq(),
                 "command": "project_file",
                 "param": plate_gcode_param,
+                "file": file_basename,
                 "url": plate_uri,
                 "subtask_name": subtask_name,
+                "project_id": "0",
+                "profile_id": "0",
+                "task_id": "0",
+                "subtask_id": "0",
+                "md5": md5,
+                "bed_type": _to_bambu_bed_type(bed_type),
                 "use_ams": use_ams,
                 "ams_mapping": list(ams_mapping) if ams_mapping is not None else [0],
                 "bed_leveling": True,
                 "flow_cali": False,
                 "vibration_cali": False,
+                "layer_inspect": bool(layer_inspect),
                 "timelapse": False,
             }
         }
@@ -596,17 +783,51 @@ class BambuP2SLanAdapter(PrinterAdapter):
         ams_mapping: list[int] | None,
     ) -> None:
         _ = plate_path
+        if use_ams and (
+            VT_TRAY_SLOT in staged_ticket.required_ams_slots
+            or VT_TRAY_SLOT in staged_ticket.filament_slots
+        ):
+            raise ValueError(
+                "FAIL-CLOSED: External spool (vt_tray slot 254) ticket cannot execute with "
+                "use_ams=True; pass use_ams=False (or omit use_ams to auto-select external spool)"
+            )
+        if ams_mapping is not None:
+            mapping = list(ams_mapping)
+        elif use_ams:
+            mapping = build_positional_ams_mapping(staged_ticket, self.get_telemetry())
+        else:
+            raw_slots = (
+                list(staged_ticket.filament_slots)
+                if staged_ticket.filament_slots
+                else list(staged_ticket.required_ams_slots)
+            )
+            valid_slots = sorted(
+                {
+                    s
+                    for s in raw_slots
+                    if not isinstance(s, bool)
+                    and isinstance(s, int)
+                    and 1 <= s <= MAX_AMS_SLOT
+                }
+            )
+            if valid_slots:
+                mapping = [-1] * max(valid_slots)
+                for s in valid_slots:
+                    mapping[s - 1] = VT_TRAY_SLOT
+            else:
+                mapping = [VT_TRAY_SLOT]
+
+        plate_md5 = _extract_plate_md5_from_3mf_bytes(plate_bytes)
         remote_uri = self._upload_plate_bytes(plate_bytes, remote_name)
-        mapping = (
-            ams_mapping
-            if ams_mapping is not None
-            else [max(0, s - 1) for s in staged_ticket.required_ams_slots] or [0]
-        )
         cmd = self.build_project_file_command(
             remote_uri,
             subtask_name=staged_ticket.ticket_id,
             use_ams=use_ams,
             ams_mapping=mapping,
+            file=remote_name,
+            md5=plate_md5,
+            bed_type=staged_ticket.expected_plate_type,
+            layer_inspect=True,
         )
         self._publish(cmd)
         # Optimistically mark PREPARE under lock until live MQTT reflects RUNNING,
@@ -774,9 +995,12 @@ class BambuP2SLanAdapter(PrinterAdapter):
             rtsp_url = (
                 f"rtsps://bblp:{quoted_code}@{creds.ip}:{self._rtsps_port}/streaming/live/1"
             )
-            # Deliver the RTSPS URL via stdin ffconcat script so access_code NEVER appears
-            # in process argv (`ps aux`), environment variables, or temporary files.
-            ffconcat_stdin = f"ffconcat version 1.0\nfile '{rtsp_url}'\n".encode()
+            # Deliver the RTSPS URL and transport option via stdin ffconcat script so:
+            # 1) access_code NEVER appears in process argv (`ps aux`), env, or temp files;
+            # 2) ffmpeg concat demuxer accepts `option rtsp_transport tcp` strictly AFTER `file`.
+            ffconcat_stdin = (
+                f"ffconcat version 1.0\nfile '{rtsp_url}'\noption rtsp_transport tcp\n"
+            ).encode()
             is_png = output_path.suffix.lower() == ".png"
             codec_args = ["-vcodec", "png"] if is_png else ["-vcodec", "mjpeg", "-q:v", "2"]
             cmd = [
@@ -790,8 +1014,6 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 "concat",
                 "-safe",
                 "0",
-                "-rtsp_transport",
-                "tcp",
                 "-i",
                 "pipe:0",
                 "-frames:v",
@@ -843,4 +1065,4 @@ class BambuP2SLanAdapter(PrinterAdapter):
             return output_path
 
 
-__all__ = ["BambuP2SLanAdapter"]
+__all__ = ["BambuP2SLanAdapter", "build_positional_ams_mapping"]

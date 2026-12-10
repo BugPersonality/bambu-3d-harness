@@ -25,6 +25,11 @@ MIN_STANDALONE_THIN_AREA_MM2: float = 0.02
 THIN_CORE_EROSION_MM: float = 0.02
 WALL_EPS_MM: float = 0.005
 
+# Vertical-persistence thresholds rejecting isolated grazing chamfer/crest slivers (hz ± 0.08 mm)
+MIN_SINGLE_SLICE_THIN_AREA_MM2: float = 1.5
+MIN_PERSISTENT_THIN_Z_SPAN_MM: float = 0.35
+THIN_PERSISTENCE_XY_BUFFER_MM: float = 0.6
+
 
 def iter_polygons(geom: BaseGeometry) -> list[Polygon]:
     """Extract all non-empty ``Polygon`` components from any Shapely geometry."""
@@ -129,6 +134,81 @@ def morphological_thin_overlay(geom: BaseGeometry, width_mm: float) -> BaseGeome
     if not polys:
         return Polygon()
     return shapely.unary_union(polys)
+
+
+def filter_persistent_thin_regions(
+    detections: list[tuple[float, Polygon]],
+    *,
+    min_single_area_mm2: float = MIN_SINGLE_SLICE_THIN_AREA_MM2,
+    min_z_span_mm: float = MIN_PERSISTENT_THIN_Z_SPAN_MM,
+    xy_buffer_mm: float = THIN_PERSISTENCE_XY_BUFFER_MM,
+    max_z_gap_mm: float = 1.5,
+) -> list[tuple[float, Polygon]]:
+    """Reject isolated single-slice grazing chamfer/crest slivers lacking vertical persistence.
+
+    A thin-region cluster is retained iff either:
+    - It persists across ``>= 2`` distinct Z-slices spanning at least ``min_z_span_mm``
+      (connected within ``xy_buffer_mm`` in XY across slices at most ``max_z_gap_mm`` apart), OR
+    - At least one polygon in the cluster has area ``>= min_single_area_mm2`` (a genuine
+      wide thin web/membrane rather than a grazing chamfer or rib-crest tip).
+    """
+    n = len(detections)
+    if n == 0:
+        return []
+
+    ordered = sorted(range(n), key=lambda i: detections[i][0])
+    zs = [float(detections[i][0]) for i in ordered]
+    polys = [detections[i][1] for i in ordered]
+    bboxes = [p.bounds for p in polys]
+
+    parent = list(range(n))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    buf_sq = xy_buffer_mm * xy_buffer_mm
+    for i in range(n):
+        zi = zs[i]
+        bi = bboxes[i]
+        pi = polys[i]
+        for j in range(i + 1, n):
+            dz = zs[j] - zi
+            if dz > max_z_gap_mm:
+                break
+            if dz <= 1e-6:
+                continue
+            bj = bboxes[j]
+            dx = max(0.0, bi[0] - bj[2], bj[0] - bi[2])
+            dy = max(0.0, bi[1] - bj[3], bj[1] - bi[3])
+            if dx * dx + dy * dy > buf_sq:
+                continue
+            if pi.distance(polys[j]) <= xy_buffer_mm:
+                _union(i, j)
+
+    groups: dict[int, list[int]] = {}
+    for idx in range(n):
+        groups.setdefault(_find(idx), []).append(idx)
+
+    kept_flags = [False] * n
+    for members in groups.values():
+        distinct_z = sorted({round(zs[m], 4) for m in members})
+        z_span = (distinct_z[-1] - distinct_z[0]) if len(distinct_z) >= 2 else 0.0
+        max_area = max(float(polys[m].area) for m in members)
+        if (len(distinct_z) >= 2 and z_span >= min_z_span_mm - 1e-6) or (
+            max_area >= min_single_area_mm2
+        ):
+            for m in members:
+                kept_flags[m] = True
+
+    return [(zs[idx], polys[idx]) for idx in range(n) if kept_flags[idx]]
 
 
 def fill_triangular_pinholes(tm: trimesh.Trimesh) -> bool:
@@ -377,15 +457,19 @@ def slice_plane_to_shapely(
 
 
 __all__ = [
+    "MIN_PERSISTENT_THIN_Z_SPAN_MM",
+    "MIN_SINGLE_SLICE_THIN_AREA_MM2",
     "MIN_STANDALONE_THIN_AREA_MM2",
     "MIN_THIN_AREA_MM2",
     "MIN_THIN_CORE_AREA_MM2",
     "THIN_CORE_EROSION_MM",
+    "THIN_PERSISTENCE_XY_BUFFER_MM",
     "WALL_EPS_MM",
     "build_manifold_safe",
     "build_manifold_with_repair",
     "cross_section_to_shapely",
     "fill_triangular_pinholes",
+    "filter_persistent_thin_regions",
     "iter_polygons",
     "morphological_thin_overlay",
     "morphological_thin_regions",

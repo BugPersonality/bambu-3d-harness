@@ -4,7 +4,9 @@ import { parseGlbAssetExtras } from "../src/lib/modelLoader.ts";
 import {
   extractStructuredPayload,
   extractTextFromToolResult,
+  McpIframeTransport,
   parseQueryConfig,
+  StandaloneHttpTransport,
   StudioMcpBridge,
 } from "../src/lib/mcpBridge.ts";
 import {
@@ -214,4 +216,148 @@ test("viewportReducer handles caliper, escape, spool override, and render-pack v
   });
   assert.deepEqual(state.section, { axis: "x", offsetMm: 12.5, invert: false });
   assert.equal(state.showOverhang, false);
+});
+
+test("McpIframeTransport reads harness-ui-token into private closure, removes DOM meta, and attaches token on app_* calls", async () => {
+  let removed = false;
+  const fakeMeta = {
+    getAttribute(name: string) {
+      return name === "content" ? "tok-256bit-secret-value" : null;
+    },
+    remove() {
+      removed = true;
+    },
+  };
+  const fakeDoc = {
+    querySelector(sel: string) {
+      return sel === 'meta[name="harness-ui-token"]' ? fakeMeta : null;
+    },
+  };
+
+  const transport = new McpIframeTransport({ doc: fakeDoc });
+  assert.equal(removed, true);
+  assert.equal(transport.hasSessionToken(), true);
+  // Raw token must never leak via enumerable properties or JSON serialization
+  assert.equal(JSON.stringify(transport).includes("tok-256bit-secret-value"), false);
+
+  const appParams = transport.buildToolCallParams("app_start_print", {
+    project_id: "p1",
+    print_id: "p001",
+  });
+  assert.equal(appParams.arguments._ui_token, "tok-256bit-secret-value");
+  assert.equal(appParams._meta?.harness_ui_token, "tok-256bit-secret-value");
+
+  // Non-app tools never receive the UI token
+  const nonAppParams = transport.buildToolCallParams("get_printer_telemetry", {});
+  assert.equal("_ui_token" in nonAppParams.arguments, false);
+  assert.equal(nonAppParams._meta, undefined);
+});
+
+test("StandaloneHttpTransport enforces loopback origin, Touch ID unlock, intent header, and 401 relock", async () => {
+  assert.throws(
+    () => new StandaloneHttpTransport("https://evil.example.com"),
+    /loopback http origin/
+  );
+
+  const requests: Array<{ url: string; init: RequestInit | undefined }> = [];
+  let serverUnlocked = false;
+
+  const fakeFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input.toString();
+    requests.push({ url, init });
+
+    if (url.endsWith("/api/ui-auth/status")) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          standalone_auth_available: true,
+          unlocked: serverUnlocked,
+          expires_in_s: serverUnlocked ? 900 : 0,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/api/ui-auth/unlock")) {
+      serverUnlocked = true;
+      return new Response(
+        JSON.stringify({ ok: true, unlocked: true, expires_in_s: 900, message: "Unlocked" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/api/ui-actions/app_pause_print")) {
+      if (!serverUnlocked) {
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            isError: true,
+            error: "ui_session_locked",
+            message: "Locked",
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          isError: false,
+          content: [{ type: "text", text: "Paused via Touch ID" }],
+          structuredContent: { ok: true, paused: true },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, unlocked: false }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  }) as typeof fetch;
+
+  const bridge = new StudioMcpBridge({
+    querySearch: "",
+    locationOrigin: "http://127.0.0.1:8765",
+    fetchImpl: fakeFetch,
+  });
+
+  const caps0 = await bridge.initialize({ onStatePayload: () => {} });
+  assert.equal(caps0.standalone, true);
+  assert.equal(caps0.transportMode, "standalone-http");
+  assert.equal(caps0.standaloneAuthAvailable, true);
+  assert.equal(caps0.standaloneUnlocked, false);
+
+  // Calling pausePrint while locked fails closed locally without firing POST /api/ui-actions/*
+  const lockedPause = await bridge.pausePrint("proj-1", "test");
+  assert.equal(lockedPause.ok, false);
+  assert.equal(requests.some((r) => r.url.includes("/api/ui-actions/")), false);
+
+  // Unlock sends POST /api/ui-auth/unlock with credentials=same-origin & X-Harness-UI-Intent=1
+  const unlockRes = await bridge.unlockStandalone();
+  assert.equal(unlockRes.ok, true);
+  assert.equal(bridge.getCapabilities().standaloneUnlocked, true);
+  const unlockReq = requests.find((r) => r.url.endsWith("/api/ui-auth/unlock"));
+  assert.ok(unlockReq);
+  assert.equal(unlockReq.init?.credentials, "same-origin");
+  assert.equal(
+    (unlockReq.init?.headers as Record<string, string>)["X-Harness-UI-Intent"],
+    "1"
+  );
+
+  // Unlocked pausePrint calls POST /api/ui-actions/app_pause_print without human_requested
+  const pauseOk = await bridge.pausePrint("proj-1", "User pause");
+  assert.equal(pauseOk.ok, true);
+  const pauseReq = requests.find((r) => r.url.endsWith("/api/ui-actions/app_pause_print"));
+  assert.ok(pauseReq);
+  assert.equal(pauseReq.init?.credentials, "same-origin");
+  assert.equal(
+    (pauseReq.init?.headers as Record<string, string>)["X-Harness-UI-Intent"],
+    "1"
+  );
+  const pauseBody = JSON.parse(String(pauseReq.init?.body));
+  assert.deepEqual(pauseBody, { project_id: "proj-1", reason: "User pause" });
+  assert.equal("human_requested" in pauseBody, false);
+
+  // Simulated server session expiry (401 ui_session_locked) flips standaloneUnlocked back to false
+  serverUnlocked = false;
+  const expiredPause = await bridge.pausePrint("proj-1", "Expired");
+  assert.equal(expiredPause.ok, false);
+  assert.equal(bridge.getCapabilities().standaloneUnlocked, false);
 });

@@ -1,7 +1,9 @@
 """Deterministic Track A export pipeline: STEP, STL, Bambu 3MF, and glTF 2.0 GLB.
 
 Enforces the frozen cross-stage coordinate contract:
-- ``model.step``, ``model.3mf``, ``model.stl``: strictly CAD Z-up, millimeters, ``Z_min = 0.0``.
+- ``model.step``, ``model.3mf``, ``model.stl``: strictly CAD Z-up, millimeters,
+  XY-centered on ``(0, 0)`` within ``[-128, +128]`` (default ``center_xy=True``)
+  and seated at ``Z_min = 0.0`` (default ``seat_on_bed=True``).
 - ``preview.glb``: strictly glTF 2.0 Y-up, meters (``(x*0.001, z*0.001, -y*0.001)``),
   with exact ``asset.extras`` matching :class:`harness.contracts.GlbAssetExtras` and
   inclusive 0-based ``[first_tri, last_tri]`` B-Rep face ranges.
@@ -12,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import build123d as bd
 import numpy as np
@@ -22,6 +25,7 @@ from OCP.gp import gp_Dir
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopLoc import TopLoc_Location
 
+from harness.cad_lib.joints import safe_edge_radius
 from harness.cad_lib.profiles import (
     get_ams_slot_config,
     get_default_ams_slot,
@@ -39,11 +43,13 @@ from harness.contracts import (
     MaterialId,
 )
 from harness.io_atomic import sha256_file as compute_file_sha256
+from harness.mesh.export import IterationExportBundle, PlateSpec
 from harness.mesh.glb import (
     CHUNK_TYPE_BIN,
     CHUNK_TYPE_JSON,
     GLB_MAGIC,
     GLB_VERSION,
+    apply_z_band_colors_to_mesh,
     normalize_glb,
     read_glb_extras,
     read_glb_json,
@@ -61,7 +67,18 @@ from harness.mesh.io import (
     gltf_to_cad_points,
     load_mesh_file,
 )
+from harness.mesh.threemf import (
+    AmsSlotOverride,
+    ThreeMFObjectSpec,
+    ThreeMFPartSpec,
+    ZColorBand,
+    is_valid_ams_slot,
+    write_bambu_3mf,
+)
 from harness.mesh.threemf import inject_bambu_3mf_metadata as _inject_bambu_3mf_metadata
+
+if TYPE_CHECKING:
+    import manifold3d
 
 
 @dataclass(frozen=True)
@@ -96,6 +113,7 @@ class ExportResult:
     solid_count: int
     triangle_count: int
     glb_extras: GlbAssetExtras
+    export_xy_shift_mm: tuple[float, float] = (0.0, 0.0)
 
 
 def _safe_face_normal(
@@ -321,6 +339,57 @@ def tessellate_brep_shape(
     )
 
 
+def brep_to_manifold(
+    shape: bd.Shape | Sequence[bd.Shape],
+    linear_deflection: float = 0.05,
+    angular_deflection: float = 0.1,
+) -> manifold3d.Manifold:
+    """Convert a ``build123d`` B-Rep shape directly into a watertight ``manifold3d.Manifold``.
+
+    Eliminates ad-hoc temporary STL round-trips in Track C CAD+TopOpt hybrid scripts while
+    honoring both ``linear_deflection`` (mm) and ``angular_deflection`` (rad).
+    """
+    import trimesh
+
+    from harness.mesh.slicing import build_manifold_with_repair
+
+    if linear_deflection <= 0.0 or angular_deflection <= 0.0:
+        raise ValueError("linear_deflection and angular_deflection must be positive")
+
+    tess = tessellate_brep_shape(
+        shape,
+        linear_deflection=linear_deflection,
+        angular_deflection=angular_deflection,
+    )
+    tm = trimesh.Trimesh(
+        vertices=np.asarray(tess.vertices_cad_mm, dtype=np.float64),
+        faces=np.asarray(tess.triangles, dtype=np.int64),
+        process=True,
+    )
+    if float(tm.volume) < 0.0:
+        tm.invert()
+    _, mf, _, is_mf, _ = build_manifold_with_repair(tm)
+    if mf is None or not is_mf or mf.is_empty():
+        raise ValueError("Failed to convert B-Rep shape into a watertight manifold3d.Manifold")
+    return mf
+
+
+def _resolve_color_for_slot(
+    slot: int,
+    cal: CalibrationProfile,
+    ams_overrides: dict[int, AmsSlotOverride] | None,
+    explicit_hex: str | None = None,
+) -> str | None:
+    if explicit_hex:
+        return explicit_hex
+    if ams_overrides and slot in ams_overrides and ams_overrides[slot].color_hex:
+        return ams_overrides[slot].color_hex
+    try:
+        return get_ams_slot_config(slot, profile=cal).color_hex
+    except KeyError:
+        return None
+
+
 def export_iteration_artifacts(
     shape: bd.Shape | Sequence[bd.Shape],
     out_dir: Path | str,
@@ -328,16 +397,21 @@ def export_iteration_artifacts(
     *,
     part_slots: Sequence[int] | None = None,
     part_materials: Sequence[str | MaterialId] | None = None,
+    part_colors_hex: Sequence[str | None] | None = None,
     linear_deflection: float = MESH_DEFLECTION_MM,
     angular_deflection: float = 0.05,
     seat_on_bed: bool = True,
-    center_xy: bool = False,
+    center_xy: bool = True,
+    z_color_swaps: Sequence[ZColorBand] = (),
+    ams_overrides: dict[int, AmsSlotOverride] | None = None,
+    print_sequence: str | None = None,
     profile: CalibrationProfile | None = None,
 ) -> ExportResult:
     """Export canonical Track A artifacts to ``out_dir``: STEP, STL, Bambu 3MF, and GLB.
 
-    - ``model.step``, ``model.stl``, ``model.3mf`` are strictly Z-up millimeters
-      (seated flat at ``Z_min = 0.0`` when ``seat_on_bed=True``).
+    - ``model.step``, ``model.stl``, ``model.3mf`` are strictly Z-up millimeters,
+      centered on XY ``(0, 0)`` within ``[-128, +128]`` when ``center_xy=True`` and
+      seated flat at ``Z_min = 0.0`` when ``seat_on_bed=True``.
     - ``preview.glb`` is strictly glTF 2.0 Y-up meters produced via native C++ OCCT
       tessellation + :func:`normalize_glb`, embedding ``GlbAssetExtras`` and exact
       inclusive ``[first_tri, last_tri]`` ``brep_faces`` metadata.
@@ -350,9 +424,9 @@ def export_iteration_artifacts(
     raw_items = _normalize_shapes_list(shape)
     compound_raw = bd.Compound(children=raw_items) if len(raw_items) > 1 else raw_items[0]
     bb = compound_raw.bounding_box()
-    dx = -0.5 * (bb.min.X + bb.max.X) if center_xy else 0.0
-    dy = -0.5 * (bb.min.Y + bb.max.Y) if center_xy else 0.0
-    dz = -bb.min.Z if seat_on_bed else 0.0
+    dx = -0.5 * float(bb.min.X + bb.max.X) if center_xy else 0.0
+    dy = -0.5 * float(bb.min.Y + bb.max.Y) if center_xy else 0.0
+    dz = -float(bb.min.Z) if seat_on_bed else 0.0
 
     shift = bd.Pos(dx, dy, dz)
     needs_shift = abs(dx) > 1e-9 or abs(dy) > 1e-9 or abs(dz) > 1e-9
@@ -373,12 +447,16 @@ def export_iteration_artifacts(
         part_names.append(label)
 
         slot = int(part_slots[idx]) if part_slots and idx < len(part_slots) else default_slot
-        if not (1 <= slot <= 4):
-            raise ValueError(f"AMS slot index must be in 1..4, got {slot}")
+        if not is_valid_ams_slot(slot):
+            raise ValueError(f"AMS slot index must be in 1..16 or 254 (vt_tray), got {slot}")
         resolved_slots.append(slot)
 
         if part_materials and idx < len(part_materials):
             p_mat = normalize_material_id(part_materials[idx])
+        elif ams_overrides and slot in ams_overrides and ams_overrides[slot].material_id:
+            ov_mat = ams_overrides[slot].material_id
+            assert ov_mat is not None
+            p_mat = normalize_material_id(ov_mat)
         else:
             try:
                 p_mat = normalize_material_id(get_ams_slot_config(slot, profile=cal).material_id)
@@ -386,14 +464,17 @@ def export_iteration_artifacts(
                 p_mat = base_mat
         resolved_materials.append(p_mat)
 
-        color_hex: str | None = None
-        try:
-            color_hex = get_ams_slot_config(slot, profile=cal).color_hex
-        except KeyError:
-            color_hex = None
+        explicit_hex = (
+            part_colors_hex[idx]
+            if part_colors_hex is not None and idx < len(part_colors_hex)
+            else None
+        )
+        color_hex = _resolve_color_for_slot(slot, cal, ams_overrides, explicit_hex)
         resolved_colors.append(color_hex)
 
-        if color_hex is not None and getattr(shifted, "color", None) is None:
+        if color_hex is not None and (
+            explicit_hex is not None or getattr(shifted, "color", None) is None
+        ):
             shifted.color = bd.Color(color_hex)
         items.append(shifted)
 
@@ -417,16 +498,65 @@ def export_iteration_artifacts(
         angular_tolerance=angular_deflection,
     )
 
-    # 3. High-res multi-body 3MF (Z-up, mm) + Bambu Studio metadata
-    mesher = bd.Mesher()
-    for item in items:
-        mesher.add_shape(
-            item,
-            linear_deflection=linear_deflection,
-            angular_deflection=angular_deflection,
+    # 3. High-res multi-body / Z-band 3MF (Z-up, mm) + Bambu Studio metadata
+    if z_color_swaps:
+        import trimesh
+
+        obj_specs: list[ThreeMFObjectSpec] = []
+        for idx, item in enumerate(items):
+            item_tess = tessellate_brep_shape(
+                item,
+                linear_deflection=linear_deflection,
+                angular_deflection=angular_deflection,
+            )
+            tm = trimesh.Trimesh(
+                vertices=item_tess.vertices_cad_mm,
+                faces=item_tess.triangles,
+                process=True,
+            )
+            if float(tm.volume) < 0.0:
+                tm.invert()
+            obj_specs.append(
+                ThreeMFObjectSpec(
+                    name=part_names[idx],
+                    parts=[
+                        ThreeMFPartSpec(
+                            name=part_names[idx],
+                            mesh=tm,
+                            extruder=resolved_slots[idx],
+                            color_hex=resolved_colors[idx],
+                            material_id=resolved_materials[idx],
+                        )
+                    ],
+                )
+            )
+        write_bambu_3mf(
+            obj_specs,
+            threemf_path,
+            z_color_swaps=z_color_swaps,
+            profile=cal,
+            ams_overrides=ams_overrides,
+            part_colors_hex=resolved_colors,
+            print_sequence=print_sequence,
         )
-    mesher.write(str(threemf_path))
-    _inject_bambu_3mf_metadata(threemf_path, part_names, resolved_slots, cal)
+    else:
+        mesher = bd.Mesher()
+        for item in items:
+            mesher.add_shape(
+                item,
+                linear_deflection=linear_deflection,
+                angular_deflection=angular_deflection,
+            )
+        mesher.write(str(threemf_path))
+        _inject_bambu_3mf_metadata(
+            threemf_path,
+            part_names,
+            resolved_slots,
+            cal,
+            ams_overrides=ams_overrides,
+            part_colors_hex=resolved_colors,
+            print_sequence=print_sequence,
+        )
 
     # 4. Native C++ OCCT tessellation -> glTF 2.0 preview.glb (Y-up, m, brep_faces)
     tess = tessellate_brep_shape(
@@ -436,12 +566,37 @@ def export_iteration_artifacts(
         part_materials=resolved_materials,
         part_colors_hex=resolved_colors if len(items) > 1 or any(resolved_colors) else None,
     )
+    glb_verts = tess.vertices_cad_mm
+    glb_norms = tess.normals_cad
+    glb_tris = tess.triangles
+    glb_colors = tess.vertex_colors
+
+    if z_color_swaps:
+        z_band_rgba = [
+            (
+                float(b.z_min_mm),
+                float(b.z_max_mm),
+                _hex_to_rgba_float(
+                    _resolve_color_for_slot(b.slot, cal, ams_overrides, b.color_hex) or "#D9DEE6"
+                ),
+            )
+            for b in z_color_swaps
+        ]
+        default_hex = resolved_colors[0] if resolved_colors and resolved_colors[0] else "#D9DEE6"
+        glb_verts, glb_norms, glb_tris, glb_colors = apply_z_band_colors_to_mesh(
+            glb_verts,
+            glb_norms,
+            glb_tris,
+            z_band_rgba,
+            _hex_to_rgba_float(default_hex),
+        )
+
     glb_extras = normalize_glb(
-        (tess.vertices_cad_mm, tess.triangles),
+        (glb_verts, glb_tris),
         glb_path,
         source_coords="cad_z_up_mm",
-        normals_cad=tess.normals_cad,
-        vertex_colors=tess.vertex_colors,
+        normals_cad=glb_norms,
+        vertex_colors=glb_colors,
         brep_faces=tess.brep_faces,
         source_format="step",
         generator="3d-harness-occt-glb-exporter",
@@ -459,8 +614,9 @@ def export_iteration_artifacts(
         glb_sha256=compute_file_sha256(glb_path),
         bbox_mm=tess.bbox_mm,
         solid_count=tess.solid_count,
-        triangle_count=len(tess.triangles),
+        triangle_count=len(glb_tris),
         glb_extras=glb_extras,
+        export_xy_shift_mm=(float(dx), float(dy)),
     )
 
 
@@ -471,6 +627,9 @@ __all__ = [
     "GLB_VERSION",
     "BRepTessellation",
     "ExportResult",
+    "IterationExportBundle",
+    "PlateSpec",
+    "brep_to_manifold",
     "cad_to_gltf_normals",
     "cad_to_gltf_points",
     "compute_file_sha256",
@@ -480,6 +639,7 @@ __all__ = [
     "normalize_glb",
     "read_glb_extras",
     "read_glb_json",
+    "safe_edge_radius",
     "tessellate_brep_shape",
     "write_glb_from_cad_arrays",
 ]

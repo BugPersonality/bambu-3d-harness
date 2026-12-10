@@ -39,7 +39,317 @@ const DISCONNECTED_CAPABILITIES: HostCapabilitiesSummary = {
   canMessage: false,
   canUpdateModelContext: false,
   canOpenLinks: false,
+  transportMode: "disconnected",
+  standaloneAuthAvailable: false,
+  standaloneUnlocked: false,
 };
+
+const LOOPBACK_HTTP_ORIGIN_RE = /^http:\/\/(?:127\.0\.0\.1|localhost):\d{1,5}$/i;
+const UI_TOKEN_META_SELECTOR = 'meta[name="harness-ui-token"]';
+const UI_INTENT_HEADER_NAME = "X-Harness-UI-Intent";
+const UI_INTENT_HEADER_VALUE = "1";
+
+export function isLoopbackHttpOrigin(origin: string | null | undefined): boolean {
+  if (!origin) return false;
+  return LOOPBACK_HTTP_ORIGIN_RE.test(origin.trim().replace(/\/+$/, ""));
+}
+
+export interface MinimalMetaElement {
+  getAttribute(name: string): string | null;
+  remove(): void;
+}
+
+export interface MinimalTokenDocument {
+  querySelector(selector: string): MinimalMetaElement | null;
+}
+
+export interface McpIframeTransportOptions {
+  doc?: MinimalTokenDocument | null;
+}
+
+/**
+ * Antigravity MCP App iframe transport.
+ *
+ * Captures ``<meta name="harness-ui-token">`` into a private closure variable on
+ * initialization, immediately removes the meta tag from the DOM, and attaches the
+ * session token on every ``app_*`` server tool call without exposing the raw token.
+ */
+export class McpIframeTransport {
+  private readonly readSecretToken: () => string | null;
+
+  constructor(options?: McpIframeTransportOptions) {
+    const doc =
+      options?.doc !== undefined
+        ? options.doc
+        : typeof document !== "undefined"
+          ? (document as unknown as MinimalTokenDocument)
+          : null;
+
+    let capturedToken: string | null = null;
+    if (doc) {
+      const meta = doc.querySelector(UI_TOKEN_META_SELECTOR);
+      if (meta) {
+        const raw = meta.getAttribute("content")?.trim() ?? "";
+        if (raw.length > 0) {
+          capturedToken = raw;
+        }
+        meta.remove();
+      }
+    }
+    this.readSecretToken = () => capturedToken;
+  }
+
+  hasSessionToken(): boolean {
+    return this.readSecretToken() !== null;
+  }
+
+  buildToolCallParams(
+    name: string,
+    args: Record<string, unknown>
+  ): {
+    name: string;
+    arguments: Record<string, unknown>;
+    _meta?: Record<string, unknown>;
+  } {
+    const token = this.readSecretToken();
+    if (token && name.startsWith("app_")) {
+      return {
+        name,
+        arguments: { ...args, _ui_token: token },
+        _meta: { harness_ui_token: token },
+      };
+    }
+    return { name, arguments: { ...args } };
+  }
+
+  async callServerTool(
+    app: Pick<App, "callServerTool">,
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<RawAppToolCallResult> {
+    const params = this.buildToolCallParams(name, args);
+    const res = await app.callServerTool(params as Parameters<App["callServerTool"]>[0]);
+    return {
+      called: true,
+      isError: Boolean(res.isError),
+      text: extractTextFromToolResult(res as { content?: Array<{ type: string; text?: string }> }),
+      structuredContent: res.structuredContent as Record<string, unknown> | undefined,
+    };
+  }
+}
+
+export interface StandaloneAuthStatus {
+  available: boolean;
+  unlocked: boolean;
+  expiresInS: number;
+}
+
+export interface StandaloneUnlockResult {
+  ok: boolean;
+  unlocked: boolean;
+  expiresInS: number;
+  message: string;
+}
+
+export interface StandaloneHttpTransportOptions {
+  fetchImpl?: typeof fetch;
+  onAuthChange?: (status: StandaloneAuthStatus) => void;
+}
+
+/**
+ * Standalone loopback HTTP transport for Codex App / Codex CLI browser sessions.
+ *
+ * Uses ``credentials: "same-origin"`` HttpOnly cookies unlocked via macOS
+ * ``LocalAuthentication`` (``POST /api/ui-auth/unlock``) and sends
+ * ``X-Harness-UI-Intent: 1`` on every ``POST /api/ui-actions/<tool_name>`` call.
+ */
+export class StandaloneHttpTransport {
+  private readonly baseUrl: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly onAuthChange?: (status: StandaloneAuthStatus) => void;
+  private authStatus: StandaloneAuthStatus = {
+    available: false,
+    unlocked: false,
+    expiresInS: 0,
+  };
+
+  constructor(baseUrl: string, options?: StandaloneHttpTransportOptions) {
+    const normalized = baseUrl.trim().replace(/\/+$/, "");
+    if (!isLoopbackHttpOrigin(normalized)) {
+      throw new Error(`StandaloneHttpTransport requires loopback http origin, got: ${baseUrl}`);
+    }
+    this.baseUrl = normalized;
+    this.fetchFn = options?.fetchImpl ?? fetch;
+    this.onAuthChange = options?.onAuthChange;
+  }
+
+  getAuthStatus(): StandaloneAuthStatus {
+    return { ...this.authStatus };
+  }
+
+  private setAuthStatus(next: StandaloneAuthStatus): void {
+    this.authStatus = next;
+    this.onAuthChange?.({ ...next });
+  }
+
+  async checkAuthStatus(): Promise<StandaloneAuthStatus> {
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}/api/ui-auth/status`, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        this.setAuthStatus({ available: false, unlocked: false, expiresInS: 0 });
+        return this.getAuthStatus();
+      }
+      const data = (await res.json()) as {
+        standalone_auth_available?: boolean;
+        unlocked?: boolean;
+        expires_in_s?: number;
+      };
+      this.setAuthStatus({
+        available: Boolean(data.standalone_auth_available),
+        unlocked: Boolean(data.unlocked),
+        expiresInS: typeof data.expires_in_s === "number" ? data.expires_in_s : 0,
+      });
+      return this.getAuthStatus();
+    } catch {
+      this.setAuthStatus({ available: false, unlocked: false, expiresInS: 0 });
+      return this.getAuthStatus();
+    }
+  }
+
+  async unlock(): Promise<StandaloneUnlockResult> {
+    try {
+      const res = await this.fetchFn(`${this.baseUrl}/api/ui-auth/unlock`, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          [UI_INTENT_HEADER_NAME]: UI_INTENT_HEADER_VALUE,
+        },
+        body: "{}",
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        unlocked?: boolean;
+        expires_in_s?: number;
+        message?: string;
+        detail?: string;
+      };
+      const unlocked = res.ok && data.unlocked === true;
+      const expiresInS = typeof data.expires_in_s === "number" ? data.expires_in_s : 0;
+      this.setAuthStatus({
+        available: true,
+        unlocked,
+        expiresInS,
+      });
+      return {
+        ok: unlocked,
+        unlocked,
+        expiresInS,
+        message:
+          data.message ||
+          data.detail ||
+          (unlocked
+            ? "Standalone 3D Studio unlocked via Touch ID."
+            : "Touch ID unlock denied or unavailable."),
+      };
+    } catch (err) {
+      this.setAuthStatus({ available: this.authStatus.available, unlocked: false, expiresInS: 0 });
+      return {
+        ok: false,
+        unlocked: false,
+        expiresInS: 0,
+        message: err instanceof Error ? err.message : "Failed to reach standalone unlock endpoint",
+      };
+    }
+  }
+
+  async lock(): Promise<{ ok: boolean; message: string }> {
+    try {
+      await this.fetchFn(`${this.baseUrl}/api/ui-auth/lock`, {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+          [UI_INTENT_HEADER_NAME]: UI_INTENT_HEADER_VALUE,
+        },
+        body: "{}",
+      });
+    } catch {
+      // Clear local state regardless of network failure
+    }
+    this.setAuthStatus({ available: this.authStatus.available, unlocked: false, expiresInS: 0 });
+    return { ok: true, message: "Standalone 3D Studio locked." };
+  }
+
+  async callAppTool(name: string, args: Record<string, unknown>): Promise<RawAppToolCallResult> {
+    if (!this.authStatus.unlocked) {
+      return {
+        called: true,
+        isError: true,
+        text: "Standalone 3D Studio is locked — click 'Unlock (Touch ID)' in the top bar first.",
+        structuredContent: {
+          ok: false,
+          allowed: false,
+          error: "ui_session_locked",
+        },
+      };
+    }
+
+    try {
+      const res = await this.fetchFn(
+        `${this.baseUrl}/api/ui-actions/${encodeURIComponent(name)}`,
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+            [UI_INTENT_HEADER_NAME]: UI_INTENT_HEADER_VALUE,
+          },
+          body: JSON.stringify(args),
+        }
+      );
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        isError?: boolean;
+        error?: string;
+        message?: string;
+        detail?: string;
+        content?: Array<{ type: string; text?: string }>;
+        structuredContent?: Record<string, unknown>;
+      };
+
+      if (res.status === 401 && data.error === "ui_session_locked") {
+        this.setAuthStatus({ available: true, unlocked: false, expiresInS: 0 });
+      }
+
+      const text =
+        extractTextFromToolResult(data) ||
+        data.message ||
+        data.detail ||
+        (res.ok ? "" : `Action ${name} rejected (${res.status})`);
+      const isError = !res.ok || Boolean(data.isError) || data.ok === false;
+      return {
+        called: true,
+        isError,
+        text,
+        structuredContent: data.structuredContent,
+      };
+    } catch (err) {
+      return {
+        called: true,
+        isError: true,
+        text: err instanceof Error ? err.message : `Failed calling standalone action ${name}`,
+      };
+    }
+  }
+}
 
 export function parseQueryConfig(search?: string, locationOrigin?: string): StandaloneQueryConfig {
   const rawSearch =
@@ -127,6 +437,7 @@ export interface StudioBridgeCallbacks {
   onToolInput?: (args: Record<string, unknown>) => void;
   onHostThemeChange?: (theme: "dark" | "light") => void;
   onStatusMessage?: (msg: string) => void;
+  onCapabilitiesChange?: (capabilities: HostCapabilitiesSummary) => void;
 }
 
 export interface StudioServerToolCaller {
@@ -144,6 +455,8 @@ export interface StudioMcpBridgeOptions {
   querySearch?: string;
   locationOrigin?: string;
   serverToolCaller?: StudioServerToolCaller;
+  doc?: MinimalTokenDocument | null;
+  fetchImpl?: typeof fetch;
 }
 
 interface RawAppToolCallResult {
@@ -161,11 +474,17 @@ export class StudioMcpBridge {
   private lastAssetBase = "";
   private capabilities: HostCapabilitiesSummary = { ...DISCONNECTED_CAPABILITIES };
   private customToolCaller: StudioServerToolCaller | null = null;
+  private readonly iframeTransport: McpIframeTransport;
+  private standaloneTransport: StandaloneHttpTransport | null = null;
+  private readonly fetchImpl?: typeof fetch;
+  private onCapabilitiesChange?: (capabilities: HostCapabilitiesSummary) => void;
 
   constructor(options?: StudioMcpBridgeOptions) {
     this.queryConfig = parseQueryConfig(options?.querySearch, options?.locationOrigin);
     this.lastAssetBase = this.queryConfig.assetBase;
     this.customToolCaller = options?.serverToolCaller ?? null;
+    this.iframeTransport = new McpIframeTransport({ doc: options?.doc });
+    this.fetchImpl = options?.fetchImpl;
   }
 
   getQueryConfig(): StandaloneQueryConfig {
@@ -174,6 +493,34 @@ export class StudioMcpBridge {
 
   getCapabilities(): HostCapabilitiesSummary {
     return { ...this.capabilities };
+  }
+
+  hasUiSessionToken(): boolean {
+    return this.iframeTransport.hasSessionToken();
+  }
+
+  private emitCapabilities(next: HostCapabilitiesSummary): void {
+    this.capabilities = { ...next };
+    this.onCapabilitiesChange?.(this.getCapabilities());
+  }
+
+  async unlockStandalone(): Promise<StandaloneUnlockResult> {
+    if (!this.standaloneTransport) {
+      return {
+        ok: false,
+        unlocked: false,
+        expiresInS: 0,
+        message: "Standalone Touch ID unlock is only available on loopback 3D Studio.",
+      };
+    }
+    return this.standaloneTransport.unlock();
+  }
+
+  async lockStandalone(): Promise<{ ok: boolean; message: string }> {
+    if (!this.standaloneTransport) {
+      return { ok: true, message: "Standalone controls are already locked." };
+    }
+    return this.standaloneTransport.lock();
   }
 
   private async closeAppInstance(app: App | null): Promise<void> {
@@ -198,6 +545,8 @@ export class StudioMcpBridge {
     const prevApp = this.app;
     this.app = null;
     this.connected = false;
+    this.standaloneTransport = null;
+    this.onCapabilitiesChange = undefined;
     this.capabilities = { ...DISCONNECTED_CAPABILITIES };
     await this.closeAppInstance(prevApp);
   }
@@ -208,6 +557,8 @@ export class StudioMcpBridge {
     const prevApp = this.app;
     this.app = null;
     this.connected = false;
+    this.standaloneTransport = null;
+    this.onCapabilitiesChange = callbacks.onCapabilitiesChange;
     if (prevApp) {
       await this.closeAppInstance(prevApp);
     }
@@ -226,7 +577,35 @@ export class StudioMcpBridge {
     // In ?mode=render-pack or top-level browser tab, skip iframe handshake cleanly
     if (this.queryConfig.mode === "render-pack" || !inIframe) {
       this.connected = false;
-      this.capabilities = { ...DISCONNECTED_CAPABILITIES };
+      if (this.queryConfig.mode !== "render-pack" && isLoopbackHttpOrigin(this.lastAssetBase)) {
+        const transport = new StandaloneHttpTransport(this.lastAssetBase, {
+          fetchImpl: this.fetchImpl,
+          onAuthChange: (auth) => {
+            if (seq !== this.initSeq) return;
+            this.emitCapabilities({
+              ...DISCONNECTED_CAPABILITIES,
+              canCallServerTool: auth.available && auth.unlocked,
+              transportMode: "standalone-http",
+              standaloneAuthAvailable: auth.available,
+              standaloneUnlocked: auth.unlocked,
+            });
+          },
+        });
+        this.standaloneTransport = transport;
+        const status = await transport.checkAuthStatus();
+        if (seq !== this.initSeq) {
+          return this.getCapabilities();
+        }
+        this.emitCapabilities({
+          ...DISCONNECTED_CAPABILITIES,
+          canCallServerTool: status.available && status.unlocked,
+          transportMode: "standalone-http",
+          standaloneAuthAvailable: status.available,
+          standaloneUnlocked: status.unlocked,
+        });
+        return this.getCapabilities();
+      }
+      this.emitCapabilities({ ...DISCONNECTED_CAPABILITIES });
       return this.getCapabilities();
     }
 
@@ -293,20 +672,23 @@ export class StudioMcpBridge {
       }
 
       const hostCaps = app.getHostCapabilities();
-      this.capabilities = {
+      this.emitCapabilities({
         connected: true,
         standalone: false,
         canCallServerTool: Boolean(hostCaps?.serverTools),
         canMessage: Boolean(hostCaps?.message),
         canUpdateModelContext: Boolean(hostCaps?.updateModelContext),
         canOpenLinks: Boolean(hostCaps?.openLinks),
-      };
+        transportMode: "mcp-iframe",
+        standaloneAuthAvailable: false,
+        standaloneUnlocked: false,
+      });
     } catch {
       await this.closeAppInstance(app);
       if (seq === this.initSeq) {
         this.connected = false;
         this.app = null;
-        this.capabilities = { ...DISCONNECTED_CAPABILITIES };
+        this.emitCapabilities({ ...DISCONNECTED_CAPABILITIES });
       }
     } finally {
       if (timeoutId !== undefined) {
@@ -322,7 +704,8 @@ export class StudioMcpBridge {
     args: Record<string, unknown>
   ): Promise<RawAppToolCallResult> {
     if (this.customToolCaller) {
-      const res = await this.customToolCaller({ name, arguments: args });
+      const params = this.iframeTransport.buildToolCallParams(name, args);
+      const res = await this.customToolCaller({ name: params.name, arguments: params.arguments });
       return {
         called: true,
         isError: Boolean(res.isError),
@@ -330,16 +713,13 @@ export class StudioMcpBridge {
         structuredContent: res.structuredContent as Record<string, unknown> | undefined,
       };
     }
-    if (!this.connected || !this.app || !this.capabilities.canCallServerTool) {
-      return { called: false, isError: true, text: "" };
+    if (this.connected && this.app && this.capabilities.canCallServerTool) {
+      return this.iframeTransport.callServerTool(this.app, name, args);
     }
-    const res = await this.app.callServerTool({ name, arguments: args });
-    return {
-      called: true,
-      isError: Boolean(res.isError),
-      text: extractTextFromToolResult(res),
-      structuredContent: res.structuredContent as Record<string, unknown> | undefined,
-    };
+    if (this.standaloneTransport) {
+      return this.standaloneTransport.callAppTool(name, args);
+    }
+    return { called: false, isError: true, text: "" };
   }
 
   resolveAssetUrl(
@@ -367,10 +747,11 @@ export class StudioMcpBridge {
       const args: Record<string, unknown> = {};
       if (projectId) args.project_id = projectId;
       if (iteration) args.iteration = iteration;
-      const result = await this.app.callServerTool({
-        name: "app_get_studio_state",
-        arguments: args,
-      });
+      const result = await this.iframeTransport.callServerTool(
+        this.app,
+        "app_get_studio_state",
+        args
+      );
       const payload = extractStructuredPayload(result);
       if (payload?.asset_base_url) {
         this.lastAssetBase = payload.asset_base_url.replace(/\/+$/, "");
@@ -586,15 +967,14 @@ export class StudioMcpBridge {
   ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
     const args: Record<string, unknown> = {
       reason,
-      human_requested: true,
     };
     if (projectId) args.project_id = projectId;
 
-    const call = await this.callAppTool("pause_print", args);
+    const call = await this.callAppTool("app_pause_print", args);
     if (!call.called) {
       return {
         ok: false,
-        message: "Pausing an active print requires Antigravity MCP host connection.",
+        message: "Pausing an active print requires Antigravity MCP or Touch ID standalone session.",
       };
     }
     const sc = call.structuredContent;

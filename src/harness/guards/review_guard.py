@@ -13,6 +13,7 @@ exist on disk and match SHA-256 integrity hashes:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -21,6 +22,7 @@ from pydantic import ValidationError
 
 from harness.config import IterationFiles, ProjectFiles, get_bambu_studio_cli_path
 from harness.contracts import (
+    CeremonyTier,
     CriticReviewRecord,
     GeometryQAReport,
     LedgerEntry,
@@ -56,6 +58,15 @@ _PRE_REVIEW_PHASES: Final[frozenset[ProjectPhase]] = frozenset(
     }
 )
 
+CANONICAL_RENDER_SHEETS: Final[tuple[str, str, str, str]] = (
+    IterationFiles.SHEET1_ISO,
+    IterationFiles.SHEET2_ORTHO_DIMS,
+    IterationFiles.SHEET3_SECTIONS,
+    IterationFiles.SHEET4_PRINTABILITY,
+)
+MIN_BLIND_READ_CHARS: Final[int] = 80
+MIN_T2_VQA_CHECKS: Final[int] = 3
+
 
 class ReviewGuardError(ValueError):
     """Raised when ``log_review`` rejects a review verdict on fail-closed proof checks."""
@@ -65,11 +76,19 @@ class ReviewGuardError(ValueError):
         super().__init__("Critic review rejected (fail-closed): " + "; ".join(reasons))
 
 
+def _strip_outer_quotes(raw: str) -> str:
+    """Strip accidental stray outer single/double quotes from MCP-serialized keys/hex values."""
+    cleaned = raw.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip("\"'").strip()
+
+
 def _resolve_render_file(iter_dir: Path, render_key: str) -> Path | None:
     """Resolve a render PNG entry strictly under ``<iter_dir>/renders/``."""
     renders_dir = (iter_dir / IterationFiles.RENDERS_DIR).resolve()
-    # Accept either "sheet1_iso.png" or "renders/sheet1_iso.png"
-    trimmed = render_key
+    # Accept either "sheet1_iso.png" or "renders/sheet1_iso.png" (stripping stray outer quotes)
+    trimmed = _strip_outer_quotes(render_key)
     prefix = f"{IterationFiles.RENDERS_DIR}/"
     if trimmed.startswith(prefix):
         trimmed = trimmed[len(prefix) :]
@@ -82,11 +101,14 @@ def verify_review_evidence(
     *,
     slicer_available: bool | None = None,
     required_renders: Sequence[str] | None = None,
+    tier: CeremonyTier | None = None,
 ) -> SafetyGateResult:
     """Verify all deterministic Tier 1 / Tier 2 / Render proofs for ``review``.
 
     ``FAIL`` and ``CONCERNS`` verdicts are always allowed so negative outcomes can
-    be recorded cleanly. ``PASS`` fails closed on any missing or tampered artifact.
+    be recorded cleanly. ``PASS`` fails closed on any missing or tampered artifact,
+    enforcing all 4 canonical render sheets by default, a substantive Blind Functional
+    Read (>= 80 chars), and >= 3 distinct VQA checks on ``T2_studio`` iterations.
     """
     resolved_project = project_dir.resolve()
     iter_dir = get_iteration_dir(resolved_project, review.iteration).resolve()
@@ -102,11 +124,18 @@ def verify_review_evidence(
     if review.verdict is not ReviewVerdict.PASS:
         return SafetyGateResult(allowed=True, reasons=[], warnings=[])
 
-    # 1. Blind Functional Read and VQA checks must be populated & all PASS for PASS verdict
-    if not review.blind_read_description.strip():
+    # 1. Blind Functional Read and VQA checks must be substantive & all PASS for PASS verdict
+    blind_read = review.blind_read_description.strip()
+    if not blind_read:
         reasons.append(
             "Cannot log PASS with empty blind_read_description "
             "(Blind Functional Read description is required)"
+        )
+    elif len(blind_read) < MIN_BLIND_READ_CHARS:
+        reasons.append(
+            f"Cannot log PASS with insufficient blind_read_description "
+            f"({len(blind_read)} chars < {MIN_BLIND_READ_CHARS} minimum required "
+            "for a substantive Blind Functional Read)"
         )
     if not review.vqa_checks:
         reasons.append(
@@ -118,6 +147,23 @@ def verify_review_evidence(
         reasons.append(
             f"Cannot log PASS with {len(bad_vqa)} non-PASS VQA check(s): "
             + ", ".join(f"{c.status}({c.question[:40]})" for c in bad_vqa)
+        )
+
+    effective_tier = tier
+    if effective_tier is None:
+        try:
+            effective_tier = load_project_state(resolved_project).tier
+        except (OSError, ValidationError, ValueError):
+            effective_tier = None
+    distinct_vqa_questions = {
+        re.sub(r"\s+", " ", c.question.strip().casefold())
+        for c in review.vqa_checks
+        if c.question.strip()
+    }
+    if effective_tier is CeremonyTier.T2_STUDIO and len(distinct_vqa_questions) < MIN_T2_VQA_CHECKS:
+        reasons.append(
+            f"Cannot log PASS on T2_studio iteration with fewer than {MIN_T2_VQA_CHECKS} "
+            f"distinct VQA checks (got {len(distinct_vqa_questions)})"
         )
 
     # 2 & 3. Tier 1 qa-geometry.json + model & STEP SHA-256 binding
@@ -139,17 +185,22 @@ def verify_review_evidence(
         reasons.append("review.evidence.render_sha256 must list at least one diagnostic PNG")
     else:
         for render_name, claimed_sha in sorted(review.evidence.render_sha256.items()):
-            render_path = _resolve_render_file(iter_dir, render_name)
+            clean_name = _strip_outer_quotes(render_name)
+            clean_sha = _strip_outer_quotes(claimed_sha)
+            render_path = _resolve_render_file(iter_dir, clean_name)
             if render_path is None or not render_path.is_file():
-                reasons.append(f"Diagnostic render PNG missing on disk: {render_name!r}")
+                reasons.append(f"Diagnostic render PNG missing on disk: {clean_name!r}")
                 continue
-            png_err = verify_png_file_proof(render_path, claimed_sha)
+            png_err = verify_png_file_proof(render_path, clean_sha)
             if png_err is not None:
                 reasons.append(png_err)
 
-    if required_renders:
-        provided_names = {Path(k).name for k in review.evidence.render_sha256}
-        for req in required_renders:
+    effective_required_renders = (
+        CANONICAL_RENDER_SHEETS if required_renders is None else required_renders
+    )
+    if effective_required_renders:
+        provided_names = {Path(_strip_outer_quotes(k)).name for k in review.evidence.render_sha256}
+        for req in effective_required_renders:
             req_name = Path(req).name
             if req_name not in provided_names:
                 reasons.append(f"Required diagnostic render missing from evidence: {req_name!r}")
@@ -215,6 +266,7 @@ def log_review(
             record,
             slicer_available=slicer_available,
             required_renders=required_renders,
+            tier=current_state.tier,
         )
         if gate.allowed:
             atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
@@ -308,6 +360,9 @@ def log_review(
 
 
 __all__ = [
+    "CANONICAL_RENDER_SHEETS",
+    "MIN_BLIND_READ_CHARS",
+    "MIN_T2_VQA_CHECKS",
     "ReviewGuardError",
     "log_review",
     "verify_review_evidence",

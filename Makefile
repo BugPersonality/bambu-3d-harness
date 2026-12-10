@@ -1,9 +1,12 @@
-.PHONY: sync lint typecheck test sync-adapters install-plugin check-instructions sync-studio-types check-studio-types studio-test studio-build restart-mcp check
+.PHONY: sync sync-topopt lint typecheck test sync-adapters check-adapters install-plugin check-instructions sync-studio-types check-studio-types studio-test studio-build restart-mcp check
 
 PLUGIN_INSTALL_DIR ?= $(HOME)/.gemini/config/plugins/3d-harness
 
 sync:
 	uv sync --python 3.12
+
+sync-topopt:
+	uv sync --python 3.12 --extra topopt
 
 lint:
 	uv run ruff check src tests $(wildcard scripts) $(wildcard plugin/hooks)
@@ -17,10 +20,14 @@ test:
 sync-adapters:
 	uv run python scripts/sync_adapters.py
 
+check-adapters:
+	uv run python scripts/sync_adapters.py --check
+
 install-plugin: sync-adapters
 	mkdir -p "$(PLUGIN_INSTALL_DIR)"
-	rsync -a --delete --exclude '.DS_Store' --exclude '__pycache__' plugin/ "$(PLUGIN_INSTALL_DIR)/"
-	@echo "Installed Antigravity plugin to $(PLUGIN_INSTALL_DIR)"
+	rsync -a --delete --exclude '.DS_Store' --exclude '__pycache__' --exclude '.repo_root' plugin/ "$(PLUGIN_INSTALL_DIR)/"
+	printf '%s\n' "$(CURDIR)" > "$(PLUGIN_INSTALL_DIR)/.repo_root"
+	@echo "Installed Antigravity plugin to $(PLUGIN_INSTALL_DIR) (linked to $(CURDIR))"
 
 check-instructions:
 	uv run python -m harness.validators.instruction_qa

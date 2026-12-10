@@ -107,9 +107,11 @@ dependencies = [
     { name = "lib3mf" },
     { name = "manifold3d" },
     { name = "mcp" },
+    { name = "networkx" },
     { name = "numpy" },
     { name = "paho-mqtt" },
     { name = "pillow" },
+    { name = "py-gearworks" },
     { name = "pydantic" },
     { name = "pyyaml" },
     { name = "scipy" },
@@ -143,9 +145,11 @@ requires-dist = [
     { name = "lib3mf", specifier = ">=2.4.0" },
     { name = "manifold3d", specifier = ">=3.0.0" },
     { name = "mcp", specifier = ">=1.20.0,<2.0.0" },
+    { name = "networkx", specifier = ">=3.2" },
     { name = "numpy", specifier = ">=2.0.0" },
     { name = "paho-mqtt", specifier = ">=2.1.0,<3.0.0" },
     { name = "pillow", specifier = ">=11.0.0" },
+    { name = "py-gearworks", specifier = ">=0.0.25" },
     { name = "pyamg", marker = "extra == 'topopt'", specifier = ">=5.2.0" },
     { name = "pydantic", specifier = ">=2.10.0,<3.0.0" },
     { name = "pymcubes", marker = "extra == 'topopt'", specifier = ">=0.1.6" },
@@ -894,6 +898,15 @@ wheels = [
 ]
 
 [[package]]
+name = "networkx"
+version = "3.7"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/dc/76/3af777226b63a5e64a6b36b1ec5855c14e2b94a37096d4760e595fc43511/networkx-3.7.tar.gz", hash = "sha256:fd77a511bd90f39f3d016351345b52cf5319b813bdca01de3f755d3cca62e96a", size = 1866482, upload-time = "2026-09-21T16:45:16.974Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl", hash = "sha256:e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0", size = 2142205, upload-time = "2026-09-21T16:45:14.609Z" },
+]
+
+[[package]]
 name = "numpy"
 version = "2.5.5"
 source = { registry = "https://pypi.org/simple" }
@@ -1100,6 +1113,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/da/9f/abfd2959e9261dd5217ca8551d4de211ca6ab26fe9b72cf44731ff6c4442/pure_eval-0.2.4.tar.gz", hash = "sha256:260c2774686e651b79f8b8e7fc9d80b3599ea6a66334b47d5f4abb69fc2c0ea1", size = 20563, upload-time = "2026-09-10T21:41:22.836Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/6d/18/83376915176eb058cb86470eb7396388a13350b09a8f233a79303bbcbc5b/pure_eval-0.2.4-py3-none-any.whl", hash = "sha256:96cae060a313cfaad51bb761278bfb0e62dc0248d9315a81173752dc546cd37a", size = 11893, upload-time = "2026-09-10T21:41:21.532Z" },
+]
+
+[[package]]
+name = "py-gearworks"
+version = "0.0.25"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "build123d" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/d1/15/8ac4c7927fe4188fca7a2c26810abdc384b4f3b90fb801fba341b0db4074/py_gearworks-0.0.25.tar.gz", hash = "sha256:8963669bab5edc1da16107143e5471b6f26805500c67325f43ac4fb2186042cf", size = 1039728, upload-time = "2026-11-25T17:04:13.994Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f0/74/4f0b9ff6c6e6d4284423022198fe30a319a16e816b2a29029c6199d04b6e/py_gearworks-0.0.25-py3-none-any.whl", hash = "sha256:ba85676e22895347d3029d3d4031a565f0375cce886d46d5e345adebd41edc2f", size = 89130, upload-time = "2026-11-25T17:04:12.677Z" },
 ]
 
 [[package]]

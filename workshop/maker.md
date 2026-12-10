@@ -1,7 +1,7 @@
 # Maker Profile & Home Workshop Policy
 
 ## Operator & Cockpit
-- **Platform:** macOS on Apple M5 Pro (24 GB unified RAM), primary cockpit **Antigravity** (chat + embedded 3D Studio MCP App) with disk-state parity for Claude Code and Codex.
+- **Platform:** macOS on Apple M5 Pro (24 GB unified RAM), supported cockpits **Antigravity** (chat + embedded 3D Studio MCP App), **Codex App**, and **Codex CLI** (plus Claude Code parity), with native macOS **Touch ID / LocalAuthentication** hardware barrier on standalone `3D Studio` and CLI print execution.
 - **3D Experience:** Software developer starting out in 3D/CAD. Prefer plain-language explanations, `A / B` trade-off forks, real-world scale props (€1 coin, credit card, AA battery), and 10-minute **Fit-Test Coupons** before multi-hour prints with tight fits.
 - **Workflow Preference:** Use `T1_express` (fast 2–4 min CAD → QA → slice loop) for everyday functional parts; reserve `T2_studio` (2D concepts, multi-part reviews) for organic/decorative or complex assemblies.
 

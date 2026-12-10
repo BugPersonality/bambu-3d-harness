@@ -382,8 +382,9 @@ def test_cutter_zone_shiftable_warns_while_unplaceable_and_explicit_fail(tmp_pat
         for f in qa_notch.findings
     )
 
-    # 4. Explicit plate_coordinates=True inside cutter zone -> ALWAYS FAIL even if small!
-    small_hit = bd.Pos(8.0, 10.0, 0.0) * bd.Box(
+    # 4. Explicit plate_coordinates=True inside canonical front-left cutter zone
+    #    ([-128, -110] x [-128, -100] mm) -> ALWAYS FAIL even if small!
+    small_hit = bd.Pos(-120.0, -118.0, 0.0) * bd.Box(
         10.0, 10.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
     )
     qa_explicit = run_geometry_qa(

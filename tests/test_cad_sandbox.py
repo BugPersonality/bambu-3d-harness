@@ -400,6 +400,55 @@ class TestSandboxHelpersAndSubprocessWorker:
         assert res_ok.runner_meta == {"solid_count": 1}
         assert (v2_dir / "model.step").read_bytes() == b"ok"
 
+    def test_shared_dir_does_not_shadow_stdlib_modules(self, tmp_path: Path) -> None:
+        """shared/ is exposed ONLY via pkg_shim_root (`shared.*`), never ahead of stdlib."""
+        temp_repo = tmp_path / "isolated_workspace"
+        proj_dir = temp_repo / "projects" / "2026-12-10-shared-shadow"
+        shared_dir = proj_dir / "shared"
+        v1_dir = proj_dir / "iterations" / "v001"
+        shared_dir.mkdir(parents=True)
+        v1_dir.mkdir(parents=True)
+
+        # Create AST-valid shared helpers named after stdlib modules `json` and `math`.
+        (shared_dir / "json.py").write_text(
+            "SENTINEL = 'from_shared_json'\n"
+            "def dumps(*_args, **_kwargs):\n"
+            "    raise RuntimeError('stdlib json was shadowed by shared/json.py!')\n",
+            encoding="utf-8",
+        )
+        (shared_dir / "math.py").write_text(
+            "SHADOW_VALUE = 999.0\n",
+            encoding="utf-8",
+        )
+
+        script = v1_dir / IterationFiles.MODEL_PY
+        script.write_text(
+            "import json\n"
+            "import math\n"
+            "from pathlib import Path\n"
+            "from shared.json import SENTINEL\n"
+            "from shared.math import SHADOW_VALUE\n"
+            "assert json.loads(json.dumps({'s': SENTINEL})) == {'s': 'from_shared_json'}\n"
+            "assert abs(math.pi - 3.14159265) < 1e-5\n"
+            "assert SHADOW_VALUE == 999.0\n"
+            "for name in ('model.step', 'model.3mf', 'preview.glb'):\n"
+            "    Path(name).write_bytes(b'ok')\n"
+            "print(json.dumps({'solid_count': 1, 'sentinel': SENTINEL}))\n",
+            encoding="utf-8",
+        )
+        assert validate_cad_script_ast(script.read_text(encoding="utf-8")) is None
+
+        res = run_cad_subprocess(
+            repo_root=temp_repo,
+            proj_dir=proj_dir,
+            iter_dir=v1_dir,
+            model_py=script,
+            material="pla_basic",
+            timeout_s=30,
+        )
+        assert res.ok is True, res.stderr
+        assert res.runner_meta == {"solid_count": 1, "sentinel": "from_shared_json"}
+
 
 def test_mcp_tool_handlers_are_directly_callable_plain_functions(tmp_path: Path) -> None:
     """Verify tool handlers are top-level functions (not closures trapped in create_mcp_server)."""

@@ -8,6 +8,7 @@ Never cache AMS spool slots or dimensional thresholds in docs. Read current `ams
 
 - **Firmware Target:** `01.03.00.00+` (Z-axis noise reduction for `15 m²` office, `1000 mm/s` travel, post-print air purification, Print-While-Drying only when external `24V/4A` adapter is installed).
 - **Extruder & Hotend:** PMSM DynaSense servo extruder (hardened gears), quick-swap `0.4 mm` hardened steel nozzle (30 s latch; `0.2 mm` and High-Flow nozzles are prohibited for CF), and eddy-current flow sensor (works on Textured PEI). Inspect PTFE tubes every 3–5 kg of PETG-CF; consider `0.6 mm` hardened nozzle if PETG-CF exceeds 20% of print volume.
+- **`Print by Object` Toolhead Clearance:** Real P2S extruder clearance radius is **`~72 mm`** with **`~32.5 mm`** height to gantry rod (`~36.5 mm` distance to rod). Validate all sequential-object plate layouts via `validate_print_by_object_clearance` and real Bambu Studio CLI slicing (`run_slicer_qa(..., print_sequence="by object")`) rather than estimating tight corridors.
 - **Storage:** 8 GB internal eMMC + USB port (no microSD slot). In Phase 1 LAN-Only FTPS (`:990`), `BambuP2SLanAdapter` auto-probes `/cache`, `/model`, and `/` rather than hardcoding `/sdcard/`.
 - **Camera & Local NPU AI:** 1080p 30 fps **RTSPS on port `322`** (NOT port `6000`). Local NPU spaghetti/bed-object AI works in LAN-Only mode when chamber light is ON; set sensitivity to *Low* for matte black PETG-CF.
 

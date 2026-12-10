@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 from PIL import Image
@@ -44,6 +44,73 @@ def _is_dark_material_rgb(base_rgb: np.ndarray) -> bool:
     """Return True when ``base_rgb`` has low relative luminance needing contrast lift."""
     luma = float(0.2126 * base_rgb[0] + 0.7152 * base_rgb[1] + 0.0722 * base_rgb[2])
     return luma < 130.0
+
+
+def extract_mesh_face_colors_rgb(mesh: Any) -> np.ndarray | None:
+    """Extract per-face ``(F, 3) uint8`` RGB colors when ``mesh`` has multi-color visuals.
+
+    Returns ``None`` for uniform/uncolored meshes so single-material parts keep the
+    studio material base palette; preserves distinct RGB colors whenever ``>= 2``
+    colors exist across face or vertex color channels (e.g. multi-color AMS meshes).
+    """
+    faces = getattr(mesh, "faces", None)
+    visual = getattr(mesh, "visual", None)
+    if faces is None or visual is None or len(faces) == 0:
+        return None
+    n_faces = len(faces)
+
+    kind = getattr(visual, "kind", None)
+    raw_face_rgb: np.ndarray | None = None
+    if kind == "face":
+        fc = getattr(visual, "face_colors", None)
+        if fc is not None and len(fc) == n_faces:
+            arr = np.asarray(fc)
+            if arr.ndim == 2 and arr.shape[1] >= 3:
+                raw_face_rgb = arr[:, :3]
+    elif kind == "vertex":
+        vc = getattr(visual, "vertex_colors", None)
+        verts = getattr(mesh, "vertices", None)
+        if vc is not None and verts is not None and len(vc) == len(verts):
+            arr = np.asarray(vc)
+            if arr.ndim == 2 and arr.shape[1] >= 3:
+                faces_arr = np.asarray(faces, dtype=np.int64)
+                tri_vc = arr[faces_arr, :3].astype(np.float32)
+                raw_face_rgb = np.round(tri_vc.mean(axis=1))
+    else:
+        to_color = getattr(visual, "to_color", None)
+        if callable(to_color):
+            try:
+                converted = to_color()
+                vc = getattr(converted, "vertex_colors", None)
+                fc = getattr(converted, "face_colors", None)
+                if fc is not None and len(fc) == n_faces:
+                    arr = np.asarray(fc)
+                    if arr.ndim == 2 and arr.shape[1] >= 3:
+                        raw_face_rgb = arr[:, :3]
+                elif vc is not None and len(vc) == len(getattr(mesh, "vertices", ())):
+                    arr = np.asarray(vc)
+                    if arr.ndim == 2 and arr.shape[1] >= 3:
+                        faces_arr = np.asarray(faces, dtype=np.int64)
+                        raw_face_rgb = np.round(arr[faces_arr, :3].astype(np.float32).mean(axis=1))
+            except Exception:
+                return None
+
+    if raw_face_rgb is None or len(raw_face_rgb) != n_faces:
+        return None
+
+    rgb_f = np.asarray(raw_face_rgb, dtype=np.float32)
+    if rgb_f.size == 0 or not np.all(np.isfinite(rgb_f)):
+        return None
+    if float(rgb_f.max()) <= 1.0 + 1e-4:
+        rgb_u8 = np.clip(np.round(rgb_f * 255.0), 0, 255).astype(np.uint8)
+    else:
+        rgb_u8 = np.clip(np.round(rgb_f), 0, 255).astype(np.uint8)
+
+    # Require >= 2 distinct colors so single-color STL/3MF meshes retain studio material tint
+    sample = rgb_u8[:: max(1, len(rgb_u8) // 4096)]
+    if len(np.unique(sample, axis=0)) < 2 and len(np.unique(rgb_u8, axis=0)) < 2:
+        return None
+    return rgb_u8
 
 
 def compute_camera_basis(
@@ -91,6 +158,7 @@ def rasterize_mesh_view(
     fixed_scale_px_per_mm: float | None = None,
     margin_ratio: float = 0.14,
     bg_rgb: tuple[int, int, int] = DEFAULT_BG_PANEL_RGB,
+    face_colors_rgb: np.ndarray | None = None,
 ) -> RasterViewResult:
     """Exact per-pixel NumPy Z-buffer orthographic/isometric shaded rasterizer."""
     if width <= 0 or height <= 0:
@@ -114,6 +182,16 @@ def rasterize_mesh_view(
         raise ValueError(f"Rasterizer requires (M, 3) triangle indices, got shape {tris.shape}")
     if int(tris.min()) < 0 or int(tris.max()) >= len(verts):
         raise ValueError("Rasterizer triangle indices out of vertex array bounds")
+
+    per_face_rgb: np.ndarray | None = None
+    if face_colors_rgb is not None:
+        fc_arr = np.asarray(face_colors_rgb, dtype=np.float32)
+        if fc_arr.ndim == 2 and fc_arr.shape[0] == len(tris) and fc_arr.shape[1] >= 3:
+            fc_rgb = fc_arr[:, :3]
+            if np.all(np.isfinite(fc_rgb)):
+                if float(fc_rgb.max()) <= 1.0 + 1e-4:
+                    fc_rgb = fc_rgb * 255.0
+                per_face_rgb = np.clip(fc_rgb, 0.0, 255.0).astype(np.float32)
 
     bmin = verts.min(axis=0)
     bmax = verts.max(axis=0)
@@ -164,6 +242,8 @@ def rasterize_mesh_view(
     fn = fn[valid] / fl[valid]
     tris = tris[valid]
     tri_centroids = tri_centroids[valid]
+    if per_face_rgb is not None:
+        per_face_rgb = per_face_rgb[valid]
 
     # Backface culling
     cam_dot = fn @ cam_dir
@@ -171,6 +251,8 @@ def rasterize_mesh_view(
     tris = tris[keep]
     fn = fn[keep]
     tri_centroids = tri_centroids[keep]
+    if per_face_rgb is not None:
+        per_face_rgb = per_face_rgb[keep]
 
     if len(tris) == 0:
         return RasterViewResult(
@@ -192,6 +274,7 @@ def rasterize_mesh_view(
     rim_light /= max(float(np.linalg.norm(rim_light)), 1e-9)
 
     is_dark_material = False
+    use_per_face_colors = color_mode == "material" and per_face_rgb is not None
     if color_mode == "overhang":
         intensity = (
             0.52
@@ -215,6 +298,49 @@ def rasterize_mesh_view(
         base_colors[warn_mask] = np.array([245.0, 166.0, 20.0], dtype=np.float32)
         base_colors[high_mask] = np.array([242.0, 68.0, 68.0], dtype=np.float32)
         tri_rgb = np.clip(base_colors * intensity[:, None], 0, 255).astype(np.uint8)
+    elif use_per_face_colors and per_face_rgb is not None:
+        luma = (
+            0.2126 * per_face_rgb[:, 0]
+            + 0.7152 * per_face_rgb[:, 1]
+            + 0.0722 * per_face_rgb[:, 2]
+        )
+        dark_mask = luma < 130.0
+        is_dark_material = bool(np.any(dark_mask))
+
+        light_intensity = np.clip(
+            0.26
+            + 0.52 * np.clip(fn @ key_light, 0.0, 1.0)
+            + 0.18 * np.clip(fn @ fill_light, 0.0, 1.0)
+            + 0.10 * np.clip(fn @ rim_light, 0.0, 1.0),
+            0.22,
+            1.05,
+        ).astype(np.float32)
+        lit = light_intensity[:, None] * per_face_rgb
+
+        if np.any(dark_mask):
+            dark_intensity = np.clip(
+                0.40
+                + 0.48 * np.clip(fn[dark_mask] @ key_light, 0.0, 1.0)
+                + 0.22 * np.clip(fn[dark_mask] @ fill_light, 0.0, 1.0)
+                + 0.14 * np.clip(fn[dark_mask] @ rim_light, 0.0, 1.0),
+                0.38,
+                1.18,
+            ).astype(np.float32)
+            half_vec = key_light + cam_dir
+            half_vec /= max(float(np.linalg.norm(half_vec)), 1e-9)
+            spec = np.power(np.clip(fn[dark_mask] @ half_vec, 0.0, 1.0), 12.0).astype(np.float32)
+            grazing = np.power(
+                np.clip(1.0 - np.abs(fn[dark_mask] @ cam_dir), 0.0, 1.0), 2.0
+            ).astype(np.float32)
+            rim_tint = np.array([0.88, 0.94, 1.0], dtype=np.float32)
+            lifted_dark_base = np.maximum(
+                per_face_rgb[dark_mask], np.array([52.0, 56.0, 64.0], dtype=np.float32)
+            )
+            lit[dark_mask] = (
+                dark_intensity[:, None] * lifted_dark_base
+                + (22.0 * grazing + 26.0 * spec)[:, None] * rim_tint[None, :]
+            )
+        tri_rgb = np.clip(lit, 0, 255).astype(np.uint8)
     else:
         base_rgb = material_base_rgb(material)
         is_dark_material = _is_dark_material_rgb(base_rgb)
@@ -365,7 +491,31 @@ def rasterize_mesh_view(
                     rows_v, cols_v = np.nonzero(both_v)
                     crease[rows_v[diff_v], cols_v[diff_v]] = True
 
-        if is_dark_material:
+        if use_per_face_colors:
+            px_luma = (
+                0.2126 * img_arr[:, :, 0].astype(np.float32)
+                + 0.7152 * img_arr[:, :, 1].astype(np.float32)
+                + 0.0722 * img_arr[:, :, 2].astype(np.float32)
+            )
+            dark_px = px_luma < 110.0
+            crease_only = crease & (~edge)
+            if np.any(crease_only & dark_px):
+                m = crease_only & dark_px
+                img_arr[m] = np.clip(img_arr[m].astype(np.float32) * 1.30 + 22.0, 0, 255).astype(
+                    np.uint8
+                )
+            if np.any(crease_only & (~dark_px)):
+                m = crease_only & (~dark_px)
+                img_arr[m] = (img_arr[m].astype(np.float32) * 0.80).astype(np.uint8)
+            if np.any(edge & dark_px):
+                m = edge & dark_px
+                img_arr[m] = np.clip(img_arr[m].astype(np.float32) * 1.42 + 28.0, 0, 255).astype(
+                    np.uint8
+                )
+            if np.any(edge & (~dark_px)):
+                m = edge & (~dark_px)
+                img_arr[m] = (img_arr[m].astype(np.float32) * 0.55).astype(np.uint8)
+        elif is_dark_material:
             crease_only = crease & (~edge)
             if np.any(crease_only):
                 boosted = img_arr[crease_only].astype(np.float32) * 1.30 + 22.0
@@ -397,6 +547,7 @@ __all__ = [
     "DEFAULT_BG_PANEL_RGB",
     "RasterViewResult",
     "compute_camera_basis",
+    "extract_mesh_face_colors_rgb",
     "material_base_rgb",
     "rasterize_mesh_view",
 ]

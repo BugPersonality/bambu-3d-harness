@@ -17,14 +17,14 @@ Instead of hand-coding Y-up rotation matrices or raw `trimesh`/`manifold3d` glue
 
 - `load_mesh_cad_mm` (`harness.mesh.io`): loads mesh files in CAD Z-up millimeters (`cad_to_gltf_points` / `gltf_to_cad_points` handle Y-up ↔ Z-up transforms).
 - `build_manifold_with_repair` (`harness.mesh.slicing`): pinhole-fills and converts meshes into verified `manifold3d.Manifold` solids.
-- `boolean_merge_with_interfaces` (`harness.mesh`): merges precision `build123d` mounting pads/pockets (tessellated at `0.015 mm` deflection) onto an organic or TopOpt `manifold3d.Manifold` with guaranteed-`watertight` booleans — never import dense organic STLs into OCCT.
-- `build_cad_iteration` natively accepts a `manifold3d.Manifold` returned directly from `build_part()` (and `export_mesh_iteration_artifacts` / `normalize_glb` export Z-up mm `model.stl`, Bambu `model.3mf`, and Y-up m `preview.glb`).
+- `brep_to_manifold` & `boolean_merge_with_interfaces` (`harness.mesh`): tessellates precision `build123d` pads/pockets/closures cleanly and executes guaranteed-`watertight` booleans onto an organic or TopOpt `manifold3d.Manifold` — never import dense organic STLs into OCCT.
+- `write_bambu_3mf` & `export_mesh_iteration_artifacts` / `normalize_glb`: export XY-centered Z-up mm `model.stl`, multi-part/multi-extruder Bambu `model.3mf` (with Z-band color swaps), and creased-normal (`35°`) Y-up m `preview.glb`. `build_cad_iteration` natively accepts a `manifold3d.Manifold` from `build_part()` or multi-plate `build_bundle()`.
 
-## 3. Keyed Color-Split Pin Recipe (AMS Flush Saver)
+## 3. Keyed Color-Split Bar (AMS Flush Saver)
 
-When multi-color swaps exceed `ams_flush_warn_ratio` in `workshop/printer-calibration.json`:
+When multi-color swaps would breach `ams_flush_warn_ratio` in `workshop/printer-calibration.json`:
 
-1. Split along a clean planar cut via `organic_solid.split_by_plane((0, 0, 1), z_split)`.
-2. Place 2 asymmetric alignment pin coordinates inside thick core regions (`>= 3.0 mm` radial wall around each `Ø4.0–6.0 mm` socket) so halves cannot assemble backward.
-3. Build `alignment_pin` and `alignment_socket` (`fit="snug"`) from `harness.cad_lib.joints`, tessellate at `0.015 mm` deflection, and apply `manifold3d` booleans (subtract sockets from both halves with separate printed pins, or union pins onto one half and subtract sockets from the other).
-4. Seat each split half flat on its cut face (`Z_min = 0.0`) so neither requires underside supports, then export multi-body `model.3mf` (per-part AMS slot metadata) and `preview.glb`.
+- **Split along natural planar color boundaries** (horizontal, vertical, or feature plane via `split_by_plane`) so each body holds a single clean color or low-swap Z-band.
+- **Orient every cut face flat at `Z_min = 0.0`** (XY-centered on `(0, 0)`) so pieces print support-free with crisp mating seams.
+- **Key halves poke-yoke:** Place at least 2 asymmetric `alignment_pin` / `alignment_socket` joints (`harness.cad_lib.joints`, `fit="snug"`) inside thick core walls via `manifold3d` booleans so halves align unambiguously and cannot assemble backward.
+- **Export unified preview:** Emit multi-body `model.3mf` (per-part AMS slots via `write_bambu_3mf`) and an assembled `assembly.glb` via `build_bundle()` so the user inspects the finished multicolor look in `3D Studio`.

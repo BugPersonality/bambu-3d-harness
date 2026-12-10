@@ -179,6 +179,7 @@ export interface CriticReviewRecord {
 export interface DecisionCard {
   id: string;
   created_at: string;
+  author: "human" | "agent";
   iteration: string | null;
   category:
     | "geometry"
@@ -231,7 +232,11 @@ export interface EscalationPacket {
   project_id: string;
   milestone: string;
   triggered_at: string;
-  reason: "max_attempts_exceeded" | "oscillation_detected" | "monotonic_degradation";
+  reason:
+    | "max_attempts_exceeded"
+    | "oscillation_detected"
+    | "monotonic_degradation"
+    | "project_failure_cap_exceeded";
   attempts_count: number;
   best_iteration: string | null;
   state_hashes: string[];

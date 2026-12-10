@@ -43,6 +43,9 @@ def try_playwright_captures(
     viewport_width: int,
     viewport_height: int,
     timeout_s: int,
+    show_plate: bool = True,
+    scale_prop: str | None = None,
+    glb_rel_url: str | None = None,
 ) -> dict[str, Image.Image] | None:
     """Capture 3D Studio WebGL views via Playwright Chromium if available, else return ``None``."""
     if not studio_html_path.is_file() or studio_html_path.stat().st_size == 0:
@@ -52,13 +55,14 @@ def try_playwright_captures(
         return None
     if not (studio_dir / "node_modules" / "playwright").exists():
         return None
-    capture_script = studio_dir / CAPTURE_SCRIPT_REL_PATH
+    capture_script = (studio_dir / CAPTURE_SCRIPT_REL_PATH).resolve()
     if not capture_script.is_file():
         logger.debug("Playwright capture script missing: %s", capture_script)
         return None
 
-    # Capture only the WebGL views composited into Sheets 1 & 4 (Sheet 2 uses exact 1:1 ortho)
-    views = ["iso", "overhang"]
+    # Capture Front-Right ISO (with P2S build plate + scale prop), Back-Left ISO, and Overhang
+    views = ["iso", "iso_rear_left", "overhang"]
+    required_views = {"iso", "overhang"}
     temp_server: LoopbackAssetServer | None = None
     effective_base = asset_base_url
     try:
@@ -70,14 +74,19 @@ def try_playwright_captures(
             effective_base = temp_server.start()
 
         with tempfile.TemporaryDirectory(prefix="harness_pw_render_") as tmp_dir:
-            query = urllib.parse.urlencode(
-                {
-                    "mode": "render-pack",
-                    "project": project_id,
-                    "iteration": iteration,
-                    "material": material,
-                }
-            )
+            query_params: dict[str, str] = {
+                "mode": "render-pack",
+                "project": project_id,
+                "iteration": iteration,
+                "material": material,
+            }
+            if show_plate:
+                query_params["showPlate"] = "1"
+            if scale_prop and scale_prop != "none":
+                query_params["scaleProp"] = scale_prop
+            if glb_rel_url:
+                query_params["glb"] = glb_rel_url
+            query = urllib.parse.urlencode(query_params)
             url = f"{effective_base.rstrip('/')}/studio?{query}"
             env = dict(os.environ)
             env["HARNESS_RENDER_URL"] = url
@@ -107,12 +116,18 @@ def try_playwright_captures(
             for view in views:
                 png_path = Path(tmp_dir) / f"{view}.png"
                 if not png_path.is_file() or png_path.stat().st_size == 0:
-                    return None
+                    if view in required_views:
+                        return None
+                    continue
                 with Image.open(png_path) as loaded:
                     rgb = loaded.convert("RGB")
                     if float(np.asarray(rgb, dtype=np.float32).std(axis=(0, 1)).max()) < 1.0:
-                        return None
+                        if view in required_views:
+                            return None
+                        continue
                     captures[view] = rgb
+            if not required_views.issubset(captures.keys()):
+                return None
             return captures
     except (OSError, subprocess.TimeoutExpired, ValueError, Image.DecompressionBombError) as exc:
         logger.debug("Playwright render capture fallback triggered: %s", exc)

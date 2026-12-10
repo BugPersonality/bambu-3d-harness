@@ -31,7 +31,10 @@ from harness.contracts import CalibrationProfile, HarnessModel, MaterialId, Vec3
 BuildDirection = Literal["+Z", "-Z", "+X", "-X", "+Y", "-Y"]
 
 BUILD_DIRECTIONS: Final[tuple[BuildDirection, ...]] = ("+Z", "-Z", "+X", "-X", "+Y", "-Y")
-MAX_ACTIVE_VOXELS: Final[int] = 45_000
+MAX_ACTIVE_VOXELS: Final[int] = 65_000
+MAX_TOTAL_GRID_VOXELS: Final[int] = 150_000
+AUTO_FIT_OVERSHOOT_RATIO: Final[float] = 0.15
+PASSIVE_SOLID_WARN_THRESHOLD: Final[float] = 0.30
 MIN_MEMBER_SIZE_FLOOR_MM: Final[float] = 2.0
 
 _RBM_MODE_NAMES: Final[tuple[str, ...]] = (
@@ -537,6 +540,48 @@ class FixedRegion(HarnessModel):
     region: RegionSpec
     axes: tuple[bool, bool, bool] = (True, True, True)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_fix_axis_aliases(cls, data: object) -> object:
+        """Accept ``fix_x``/``fix_y``/``fix_z`` boolean aliases and map cleanly to ``axes``."""
+        if not isinstance(data, dict):
+            return data
+        alias_keys = ("fix_x", "fix_y", "fix_z")
+        if not any(k in data for k in alias_keys):
+            return data
+        out = dict(data)
+        if "axes" in out:
+            raw_axes = out["axes"]
+            if not isinstance(raw_axes, (list, tuple)) or len(raw_axes) != 3:
+                return out
+            explicit = tuple(bool(a) for a in raw_axes)
+            alias_vals: list[bool] = []
+            for idx, key in enumerate(alias_keys):
+                if key in out:
+                    val = out.pop(key)
+                    if not isinstance(val, bool):
+                        raise ValueError(f"FixedRegion.{key} must be a boolean, got {val!r}")
+                    alias_vals.append(val)
+                else:
+                    alias_vals.append(explicit[idx])
+            if tuple(alias_vals) != explicit:
+                raise ValueError(
+                    "FixedRegion cannot specify conflicting 'axes' and 'fix_x/fix_y/fix_z'"
+                )
+            return out
+
+        vals: list[bool] = []
+        for key in alias_keys:
+            if key in out:
+                raw_val = out.pop(key)
+                if not isinstance(raw_val, bool):
+                    raise ValueError(f"FixedRegion.{key} must be a boolean, got {raw_val!r}")
+                vals.append(raw_val)
+            else:
+                vals.append(False)
+        out["axes"] = (vals[0], vals[1], vals[2])
+        return out
+
     @model_validator(mode="after")
     def _validate_at_least_one_axis(self) -> FixedRegion:
         if not any(self.axes):
@@ -842,12 +887,35 @@ class VoxelGrid(HarnessModel):
     origin_mm: Vec3 = (0.0, 0.0, 0.0)
     grid_extent_mm: Vec3
     active_voxels: int = Field(ge=8)
+    total_grid_voxels: int = Field(default=0, ge=0)
+    passive_void_voxels: int = Field(default=0, ge=0)
+    passive_solid_voxels: int = Field(default=0, ge=0)
+    active_non_void_voxels: int = Field(default=0, ge=0)
+    free_design_voxels: int = Field(default=0, ge=0)
+    passive_solid_fraction: float = Field(default=0.0, ge=0.0, le=1.0)
+    free_design_fraction: float = Field(default=1.0, ge=0.0, le=1.0)
+    requested_voxel_size_mm: float | None = None
+    auto_fitted_voxel_size_mm: float | None = None
+    warnings: list[str] = Field(default_factory=list)
     node_count: int = Field(ge=27)
     dof_count: int = Field(ge=81)
     build_direction: BuildDirection = "+Z"
     overhang_filter: bool = True
     overhang_safe_deg: float = Field(gt=5.0, lt=85.0)
     aspect_ratio_build_over_trans: float = Field(gt=0.0)
+
+    @model_validator(mode="after")
+    def _backfill_voxel_counts(self) -> VoxelGrid:
+        total = self.nx * self.ny * self.nz
+        if self.total_grid_voxels == 0:
+            self.total_grid_voxels = total
+        if self.active_non_void_voxels == 0 and self.passive_void_voxels < total:
+            self.active_non_void_voxels = max(0, total - self.passive_void_voxels)
+        if self.free_design_voxels == 0 and self.passive_solid_voxels < self.active_non_void_voxels:
+            self.free_design_voxels = max(
+                0, self.active_non_void_voxels - self.passive_solid_voxels
+            )
+        return self
 
 
 class TopOptSpec(HarnessModel):
@@ -857,6 +925,10 @@ class TopOptSpec(HarnessModel):
     origin_mm: Vec3 = (0.0, 0.0, 0.0)
     voxel_size_mm: float = Field(default=2.0, gt=0.0, allow_inf_nan=False)
     max_voxels: int = Field(default=MAX_ACTIVE_VOXELS, ge=8, le=MAX_ACTIVE_VOXELS)
+    max_total_grid_voxels: int = Field(
+        default=MAX_TOTAL_GRID_VOXELS, ge=8, le=MAX_TOTAL_GRID_VOXELS
+    )
+    auto_fit_voxel_size: bool = True
     material_id: MaterialId = MaterialId.PLA_BASIC
     min_member_size_mm: float = Field(
         default=2.4, ge=MIN_MEMBER_SIZE_FLOOR_MM, allow_inf_nan=False
@@ -875,11 +947,12 @@ class TopOptSpec(HarnessModel):
     penalization: float = Field(default=3.0, ge=1.0, le=6.0, allow_inf_nan=False)
     cg_rtol_start: float = Field(default=1e-4, gt=0.0, le=1e-2, allow_inf_nan=False)
     cg_rtol_end: float = Field(default=1e-5, gt=0.0, le=1e-3, allow_inf_nan=False)
-    amg_rebuild_interval: int = Field(default=1, ge=1, le=50)
+    amg_rebuild_interval: int = Field(default=2, ge=1, le=50)
     amg_max_cg_iters_before_rebuild: int = Field(default=45, ge=5, le=500)
     convergence_tol: float = Field(default=1e-3, gt=0.0, le=0.1, allow_inf_nan=False)
     move_limit: float = Field(default=0.2, gt=0.01, le=0.5, allow_inf_nan=False)
     iso_level: float = Field(default=0.5, gt=0.1, lt=0.9, allow_inf_nan=False)
+    base_trim_mm: float = Field(default=0.0, ge=0.0, le=5.0, allow_inf_nan=False)
     taubin_iterations: int = Field(default=0, ge=0, le=30)
     symmetry_x: bool = False
     symmetry_y: bool = False
@@ -975,25 +1048,208 @@ def symmetry_voxel_divisor(spec: TopOptSpec, nx: int, ny: int) -> int:
     return divisor
 
 
-def compute_voxel_grid(
-    spec: TopOptSpec,
-    profile: CalibrationProfile | None = None,
-) -> VoxelGrid:
-    """Compute exact H8 voxel pitch and grid dimensions with P2S overhang aspect ratio.
+def _axis_voxel_index_range(
+    lo_val: float,
+    hi_val: float,
+    origin_val: float,
+    pitch: float,
+    count: int,
+    tol: float,
+) -> tuple[int, int]:
+    """Return inclusive ``[i0, i1]`` voxel indices whose centers lie in ``[lo-tol, hi+tol]``."""
+    i0 = max(0, math.floor((lo_val - tol - origin_val) / pitch - 0.5))
+    while i0 < count and (origin_val + (i0 + 0.5) * pitch) < (lo_val - tol):
+        i0 += 1
+    i1 = min(count - 1, math.ceil((hi_val + tol - origin_val) / pitch - 0.5))
+    while i1 >= 0 and (origin_val + (i1 + 0.5) * pitch) > (hi_val + tol):
+        i1 -= 1
+    return (i0, i1)
 
-    When ``spec.overhang_filter=True``, enforces exact build-axis pitch
-    ``d_build = d_trans / tan(radians(overhang_safe_deg))``:
-    - PLA Basic (45 deg): ``dz / dx = 1.000000``
-    - PETG-CF (40 deg):   ``dz / dx = 1.191754``
-    """
-    mat_el = get_material_elasticity(spec.material_id, profile=profile)
-    d_trans = float(spec.voxel_size_mm)
-    aspect = (
-        1.0 / math.tan(math.radians(mat_el.overhang_safe_deg)) if spec.overhang_filter else 1.0
+
+def _mark_region_voxels_pure_python(
+    buf: bytearray,
+    mark_val: int,
+    region: RegionSpec,
+    *,
+    origin_mm: Vec3,
+    domain_mm: Vec3,
+    nx: int,
+    ny: int,
+    nz: int,
+    dx: float,
+    dy: float,
+    dz: float,
+    allow_mesh_aabb: bool,
+) -> int:
+    """Fast pure-Python voxel-center rasterizer (zero NumPy) mirroring solver region matching."""
+    if isinstance(region, MeshRegion) and not allow_mesh_aabb:
+        return 0
+
+    ox, oy, oz = origin_mm
+    nyz = ny * nz
+    gaps = (
+        max(0.0, float(domain_mm[0]) - nx * dx),
+        max(0.0, float(domain_mm[1]) - ny * dy),
+        max(0.0, float(domain_mm[2]) - nz * dz),
     )
-    d_build = d_trans * aspect
+    tol_stages: tuple[tuple[float, float, float], ...] = (
+        (1e-6, 1e-6, 1e-6),
+        (0.5 * dx + 1e-6, 0.5 * dy + 1e-6, 0.5 * dz + 1e-6),
+        (0.5 * dx + 1e-6 + gaps[0], 0.5 * dy + 1e-6 + gaps[1], 0.5 * dz + 1e-6 + gaps[2]),
+    )
+    lo, hi = region.bounds_mm()
 
-    build_axis = spec.build_direction[1]  # "X", "Y", or "Z"
+    for tx, ty, tz in tol_stages:
+        if isinstance(region, (BoxRegion, MeshRegion)):
+            i0, i1 = _axis_voxel_index_range(lo[0], hi[0], ox, dx, nx, tx)
+            j0, j1 = _axis_voxel_index_range(lo[1], hi[1], oy, dy, ny, ty)
+            k0, k1 = _axis_voxel_index_range(lo[2], hi[2], oz, dz, nz, tz)
+            if i0 > i1 or j0 > j1 or k0 > k1:
+                continue
+            row_len = k1 - k0 + 1
+            fill_bytes = bytes([mark_val]) * row_len
+            for ix in range(i0, i1 + 1):
+                base_x = ix * nyz
+                for iy in range(j0, j1 + 1):
+                    start = base_x + iy * nz + k0
+                    buf[start : start + row_len] = fill_bytes
+            return (i1 - i0 + 1) * (j1 - j0 + 1) * row_len
+
+        # CylinderRegion
+        cx, cy, cz = region.center_mm
+        h2 = 0.5 * region.height_mm
+        r = region.radius_mm
+        if region.axis == "x":
+            r_tol = max(ty, tz)
+            i0, i1 = _axis_voxel_index_range(cx - h2, cx + h2, ox, dx, nx, tx)
+            j0, j1 = _axis_voxel_index_range(cy - r, cy + r, oy, dy, ny, r_tol)
+            k0, k1 = _axis_voxel_index_range(cz - r, cz + r, oz, dz, nz, r_tol)
+        elif region.axis == "y":
+            r_tol = max(tx, tz)
+            i0, i1 = _axis_voxel_index_range(cx - r, cx + r, ox, dx, nx, r_tol)
+            j0, j1 = _axis_voxel_index_range(cy - h2, cy + h2, oy, dy, ny, ty)
+            k0, k1 = _axis_voxel_index_range(cz - r, cz + r, oz, dz, nz, r_tol)
+        else:
+            r_tol = max(tx, ty)
+            i0, i1 = _axis_voxel_index_range(cx - r, cx + r, ox, dx, nx, r_tol)
+            j0, j1 = _axis_voxel_index_range(cy - r, cy + r, oy, dy, ny, r_tol)
+            k0, k1 = _axis_voxel_index_range(cz - h2, cz + h2, oz, dz, nz, tz)
+        if i0 > i1 or j0 > j1 or k0 > k1:
+            continue
+
+        r_sq = (r + r_tol) * (r + r_tol)
+        matched = 0
+        if region.axis == "x":
+            for ix in range(i0, i1 + 1):
+                base_x = ix * nyz
+                for iy in range(j0, j1 + 1):
+                    dy_c = (oy + (iy + 0.5) * dy) - cy
+                    dy_sq = dy_c * dy_c
+                    if dy_sq > r_sq:
+                        continue
+                    base_xy = base_x + iy * nz
+                    for iz in range(k0, k1 + 1):
+                        dz_c = (oz + (iz + 0.5) * dz) - cz
+                        if dy_sq + dz_c * dz_c <= r_sq:
+                            buf[base_xy + iz] = mark_val
+                            matched += 1
+        elif region.axis == "y":
+            for ix in range(i0, i1 + 1):
+                dx_c = (ox + (ix + 0.5) * dx) - cx
+                dx_sq = dx_c * dx_c
+                if dx_sq > r_sq:
+                    continue
+                base_x = ix * nyz
+                for iy in range(j0, j1 + 1):
+                    base_xy = base_x + iy * nz
+                    for iz in range(k0, k1 + 1):
+                        dz_c = (oz + (iz + 0.5) * dz) - cz
+                        if dx_sq + dz_c * dz_c <= r_sq:
+                            buf[base_xy + iz] = mark_val
+                            matched += 1
+        else:
+            row_len = k1 - k0 + 1
+            fill_bytes = bytes([mark_val]) * row_len
+            for ix in range(i0, i1 + 1):
+                dx_c = (ox + (ix + 0.5) * dx) - cx
+                dx_sq = dx_c * dx_c
+                if dx_sq > r_sq:
+                    continue
+                base_x = ix * nyz
+                for iy in range(j0, j1 + 1):
+                    dy_c = (oy + (iy + 0.5) * dy) - cy
+                    if dx_sq + dy_c * dy_c <= r_sq:
+                        start = base_x + iy * nz + k0
+                        buf[start : start + row_len] = fill_bytes
+                        matched += row_len
+        if matched > 0:
+            return matched
+
+    return 0
+
+
+def _count_passive_voxels_pure_python(
+    spec: TopOptSpec,
+    *,
+    nx: int,
+    ny: int,
+    nz: int,
+    dx: float,
+    dy: float,
+    dz: float,
+) -> tuple[int, int]:
+    """Return ``(passive_void_voxels, passive_solid_voxels)`` in pure Python (zero NumPy)."""
+    if not spec.passive_void and not spec.passive_solid:
+        return (0, 0)
+    total = nx * ny * nz
+    # Guard memory before allocating bytearray on absurdly huge grids
+    if total > MAX_TOTAL_GRID_VOXELS * 4:
+        return (0, 0)
+    buf = bytearray(total)
+    for ps in spec.passive_solid:
+        _mark_region_voxels_pure_python(
+            buf,
+            1,
+            ps.region,
+            origin_mm=spec.origin_mm,
+            domain_mm=spec.domain_mm,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            allow_mesh_aabb=True,
+        )
+    for pv in spec.passive_void:
+        # MeshRegion voids are kept conservative (0) here and subtracted exactly in solver.py
+        _mark_region_voxels_pure_python(
+            buf,
+            2,
+            pv.region,
+            origin_mm=spec.origin_mm,
+            domain_mm=spec.domain_mm,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            dx=dx,
+            dy=dy,
+            dz=dz,
+            allow_mesh_aabb=False,
+        )
+    void_count = buf.count(2)
+    solid_count = buf.count(1)
+    return (void_count, solid_count)
+
+
+def _grid_candidate_metrics(
+    spec: TopOptSpec,
+    d_trans: float,
+    aspect: float,
+) -> tuple[int, int, int, float, float, float, int, int, int, int, int]:
+    """Evaluate grid counts, passive void/solid counts, and symmetry-reduced active count."""
+    d_build = d_trans * aspect
+    build_axis = spec.build_direction[1]
     if build_axis == "Z":
         dx, dy, dz = d_trans, d_trans, d_build
     elif build_axis == "X":
@@ -1006,25 +1262,159 @@ def compute_voxel_grid(
     ny = max(2, round(ly / dy))
     nz = max(2, round(lz / dz))
 
-    # Clamp counts so physical grid never overshoots P2S build volume
     nx = min(nx, max(2, math.floor(BUILD_VOLUME_MM[0] / dx)))
     ny = min(ny, max(2, math.floor(BUILD_VOLUME_MM[1] / dy)))
     nz = min(nz, max(2, math.floor(BUILD_VOLUME_MM[2] / dz)))
 
-    active_voxels = nx * ny * nz
+    total_voxels = nx * ny * nz
+    void_count, solid_count = _count_passive_voxels_pure_python(
+        spec, nx=nx, ny=ny, nz=nz, dx=dx, dy=dy, dz=dz
+    )
+    active_non_void = max(0, total_voxels - void_count)
     sym_div = symmetry_voxel_divisor(spec, nx, ny)
-    effective_solve_voxels = active_voxels // sym_div
-    if effective_solve_voxels > spec.max_voxels:
-        scale_up = (effective_solve_voxels / float(spec.max_voxels)) ** (1.0 / 3.0)
-        suggested = round(spec.voxel_size_mm * scale_up * 1.05, 2)
-        sym_note = (
-            f" ({effective_solve_voxels:,} reduced FEM voxels with {sym_div}x symmetry)"
-            if sym_div > 1
-            else ""
-        )
-        raise ValueError(
-            f"Grid {nx}x{ny}x{nz} = {active_voxels:,} voxels{sym_note} exceeds max_voxels="
-            f"{spec.max_voxels:,}. Increase voxel_size_mm to >= {suggested:.2f} mm."
+    eff_active_non_void = active_non_void // sym_div if sym_div > 1 else active_non_void
+    return (
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        total_voxels,
+        void_count,
+        solid_count,
+        active_non_void,
+        eff_active_non_void,
+    )
+
+
+def compute_voxel_grid(
+    spec: TopOptSpec,
+    profile: CalibrationProfile | None = None,
+) -> VoxelGrid:
+    """Compute exact H8 voxel pitch and grid dimensions with P2S overhang aspect ratio.
+
+    Enforces ``spec.max_voxels`` against **active non-void voxels** (after subtracting
+    ``passive_void`` and applying eligible half/quarter symmetry) plus a memory guard
+    ``spec.max_total_grid_voxels``. When ``spec.auto_fit_voxel_size=True``, small overshoots
+    (``<= 15%``) automatically bump ``voxel_size_mm`` with a clear warning instead of failing.
+    """
+    mat_el = get_material_elasticity(spec.material_id, profile=profile)
+    d_trans_req = float(spec.voxel_size_mm)
+    aspect = (
+        1.0 / math.tan(math.radians(mat_el.overhang_safe_deg)) if spec.overhang_filter else 1.0
+    )
+
+    (
+        nx,
+        ny,
+        nz,
+        dx,
+        dy,
+        dz,
+        total_voxels,
+        void_count,
+        solid_count,
+        active_non_void,
+        eff_active_non_void,
+    ) = _grid_candidate_metrics(spec, d_trans_req, aspect)
+
+    grid_warnings: list[str] = []
+    auto_fitted_mm: float | None = None
+
+    over_active = eff_active_non_void > spec.max_voxels
+    over_total = total_voxels > spec.max_total_grid_voxels
+
+    if over_active or over_total:
+        ratio_active = eff_active_non_void / float(spec.max_voxels) if over_active else 1.0
+        ratio_total = total_voxels / float(spec.max_total_grid_voxels) if over_total else 1.0
+        max_ratio = max(ratio_active, ratio_total)
+        overshoot = max_ratio - 1.0
+
+        fitted = False
+        if spec.auto_fit_voxel_size and overshoot <= AUTO_FIT_OVERSHOOT_RATIO + 1e-9:
+            d_cand = d_trans_req * (max_ratio ** (1.0 / 3.0)) * 1.005
+            for _ in range(30):
+                cand = _grid_candidate_metrics(spec, d_cand, aspect)
+                c_nx, c_ny, _c_nz = cand[0], cand[1], cand[2]
+                c_total, c_eff = cand[6], cand[10]
+                if c_eff <= spec.max_voxels and c_total <= spec.max_total_grid_voxels:
+                    (
+                        nx,
+                        ny,
+                        nz,
+                        dx,
+                        dy,
+                        dz,
+                        total_voxels,
+                        void_count,
+                        solid_count,
+                        active_non_void,
+                        eff_active_non_void,
+                    ) = cand
+                    auto_fitted_mm = round(d_cand, 4)
+                    fitted = True
+                    break
+                # If symmetry parity dropped because rounding made nx or ny odd, nudge cleanly
+                if spec.symmetry_x and c_nx % 2 == 1 and c_nx > 4:
+                    alt_d = spec.domain_mm[0] / float(c_nx - 1)
+                    if spec.build_direction[1] == "X":
+                        alt_d /= aspect
+                    if alt_d > d_cand:
+                        d_cand = alt_d * 1.0005
+                        continue
+                if spec.symmetry_y and c_ny % 2 == 1 and c_ny > 4:
+                    alt_d = spec.domain_mm[1] / float(c_ny - 1)
+                    if spec.build_direction[1] == "Y":
+                        alt_d /= aspect
+                    if alt_d > d_cand:
+                        d_cand = alt_d * 1.0005
+                        continue
+                d_cand *= 1.015
+
+        if fitted and auto_fitted_mm is not None:
+            grid_warnings.append(
+                f"Auto-fitted voxel_size_mm from {d_trans_req:.3f} mm to {auto_fitted_mm:.3f} mm "
+                f"(+{overshoot * 100:.1f}% overshoot <= {AUTO_FIT_OVERSHOOT_RATIO * 100:.0f}%): "
+                f"grid {nx}x{ny}x{nz} = {active_non_void:,} active non-void / "
+                f"{total_voxels:,} total voxels."
+            )
+        else:
+            sym_div = symmetry_voxel_divisor(spec, nx, ny)
+            scale_up = max_ratio ** (1.0 / 3.0)
+            suggested = round(d_trans_req * scale_up * 1.05, 2)
+            sym_note = (
+                f" ({eff_active_non_void:,} reduced active FEM voxels with {sym_div}x symmetry)"
+                if sym_div > 1
+                else ""
+            )
+            if over_active:
+                raise ValueError(
+                    f"Grid {nx}x{ny}x{nz} = {active_non_void:,} active non-void voxels "
+                    f"({total_voxels:,} total, {void_count:,} passive_void){sym_note} "
+                    f"exceeds max_voxels={spec.max_voxels:,}. "
+                    f"Increase voxel_size_mm to >= {suggested:.2f} mm."
+                )
+            raise ValueError(
+                f"Grid {nx}x{ny}x{nz} = {total_voxels:,} total grid voxels exceeds "
+                f"max_total_grid_voxels={spec.max_total_grid_voxels:,} memory guard. "
+                f"Increase voxel_size_mm to >= {suggested:.2f} mm."
+            )
+
+    free_design = max(0, active_non_void - solid_count)
+    if active_non_void > 0:
+        passive_solid_frac = round(solid_count / float(active_non_void), 6)
+        free_design_frac = round(free_design / float(active_non_void), 6)
+    else:
+        passive_solid_frac = 0.0
+        free_design_frac = 0.0
+
+    if passive_solid_frac > PASSIVE_SOLID_WARN_THRESHOLD:
+        grid_warnings.append(
+            f"High passive_solid_fraction ({passive_solid_frac:.1%} > "
+            f"{PASSIVE_SOLID_WARN_THRESHOLD:.0%}; free design space is {free_design_frac:.1%}). "
+            "Trim non-essential passive_solid keep-in zones to <= 25-30% so the optimizer "
+            "can carve open organic ribs instead of a solid box with bumps."
         )
 
     node_count = (nx + 1) * (ny + 1) * (nz + 1)
@@ -1037,7 +1427,17 @@ def compute_voxel_grid(
         dz_mm=dz,
         origin_mm=spec.origin_mm,
         grid_extent_mm=(nx * dx, ny * dy, nz * dz),
-        active_voxels=active_voxels,
+        active_voxels=total_voxels,
+        total_grid_voxels=total_voxels,
+        passive_void_voxels=void_count,
+        passive_solid_voxels=solid_count,
+        active_non_void_voxels=active_non_void,
+        free_design_voxels=free_design,
+        passive_solid_fraction=passive_solid_frac,
+        free_design_fraction=free_design_frac,
+        requested_voxel_size_mm=d_trans_req,
+        auto_fitted_voxel_size_mm=auto_fitted_mm,
+        warnings=grid_warnings,
         node_count=node_count,
         dof_count=3 * node_count,
         build_direction=spec.build_direction,
@@ -1110,22 +1510,26 @@ def expand_load_cases_with_perturbations(spec: TopOptSpec) -> list[LoadCase]:
 def estimate_solve_time_s(spec: TopOptSpec, grid: VoxelGrid) -> float:
     """Calibrated wall-clock solve estimate (seconds) on Apple Silicon FP64 CPU.
 
-    Calibrated against live SA-AMG + PCG benchmarks (`amg_rebuild_interval=1`,
-    `SIMP_E_MIN=1e-6`, `cg_rtol_end=1e-5`, 5x looser perturbation rtol) and
-    adjusted for half/quarter-domain symmetry reduction and stale-AMG rebuilds.
+    Calibrated empirically against active-DOF void elimination + symmetric scalar Gauss-Seidel
+    SA-AMG + PCG (``amg_rebuild_interval=2``, ``SIMP_E_MIN=1e-6``, ``cg_rtol_end=1e-5``,
+    5x looser perturbation rtol) and adjusted for half/quarter-domain symmetry reduction.
     """
     n_primary = len(spec.load_cases)
     use_pert = spec.inject_secondary_perturbations and spec.perturbation_ratio > 0
     # Perturbation channels solve at 5x looser rtol (~0.45x primary PCG cost each)
     eff_rhs = n_primary * (1.0 + 0.90) if use_pert else float(n_primary)
     sym_div = symmetry_voxel_divisor(spec, grid.nx, grid.ny)
-    solve_vox_k = (grid.active_voxels / float(sym_div)) / 1000.0
-    # Stale AMG hierarchy reuse (amg_rebuild_interval > 1) increases CG iterations significantly
-    amg_penalty = 1.0 + 0.16 * min(5, max(0, spec.amg_rebuild_interval - 1))
-    # Tighter final tolerance (e.g. 1e-6 vs 1e-5) adds ~15% CG iterations
+    non_void = (
+        grid.active_non_void_voxels if grid.active_non_void_voxels > 0 else grid.active_voxels
+    )
+    solve_vox_k = (non_void / float(sym_div)) / 1000.0
+    # Interval <= 2 uses adaptive density-change AMG rebuild; larger explicit intervals incur
+    # higher stale-hierarchy CG iterations during large SIMP moves.
+    stale_factor = 1.0 + 0.22 * min(5, max(0, spec.amg_rebuild_interval - 2))
     tol_factor = 1.15 if spec.cg_rtol_end < 5e-6 else 1.0
-    # Empirical Apple Silicon FP64 CPU cost: ~0.075 s/kVox AMG+assembly + ~0.024 s/kVox/eff_rhs PCG
-    per_iter = 0.04 + solve_vox_k * (0.075 + 0.024 * eff_rhs) * amg_penalty * tol_factor
+    # Empirical Apple Silicon FP64 Active-DOF + GS cost:
+    # ~0.042 s/kVox assembly+AMG + ~0.022 s/kVox/eff_rhs PCG (v007 28-iter: 44.0 s vs 43.0 s real)
+    per_iter = 0.03 + solve_vox_k * (0.042 + 0.022 * eff_rhs) * stale_factor * tol_factor
     return round(max(0.5, per_iter * spec.max_iterations), 1)
 
 
@@ -1160,11 +1564,21 @@ class TopOptMetrics(HarnessModel):
     keep_in_satisfaction: float = Field(ge=0.0, le=1.0)
     elapsed_solve_s: float = Field(ge=0.0)
     elapsed_total_s: float = Field(ge=0.0)
+    active_fem_dofs: int = Field(default=0, ge=0)
+    passive_solid_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+    free_design_fraction: float | None = Field(default=None, ge=0.0, le=1.0)
+    stopped_early_wall_budget: bool = False
+    fgmres_fallbacks: int = Field(default=0, ge=0)
     triangle_count: int = Field(default=0, ge=0)
     is_watertight: bool | None = None
     is_manifold: bool | None = None
     bbox_mm: Vec3 | None = None
     z_min_mm: float | None = None
+    overhang_area_pct: float | None = Field(default=None, ge=0.0, le=100.0)
+    max_overhang_deg: float | None = Field(default=None, ge=0.0, le=90.0)
+    component_count: int | None = Field(default=None, ge=0)
+    dropped_island_count: int = Field(default=0, ge=0)
+    bc_connected: bool | None = None
 
 
 class TopOptReport(HarnessModel):
@@ -1191,10 +1605,13 @@ class TopOptReport(HarnessModel):
 
 
 __all__ = [
+    "AUTO_FIT_OVERSHOOT_RATIO",
     "BUILD_DIRECTIONS",
     "MAX_ACTIVE_VOXELS",
+    "MAX_TOTAL_GRID_VOXELS",
     "MESH_REGION_EXTENSIONS",
     "MIN_MEMBER_SIZE_FLOOR_MM",
+    "PASSIVE_SOLID_WARN_THRESHOLD",
     "BoxRegion",
     "BuildDirection",
     "CylinderRegion",

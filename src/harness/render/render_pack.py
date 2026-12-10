@@ -19,10 +19,14 @@ Dual backend:
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import math
 import os
+import re
+import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -60,6 +64,7 @@ from harness.contracts import (
     RenderPackManifest,
     RenderSheetArtifact,
 )
+from harness.guards._artifact_proofs import resolve_contained
 from harness.guards.lock_guard import assert_path_unlocked
 from harness.io_atomic import atomic_write_bytes, atomic_write_text, sha256_bytes, sha256_file
 from harness.mesh.io import load_mesh_cad_mm
@@ -94,6 +99,7 @@ from harness.render.playwright_backend import (
 from harness.render.rasterizer import (
     RasterViewResult,
     compute_camera_basis,
+    extract_mesh_face_colors_rgb,
     rasterize_mesh_view,
 )
 from harness.validators.geometry_checks import resolve_wall_thresholds_mm
@@ -165,6 +171,7 @@ class _SheetContext:
     mesh: trimesh.Trimesh
     verts: np.ndarray
     tris: np.ndarray
+    face_colors_rgb: np.ndarray | None
     bmin: np.ndarray
     bmax: np.ndarray
     ext: np.ndarray
@@ -186,6 +193,392 @@ class _SheetContext:
     boxes: tuple[tuple[int, int, int, int], ...]
     meta_sub: str
     pw_captures: dict[str, Image.Image] | None
+
+
+_VIEW_ASSET_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _hex_to_rgb_tuple(hex_color: str) -> tuple[int, int, int] | None:
+    cleaned = hex_color.strip().lstrip("#")
+    if len(cleaned) == 8:
+        cleaned = cleaned[:6]
+    if len(cleaned) != 6:
+        return None
+    try:
+        return (int(cleaned[0:2], 16), int(cleaned[2:4], 16), int(cleaned[4:6], 16))
+    except ValueError:
+        return None
+
+
+def _extract_glb_face_colors_rgb(model_file: Path, expected_tris: int) -> np.ndarray | None:
+    """Extract per-face ``(F, 3) uint8`` RGB colors from a multi-color GLB/GLTF file."""
+    try:
+        loaded = trimesh.load(str(model_file), process=False)
+    except Exception:
+        return None
+
+    geoms: list[trimesh.Trimesh] = []
+    if isinstance(loaded, trimesh.Scene):
+        for node_name in loaded.graph.nodes_geometry:
+            _tf, geom_name = loaded.graph[node_name]
+            g = loaded.geometry.get(geom_name)
+            if isinstance(g, trimesh.Trimesh) and len(g.faces) > 0:
+                geoms.append(g)
+        if not geoms:
+            for g in loaded.geometry.values():
+                if isinstance(g, trimesh.Trimesh) and len(g.faces) > 0:
+                    geoms.append(g)
+    elif isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0:
+        geoms.append(loaded)
+
+    if not geoms:
+        return None
+
+    face_chunks: list[np.ndarray] = []
+    for g in geoms:
+        n_f = len(g.faces)
+        vis = getattr(g, "visual", None)
+        chunk: np.ndarray | None = None
+        if vis is not None:
+            kind = getattr(vis, "kind", None)
+            if kind == "face" and getattr(vis, "face_colors", None) is not None:
+                arr = np.asarray(vis.face_colors, dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] == n_f and arr.shape[1] >= 3:
+                    chunk = arr[:, :3]
+            elif kind == "vertex" and getattr(vis, "vertex_colors", None) is not None:
+                arr = np.asarray(vis.vertex_colors, dtype=np.float32)
+                if arr.ndim == 2 and arr.shape[0] == len(g.vertices) and arr.shape[1] >= 3:
+                    faces_arr = np.asarray(g.faces, dtype=np.int64)
+                    chunk = arr[faces_arr, :3].mean(axis=1)
+            if chunk is None:
+                mat = getattr(vis, "material", None)
+                base_col = getattr(mat, "baseColorFactor", None) if mat is not None else None
+                if base_col is None and mat is not None:
+                    base_col = getattr(mat, "main_color", None)
+                if base_col is not None:
+                    c_arr = np.asarray(base_col, dtype=np.float32).ravel()
+                    if len(c_arr) >= 3 and np.all(np.isfinite(c_arr[:3])):
+                        rgb_val = (
+                            c_arr[:3] * 255.0
+                            if float(c_arr[:3].max()) <= 1.0 + 1e-4
+                            else c_arr[:3]
+                        )
+                        chunk = np.tile(rgb_val[None, :], (n_f, 1))
+        if chunk is None:
+            chunk = np.tile(np.array([[220.0, 224.0, 232.0]], dtype=np.float32), (n_f, 1))
+        if float(chunk.max()) <= 1.0 + 1e-4:
+            chunk = chunk * 255.0
+        face_chunks.append(np.clip(np.round(chunk), 0, 255).astype(np.uint8))
+
+    combined = np.vstack(face_chunks)
+    if len(combined) != expected_tris:
+        return None
+    sample = combined[:: max(1, len(combined) // 4096)]
+    if len(np.unique(sample, axis=0)) < 2 and len(np.unique(combined, axis=0)) < 2:
+        return None
+    return combined
+
+
+def _extract_3mf_face_colors_rgb(
+    model_file: Path,
+    expected_tris: int,
+    profile: CalibrationProfile,
+) -> np.ndarray | None:
+    """Extract per-face ``(F, 3) uint8`` RGB colors from a multi-slot/multi-color Bambu 3MF."""
+    slot_rgb: dict[int, tuple[int, int, int]] = {}
+    for slot_cfg in profile.ams_slots:
+        rgb = _hex_to_rgb_tuple(slot_cfg.color_hex)
+        if rgb is not None:
+            slot_rgb[int(slot_cfg.slot)] = rgb
+    default_palette: dict[int, tuple[int, int, int]] = {
+        1: (244, 208, 63),
+        2: (242, 244, 248),
+        3: (220, 38, 38),
+        4: (38, 44, 54),
+    }
+
+    try:
+        with zipfile.ZipFile(model_file, "r") as zf:
+            names = set(zf.namelist())
+            # 1. Read optional Metadata/model_settings.config extruder bindings
+            part_extruder: dict[str, int] = {}
+            if "Metadata/model_settings.config" in names:
+                try:
+                    ms_root = ET.fromstring(zf.read("Metadata/model_settings.config"))
+                    for obj_el in ms_root.findall(".//object"):
+                        obj_id = obj_el.attrib.get("id", "")
+                        obj_ext: int | None = None
+                        for md in obj_el.findall("./metadata"):
+                            if md.attrib.get("key") == "extruder":
+                                with contextlib.suppress(ValueError):
+                                    obj_ext = int(md.attrib.get("value", "1"))
+                        if obj_id and obj_ext is not None:
+                            part_extruder[obj_id] = obj_ext
+                        for part_el in obj_el.findall("./part"):
+                            pid = part_el.attrib.get("id", "")
+                            p_ext = obj_ext
+                            for md in part_el.findall("./metadata"):
+                                if md.attrib.get("key") == "extruder":
+                                    with contextlib.suppress(ValueError):
+                                        p_ext = int(md.attrib.get("value", "1"))
+                            if pid and p_ext is not None:
+                                part_extruder[pid] = p_ext
+                except ET.ParseError:
+                    pass
+
+            # 2. Read optional project_settings.config filament_colour list
+            if "Metadata/project_settings.config" in names:
+                try:
+                    ps = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+                    f_cols = ps.get("filament_colour")
+                    if isinstance(f_cols, list):
+                        for idx, raw_hex in enumerate(f_cols, start=1):
+                            if isinstance(raw_hex, str):
+                                rgb = _hex_to_rgb_tuple(raw_hex)
+                                if rgb is not None:
+                                    slot_rgb[idx] = rgb
+                except (ValueError, UnicodeDecodeError):
+                    pass
+
+            model_xml_names = [
+                n for n in sorted(names) if n.endswith(".model") and n.startswith("3D/")
+            ]
+            if not model_xml_names:
+                return None
+
+            color_groups: dict[str, list[tuple[int, int, int]]] = {}
+            obj_tris_and_colors: dict[str, np.ndarray] = {}
+            obj_components: dict[str, list[str]] = {}
+            build_item_ids: list[str] = []
+
+            for xml_name in model_xml_names:
+                try:
+                    root = ET.fromstring(zf.read(xml_name))
+                except ET.ParseError:
+                    continue
+                for el in root.iter():
+                    tag = el.tag.rsplit("}", 1)[-1]
+                    if tag == "colorgroup":
+                        gid = el.attrib.get("id", "")
+                        cols: list[tuple[int, int, int]] = []
+                        for cel in el:
+                            if cel.tag.rsplit("}", 1)[-1] == "color":
+                                rgb = _hex_to_rgb_tuple(cel.attrib.get("color", ""))
+                                cols.append(rgb or (220, 224, 232))
+                        if gid and cols:
+                            color_groups[gid] = cols
+                    elif tag == "basematerials":
+                        gid = el.attrib.get("id", "")
+                        cols = []
+                        for bel in el:
+                            if bel.tag.rsplit("}", 1)[-1] == "base":
+                                rgb = _hex_to_rgb_tuple(bel.attrib.get("displaycolor", ""))
+                                cols.append(rgb or (220, 224, 232))
+                        if gid and cols:
+                            color_groups[gid] = cols
+
+                for obj_el in root.iter():
+                    if obj_el.tag.rsplit("}", 1)[-1] != "object":
+                        continue
+                    oid = obj_el.attrib.get("id", "")
+                    obj_pid = obj_el.attrib.get("pid", "")
+                    obj_pindex = obj_el.attrib.get("pindex")
+                    comps_el = next(
+                        (c for c in obj_el if c.tag.rsplit("}", 1)[-1] == "components"), None
+                    )
+                    if comps_el is not None:
+                        child_ids = [
+                            comp.attrib.get("objectid", "")
+                            for comp in comps_el
+                            if comp.tag.rsplit("}", 1)[-1] == "component"
+                            and comp.attrib.get("objectid")
+                        ]
+                        if oid and child_ids:
+                            obj_components[oid] = child_ids
+                        continue
+
+                    mesh_el = next((c for c in obj_el if c.tag.rsplit("}", 1)[-1] == "mesh"), None)
+                    if mesh_el is None:
+                        continue
+                    tris_el = next(
+                        (c for c in mesh_el if c.tag.rsplit("}", 1)[-1] == "triangles"), None
+                    )
+                    if tris_el is None:
+                        continue
+                    tri_els = [t for t in tris_el if t.tag.rsplit("}", 1)[-1] == "triangle"]
+                    if not tri_els:
+                        continue
+
+                    default_col = (232, 236, 242)
+                    if oid in part_extruder:
+                        ext_idx = part_extruder[oid]
+                        default_col = slot_rgb.get(
+                            ext_idx, default_palette.get(ext_idx, default_col)
+                        )
+                    elif obj_pid in color_groups and obj_pindex is not None:
+                        try:
+                            p_i = int(obj_pindex)
+                            if 0 <= p_i < len(color_groups[obj_pid]):
+                                default_col = color_groups[obj_pid][p_i]
+                        except ValueError:
+                            pass
+
+                    rows = np.tile(np.array(default_col, dtype=np.uint8), (len(tri_els), 1))
+                    for idx_t, t_el in enumerate(tri_els):
+                        t_pid = t_el.attrib.get("pid", obj_pid)
+                        t_p1 = t_el.attrib.get("p1")
+                        if t_pid in color_groups and t_p1 is not None:
+                            try:
+                                ci = int(t_p1)
+                                if 0 <= ci < len(color_groups[t_pid]):
+                                    rows[idx_t] = color_groups[t_pid][ci]
+                            except ValueError:
+                                pass
+                    if oid:
+                        obj_tris_and_colors[oid] = rows
+
+                if xml_name == "3D/3dmodel.model":
+                    for b_el in root.iter():
+                        if b_el.tag.rsplit("}", 1)[-1] == "item":
+                            oid = b_el.attrib.get("objectid", "")
+                            if oid:
+                                build_item_ids.append(oid)
+
+            chunks: list[np.ndarray] = []
+
+            def _collect(oid: str, depth: int = 0) -> None:
+                if depth > 32:
+                    return
+                if oid in obj_tris_and_colors:
+                    chunks.append(obj_tris_and_colors[oid])
+                elif oid in obj_components:
+                    for cid in obj_components[oid]:
+                        _collect(cid, depth + 1)
+
+            if build_item_ids:
+                for oid in build_item_ids:
+                    _collect(oid)
+            else:
+                for oid in obj_tris_and_colors:
+                    chunks.append(obj_tris_and_colors[oid])
+
+            if not chunks:
+                return None
+            combined = np.vstack(chunks)
+            if len(combined) != expected_tris:
+                return None
+            sample = combined[:: max(1, len(combined) // 4096)]
+            if len(np.unique(sample, axis=0)) < 2 and len(np.unique(combined, axis=0)) < 2:
+                return None
+            return combined
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return None
+
+
+def _extract_model_face_colors_rgb(
+    model_file: Path,
+    mesh: trimesh.Trimesh,
+    profile: CalibrationProfile,
+) -> np.ndarray | None:
+    """Extract per-face ``(F, 3) uint8`` RGB colors for multi-color AMS meshes."""
+    direct = extract_mesh_face_colors_rgb(mesh)
+    if direct is not None:
+        return direct
+    n_tris = len(mesh.faces)
+    suffix = model_file.suffix.lower()
+    if suffix in {".glb", ".gltf"}:
+        return _extract_glb_face_colors_rgb(model_file, n_tris)
+    if suffix == ".3mf":
+        from_3mf = _extract_3mf_face_colors_rgb(model_file, n_tris, profile)
+        if from_3mf is not None:
+            return from_3mf
+        sibling_glb = model_file.parent / IterationFiles.PREVIEW_GLB
+        if sibling_glb.is_file():
+            return _extract_glb_face_colors_rgb(sibling_glb, n_tris)
+    return None
+
+
+def _resolve_view_asset_target(
+    iter_dir: Path,
+    view_asset: str,
+) -> tuple[Path, Path, str | None]:
+    """Resolve an optional ``view_asset`` (``'assembly'`` or ``'plates/<name>'``).
+
+    Returns ``(model_file, renders_out_dir, optional_glb_rel_path_from_iter)``.
+    Raises ``ValueError`` on traversal/invalid names and ``FileNotFoundError`` if absent.
+    """
+    raw = view_asset.strip().replace("\\", "/")
+    if not raw or "\x00" in raw or raw.startswith("/") or ".." in raw.split("/"):
+        raise ValueError(f"Invalid view_asset {view_asset!r}")
+    parts = [p for p in raw.split("/") if p]
+    if any(p.startswith(".") for p in parts):
+        raise ValueError(f"Hidden path segment not allowed in view_asset {view_asset!r}")
+
+    renders_root = iter_dir / IterationFiles.RENDERS_DIR
+
+    # 1. Assembly view
+    if raw.lower() == "assembly":
+        for name in ("assembly.glb", "assembly.3mf", "assembly.stl"):
+            cand = resolve_contained(iter_dir, name)
+            if cand is not None and cand.is_file():
+                glb_cand = resolve_contained(iter_dir, "assembly.glb")
+                glb_rel = "assembly.glb" if (glb_cand is not None and glb_cand.is_file()) else None
+                return cand, renders_root / "assembly", glb_rel
+        raise FileNotFoundError(
+            f"view_asset='assembly' requested, but no assembly.glb/.3mf/.stl found in {iter_dir}"
+        )
+
+    # 2. Plate view: "plates/<name>", "plate:<name>", or bare "<name>" inside plates/
+    plate_name: str | None = None
+    if raw.lower().startswith("plate:"):
+        plate_name = raw.split(":", 1)[1].strip()
+    elif len(parts) == 2 and parts[0].lower() == "plates":
+        plate_name = parts[1]
+    elif len(parts) == 1 and (iter_dir / "plates" / parts[0]).is_dir():
+        plate_name = parts[0]
+
+    if plate_name is not None:
+        if not _VIEW_ASSET_NAME_RE.fullmatch(plate_name):
+            raise ValueError(f"Invalid plate name {plate_name!r} in view_asset {view_asset!r}")
+        plates_root = iter_dir / "plates"
+        plate_dir = resolve_contained(plates_root, plate_name)
+        if plate_dir is None or not plate_dir.is_dir():
+            raise FileNotFoundError(
+                f"Plate directory 'plates/{plate_name}' not found in {iter_dir}"
+            )
+        for name in (
+            IterationFiles.MODEL_3MF,
+            IterationFiles.MODEL_STL,
+            IterationFiles.PREVIEW_GLB,
+        ):
+            cand = resolve_contained(plate_dir, name)
+            if cand is not None and cand.is_file():
+                glb_cand = resolve_contained(plate_dir, IterationFiles.PREVIEW_GLB)
+                glb_rel = (
+                    f"plates/{plate_name}/{IterationFiles.PREVIEW_GLB}"
+                    if (glb_cand is not None and glb_cand.is_file())
+                    else None
+                )
+                return cand, renders_root / "plates" / plate_name, glb_rel
+        raise FileNotFoundError(
+            f"No renderable mesh (.3mf, .stl, preview.glb) found in plates/{plate_name}"
+        )
+
+    # 3. Direct relative asset path in iter_dir (e.g. "assembly.glb", "plates/plate_a/preview.glb")
+    direct = resolve_contained(iter_dir, raw)
+    if (
+        direct is not None
+        and direct.is_file()
+        and direct.suffix.lower() in {".glb", ".3mf", ".stl"}
+    ):
+        slug = re.sub(r"[^A-Za-z0-9_-]+", "_", raw.rsplit(".", 1)[0]).strip("_") or "asset"
+        glb_rel = raw if direct.suffix.lower() == ".glb" else None
+        return direct, renders_root / slug, glb_rel
+
+    raise FileNotFoundError(
+        f"view_asset {view_asset!r} not found in {iter_dir} "
+        "(expected 'assembly', 'plates/<name>', or a valid .glb/.3mf/.stl path)"
+    )
 
 
 def _resolve_iteration_model(iter_dir: Path, explicit: Path | str | None) -> Path:
@@ -379,7 +772,7 @@ def _compose_sheet1_iso(ctx: _SheetContext) -> Image.Image:
             STUDIO_FRONT_RIGHT_ELEVATION_DEG,
             "iso",
         ),
-        ("BACK-LEFT ISO (135° / +35°)", 135.0, 35.264, None),
+        ("BACK-LEFT ISO (135° / +35°)", 135.0, 35.264, "iso_rear_left"),
         ("FRONT-LEFT ISO (225° / +30°)", 225.0, 30.0, None),
         ("UNDERSIDE ISO (-35° / -30°)", -35.0, -30.0, None),
     ]
@@ -392,7 +785,7 @@ def _compose_sheet1_iso(ctx: _SheetContext) -> Image.Image:
                 sheet1,
                 panel,
                 ctx.boxes[idx],
-                label=f"FRONT-RIGHT ISO ({STUDIO_FRONT_RIGHT_AZIMUTH_DEG:g}° / +35° WebGL)",
+                label=f"{lbl[:-1]} WebGL)" if lbl.endswith(")") else f"{lbl} (WebGL)",
                 sublabel="CAD Z-up",
             )
         else:
@@ -407,6 +800,7 @@ def _compose_sheet1_iso(ctx: _SheetContext) -> Image.Image:
                 color_mode="material",
                 material=ctx.material,
                 z_min_mm=ctx.z_min_mm,
+                face_colors_rgb=ctx.face_colors_rgb,
             )
             panel = res.image
             draw_axes_triad(panel, r_vec, u_vec)
@@ -472,6 +866,7 @@ def _compose_sheet2_ortho(ctx: _SheetContext) -> Image.Image:
             material=ctx.material,
             z_min_mm=ctx.z_min_mm,
             fixed_scale_px_per_mm=shared_scale,
+            face_colors_rgb=ctx.face_colors_rgb,
         )
         panel = res.image
         draw_dimension_callouts(panel, res.screen_bbox_px, horiz_label=h_lbl, vert_label=v_lbl)
@@ -842,7 +1237,7 @@ def _compose_all_sheets_parallel(
             STUDIO_FRONT_RIGHT_ELEVATION_DEG,
             "iso",
         ),
-        ("BACK-LEFT ISO (135° / +35°)", 135.0, 35.264, None),
+        ("BACK-LEFT ISO (135° / +35°)", 135.0, 35.264, "iso_rear_left"),
         ("FRONT-LEFT ISO (225° / +30°)", 225.0, 30.0, None),
         ("UNDERSIDE ISO (-35° / -30°)", -35.0, -30.0, None),
     )
@@ -896,6 +1291,7 @@ def _compose_all_sheets_parallel(
             color_mode="material",
             material=ctx.material,
             z_min_mm=ctx.z_min_mm,
+            face_colors_rgb=ctx.face_colors_rgb,
         )
         panel = res.image
         draw_axes_triad(panel, r_vec, u_vec)
@@ -916,6 +1312,7 @@ def _compose_all_sheets_parallel(
             material=ctx.material,
             z_min_mm=ctx.z_min_mm,
             fixed_scale_px_per_mm=shared_scale,
+            face_colors_rgb=ctx.face_colors_rgb,
         )
         panel = res.image
         draw_dimension_callouts(panel, res.screen_bbox_px, horiz_label=h_lbl, vert_label=v_lbl)
@@ -1044,7 +1441,7 @@ def _compose_all_sheets_parallel(
     ]
 
     # Run all non-Playwright mesh rasterizations cleanly while Chromium + GEOS threads run
-    iso_panels: dict[int, Image.Image] = {idx: _raster_iso(idx) for idx in (1, 2, 3)}
+    iso_panels: dict[int, Image.Image] = {idx: _raster_iso(idx) for idx in (2, 3)}
     ortho_panels = [
         _raster_ortho(r_vec, u_vec, c_vec, h_lbl, v_lbl)
         for _, r_vec, u_vec, c_vec, h_lbl, v_lbl in ortho_specs
@@ -1053,6 +1450,7 @@ def _compose_all_sheets_parallel(
     oh_top_img: Image.Image | None = None
     if pw_future is None:
         iso_panels[0] = _raster_iso(0)
+        iso_panels[1] = _raster_iso(1)
         oh_top_img = _raster_overhang(oh_top_basis)
 
     # Resolve Playwright capture future (if launched) and render fallback views only if needed
@@ -1066,6 +1464,8 @@ def _compose_all_sheets_parallel(
             )
         if pw_captures is None or "iso" not in pw_captures:
             iso_panels[0] = _raster_iso(0)
+        if pw_captures is None or "iso_rear_left" not in pw_captures:
+            iso_panels[1] = _raster_iso(1)
         if pw_captures is None or "overhang" not in pw_captures:
             oh_top_img = _raster_overhang(oh_top_basis)
 
@@ -1098,7 +1498,7 @@ def _compose_all_sheets_parallel(
                     sheet1,
                     panel,
                     ctx.boxes[idx],
-                    label=f"FRONT-RIGHT ISO ({STUDIO_FRONT_RIGHT_AZIMUTH_DEG:g}° / +35° WebGL)",
+                    label=f"{lbl[:-1]} WebGL)" if lbl.endswith(")") else f"{lbl} (WebGL)",
                     sublabel="CAD Z-up",
                 )
             else:
@@ -1213,6 +1613,7 @@ def _compose_all_sheets_parallel(
             mesh=ctx.mesh,
             verts=ctx.verts,
             tris=ctx.tris,
+            face_colors_rgb=ctx.face_colors_rgb,
             bmin=ctx.bmin,
             bmax=ctx.bmax,
             ext=ctx.ext,
@@ -1258,6 +1659,7 @@ def generate_render_pack_for_iteration_dir(
     project_dir: Path | None = None,
     repo_root: Path | None = None,
     model_path: Path | str | None = None,
+    view_asset: str | None = None,
     material: str | None = None,
     qa_report: GeometryQAReport | None = None,
     asset_base_url: str | None = None,
@@ -1287,7 +1689,22 @@ def generate_render_pack_for_iteration_dir(
     resolved_root = (
         Path(repo_root).expanduser().resolve() if repo_root is not None else resolve_repo_root()
     )
-    model_file = _resolve_iteration_model(resolved_iter, model_path)
+    clean_view_asset = (
+        view_asset.strip() if isinstance(view_asset, str) and view_asset.strip() else None
+    )
+    pw_glb_url: str | None = None
+    if clean_view_asset and clean_view_asset.lower() != "default" and model_path is None:
+        model_file, renders_dir, glb_rel_from_iter = _resolve_view_asset_target(
+            resolved_iter, clean_view_asset
+        )
+        if glb_rel_from_iter is not None and project_id is not None:
+            pw_glb_url = f"/projects/{project_id}/iterations/{iteration}/{glb_rel_from_iter}"
+        is_sub_asset = True
+    else:
+        model_file = _resolve_iteration_model(resolved_iter, model_path)
+        renders_dir = resolved_iter / IterationFiles.RENDERS_DIR
+        is_sub_asset = False
+
     model_sha256: str | None = sha256_file(model_file) if model_file.is_file() else None
     mesh = load_mesh_cad_mm(model_file, process=False)
     verts = np.asarray(mesh.vertices, dtype=np.float64)
@@ -1299,13 +1716,18 @@ def generate_render_pack_for_iteration_dir(
     ext = bmax - bmin
     z_min_mm = float(bmin[2])
 
-    resolved_qa = qa_report if qa_report is not None else _load_optional_qa(resolved_iter)
+    resolved_qa = (
+        qa_report
+        if qa_report is not None
+        else (None if is_sub_asset else _load_optional_qa(resolved_iter))
+    )
     resolved_mat = normalize_material_id(
         material
         or (resolved_qa.material if resolved_qa is not None else None)
         or _load_optional_material(resolved_iter)
     )
     cal = load_calibration_profile(repo_root=resolved_root)
+    face_colors_rgb = _extract_model_face_colors_rgb(model_file, mesh, cal)
     try:
         safe_deg, warn_deg = get_overhang_thresholds(resolved_mat, profile=cal)
         wall_target_mm = get_min_wall_mm(resolved_mat, profile=cal)
@@ -1323,9 +1745,10 @@ def generate_render_pack_for_iteration_dir(
     inner_w = col_w - 4
     inner_h = row_h - 34
 
-    renders_dir = resolved_iter / IterationFiles.RENDERS_DIR
     renders_dir.mkdir(parents=True, exist_ok=True)
     proj_label = project_id or resolved_iter.name
+    if is_sub_asset and clean_view_asset:
+        proj_label = f"{proj_label} [{clean_view_asset}]"
     boxes = (
         (pad, header_h + pad, pad + col_w, header_h + pad + row_h),
         (2 * pad + col_w, header_h + pad, 2 * pad + 2 * col_w, header_h + pad + row_h),
@@ -1374,6 +1797,7 @@ def generate_render_pack_for_iteration_dir(
             mesh=mesh,
             verts=verts,
             tris=tris,
+            face_colors_rgb=face_colors_rgb,
             bmin=bmin,
             bmax=bmax,
             ext=ext,
@@ -1437,6 +1861,7 @@ def generate_render_pack_for_iteration_dir(
             asset_root, studio_dir, html_path = _resolve_playwright_paths(
                 resolved_root, project_dir, studio_html_path
             )
+            pw_scale_prop = "aa_battery" if float(ext[2]) > 60.0 else "coin_eur1"
             pw_future = pool.submit(
                 try_playwright_captures,
                 repo_root=asset_root,
@@ -1449,6 +1874,9 @@ def generate_render_pack_for_iteration_dir(
                 viewport_width=inner_w,
                 viewport_height=inner_h,
                 timeout_s=playwright_timeout_s,
+                show_plate=True,
+                scale_prop=pw_scale_prop,
+                glb_rel_url=pw_glb_url,
             )
 
         manifold = build_manifold_safe(mesh)
@@ -1465,6 +1893,7 @@ def generate_render_pack_for_iteration_dir(
             mesh=mesh,
             verts=verts,
             tris=tris,
+            face_colors_rgb=face_colors_rgb,
             bmin=bmin,
             bmax=bmax,
             ext=ext,
@@ -1542,6 +1971,7 @@ def generate_render_pack(
     iteration: str,
     *,
     model_path: Path | str | None = None,
+    view_asset: str | None = None,
     material: str | None = None,
     qa_report: GeometryQAReport | None = None,
     asset_base_url: str | None = None,
@@ -1564,6 +1994,7 @@ def generate_render_pack(
         project_dir=resolved_project,
         repo_root=repo_root,
         model_path=model_path,
+        view_asset=view_asset,
         material=material,
         qa_report=qa_report,
         asset_base_url=asset_base_url,

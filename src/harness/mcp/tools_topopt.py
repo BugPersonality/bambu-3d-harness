@@ -55,6 +55,8 @@ _TOPOPT_BASE_OUTPUTS: tuple[str, ...] = (
 _TOPOPT_SOLVE_OUTPUTS: tuple[str, ...] = (
     "density_field.npz",
     "topopt_organic.stl",
+    "topopt_preview.png",
+    f"{IterationFiles.RENDERS_DIR}/topopt_preview.png",
 )
 _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
     IterationFiles.MODEL_STL,
@@ -62,8 +64,9 @@ _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
     IterationFiles.PREVIEW_GLB,
     "non_design.step",
 )
-TOPOPT_MAX_TIMEOUT_S: Final[int] = 600
-TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 300
+TOPOPT_SYNC_MAX_TIMEOUT_S: Final[int] = 155
+TOPOPT_MAX_TIMEOUT_S: Final[int] = TOPOPT_SYNC_MAX_TIMEOUT_S
+TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 145
 
 
 def _resolve_topopt_input_file(
@@ -175,6 +178,13 @@ def _rollback_fresh_iteration(proj_dir: Path, ver: str, iter_dir: Path) -> None:
             shutil.rmtree(iter_dir, ignore_errors=True)
 
 
+def _clamp_sync_timeout(timeout_s: int) -> tuple[int, float]:
+    """Clamp sync MCP timeout safely below the 180 s client wall and compute soft solve budget."""
+    clamped = max(10, min(int(timeout_s), TOPOPT_SYNC_MAX_TIMEOUT_S))
+    wall_budget = float(max(15, clamped - 15)) if clamped >= 18 else float(max(5, clamped - 3))
+    return clamped, wall_budget
+
+
 def _run_topopt_worker_subprocess(
     *,
     repo_root: Path,
@@ -186,9 +196,12 @@ def _run_topopt_worker_subprocess(
     keep_out_mesh_paths: Sequence[Path] = (),
     non_design_step_path: Path | None = None,
     timeout_s: int,
+    max_wall_s: float | None = None,
+    center_xy: bool = False,
 ) -> tuple[bool, int, str, str, bool, str | None, dict[str, Any]]:
     """Run ``python -B -m harness.topopt.worker`` in an isolated subprocess."""
-    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
+    clamped_timeout, default_wall_s = _clamp_sync_timeout(timeout_s)
+    effective_wall_s = default_wall_s if max_wall_s is None else max(1.0, float(max_wall_s))
     env = dict(os.environ)
     src_dir = get_harness_package_src_dir()
     pythonpath_parts = [str(src_dir)]
@@ -213,8 +226,12 @@ def _run_topopt_worker_subprocess(
         "--repo-root",
         str(repo_root),
     ]
+    if mode == "solve":
+        cmd.extend(["--max-wall-s", f"{effective_wall_s:.1f}"])
     if export_iteration_artifacts:
         cmd.append("--export-iteration-artifacts")
+    if center_xy:
+        cmd.append("--center-xy")
     for mesh_path in keep_in_mesh_paths:
         cmd.extend(["--keep-in-mesh", str(mesh_path)])
     for mesh_path in keep_out_mesh_paths:
@@ -265,6 +282,7 @@ def handle_run_topology_optimization(
     keep_out_meshes: list[str] | None = None,
     non_design_step_path: str | None = None,
     timeout_s: int = TOPOPT_DEFAULT_TIMEOUT_S,
+    center_xy: bool = False,
 ) -> types.CallToolResult:
     """Validate spec, enforce Stage 1 preview gate & lock_guard, and run TopOpt in ``vNNN``."""
     if mode not in {"preview", "solve"}:
@@ -374,35 +392,17 @@ def handle_run_topology_optimization(
         elif resolved_nd_step is not None:
             target_outputs.append("non_design.step")
 
-    # Step 2: Check LOCKED status or allocate fresh unlocked iteration
-    allocated_fresh = False
+    # Step 2: Pre-check LOCKED status on existing iteration (stage-first when iteration is None!)
+    target_iter_dir: Path | None = None
     ver = ""
-    iter_dir = proj_dir
     try:
-        if iteration is None:
-            iter_dir = next_iteration(
-                proj_dir,
-                summary=summary or f"TopOpt {mode} ({parsed_spec.material_id.value})",
-                material=parsed_spec.material_id,
-                parameters={
-                    "topopt_mode": mode,
-                    "volume_fraction": parsed_spec.volume_fraction,
-                    "overhang_filter": parsed_spec.overhang_filter,
-                    "build_direction": parsed_spec.build_direction,
-                    "voxel_size_mm": parsed_spec.voxel_size_mm,
-                },
-                repo_root=server.repo_root,
-                actor="mcp",
-            )
-            ver = iter_dir.name
-            allocated_fresh = True
-        else:
+        if iteration is not None:
             ver = iteration.strip()
-            iter_dir = get_iteration_dir(proj_dir, ver)
-            assert_path_unlocked(iter_dir, project_dir=proj_dir)
+            target_iter_dir = get_iteration_dir(proj_dir, ver)
+            assert_path_unlocked(target_iter_dir, project_dir=proj_dir)
             for rel_name in target_outputs:
-                assert_path_unlocked(iter_dir / rel_name, project_dir=proj_dir)
-            if not iter_dir.is_dir():
+                assert_path_unlocked(target_iter_dir / rel_name, project_dir=proj_dir)
+            if not target_iter_dir.is_dir():
                 return error_result(
                     f"Iteration {ver!r} does not exist; omit iteration to allocate next vNNN.",
                     error_code="iteration_not_found",
@@ -410,14 +410,13 @@ def handle_run_topology_optimization(
     except LockViolationError as exc:
         return error_result(str(exc), error_code="iteration_locked")
     except (ProjectError, OSError) as exc:
-        if allocated_fresh:
-            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(str(exc), error_code="topopt_prepare_failed")
 
-    # Step 3: Execute isolated worker into temporary staging dir (keeps proj_dir responsive)
-    clamped_timeout = max(10, min(int(timeout_s), TOPOPT_MAX_TIMEOUT_S))
+    # Step 3: Execute isolated worker in temporary staging dir FIRST (zero orphaned ledger rows!)
+    clamped_timeout, wall_budget_s = _clamp_sync_timeout(timeout_s)
     staged_files: dict[str, bytes] = {}
     parsed_report: TopOptReport | None = None
+    ver_label = ver or "staged new iteration"
 
     with tempfile.TemporaryDirectory(prefix="harness_topopt_") as stage_raw:
         stage_dir = Path(stage_raw)
@@ -434,42 +433,44 @@ def handle_run_topology_optimization(
             keep_out_mesh_paths=resolved_keep_out,
             non_design_step_path=resolved_nd_step,
             timeout_s=clamped_timeout,
+            max_wall_s=wall_budget_s,
+            center_xy=center_xy,
         )
 
         if timed_out:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
-                f"Topology optimization timed out after {clamped_timeout} s in {ver}.",
+                f"Topology optimization timed out after {clamped_timeout} s in {ver_label}.",
                 error_code="topopt_timeout",
             )
         if exec_err is not None:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
                 f"Failed to launch topology optimization worker: {exec_err}",
                 error_code="topopt_exec_error",
             )
         if not ok:
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             err_tail = (stderr or stdout or "").strip()[-800:]
             err_code = "topopt_dependency_missing" if rc == 2 else "topopt_worker_failed"
             return error_result(
-                f"Topology optimization failed (exit={rc}) in {ver}: {err_tail}",
+                f"Topology optimization failed (exit={rc}) in {ver_label}: {err_tail}",
                 error_code=err_code,
-                details={"iteration": ver, "returncode": rc, "stderr_tail": err_tail},
+                details={"iteration": ver or None, "returncode": rc, "stderr_tail": err_tail},
             )
 
         report_stage = stage_dir / "topopt_report.json"
         if not report_stage.is_file():
-            if allocated_fresh:
-                _rollback_fresh_iteration(proj_dir, ver, iter_dir)
             return error_result(
                 "Topology optimization worker did not produce topopt_report.json",
                 error_code="topopt_missing_report",
             )
-        parsed_report = TopOptReport.model_validate_json(report_stage.read_text(encoding="utf-8"))
+        try:
+            parsed_report = TopOptReport.model_validate_json(
+                report_stage.read_text(encoding="utf-8")
+            )
+        except (ValidationError, ValueError, OSError) as exc:
+            return error_result(
+                f"Invalid topopt_report.json produced in {ver_label}: {exc}",
+                error_code="topopt_invalid_report",
+            )
 
         for rel_name in (*target_outputs, "topopt_report.json"):
             cand = stage_dir / rel_name
@@ -477,6 +478,36 @@ def handle_run_topology_optimization(
                 staged_files[rel_name] = cand.read_bytes()
 
     assert parsed_report is not None
+
+    # Step 4: Allocate fresh iteration ONLY after exit 0 + valid report, then commit atomically
+    allocated_fresh = False
+    try:
+        if target_iter_dir is None:
+            iter_dir = next_iteration(
+                proj_dir,
+                summary=summary or f"TopOpt {mode} ({parsed_spec.material_id.value})",
+                material=parsed_spec.material_id,
+                parameters={
+                    "topopt_mode": mode,
+                    "volume_fraction": parsed_spec.volume_fraction,
+                    "overhang_filter": parsed_spec.overhang_filter,
+                    "build_direction": parsed_spec.build_direction,
+                    "voxel_size_mm": (
+                        parsed_report.grid.auto_fitted_voxel_size_mm
+                        or parsed_spec.voxel_size_mm
+                    ),
+                },
+                repo_root=server.repo_root,
+                actor="mcp",
+            )
+            ver = iter_dir.name
+            allocated_fresh = True
+        else:
+            iter_dir = target_iter_dir
+    except LockViolationError as exc:
+        return error_result(str(exc), error_code="iteration_locked")
+    except (ProjectError, OSError) as exc:
+        return error_result(str(exc), error_code="topopt_prepare_failed")
 
     # Step 4: Atomic flock-serialized commit into unlocked iter_dir + state.json
     artifacts_rel: dict[str, str] = {}
@@ -594,22 +625,93 @@ def handle_run_topology_optimization(
         "sha256": digests,
     }
 
+    g = parsed_report.grid
+    non_void = g.active_non_void_voxels if g.active_non_void_voxels > 0 else g.active_voxels
+    tot_vox = g.total_grid_voxels if g.total_grid_voxels > 0 else g.active_voxels
+    void_pct = 100.0 * float(g.passive_void_voxels) / float(max(1, tot_vox))
+    free_pct = g.free_design_fraction * 100.0
+    solid_pct = g.passive_solid_fraction * 100.0
+
+    key_paths = [
+        artifacts_rel[k]
+        for k in (
+            "bc_preview.png",
+            "topopt_preview.png",
+            "topopt_organic.stl",
+            "density_field.npz",
+            IterationFiles.MODEL_3MF,
+            IterationFiles.PREVIEW_GLB,
+            "topopt_report.json",
+        )
+        if k in artifacts_rel
+    ]
+    warnings_block = (
+        "\nWarnings:\n" + "\n".join(f"- {w}" for w in parsed_report.warnings)
+        if parsed_report.warnings
+        else ""
+    )
+
     if mode == "preview":
         text = (
-            f"Generated TopOpt BC preview for {proj_dir.name}/{ver} "
-            f"({parsed_report.grid.nx}x{parsed_report.grid.ny}x{parsed_report.grid.nz} voxels, "
-            f"est. solve ~{parsed_report.estimated_solve_s:.1f} s). "
+            f"Generated TopOpt BC preview for {proj_dir.name}/{ver}\n"
+            f"Grid: {g.nx}x{g.ny}x{g.nz} ({non_void:,} active / {tot_vox:,} total, "
+            f"{void_pct:.0f}% void) | Free space: {free_pct:.1f}% "
+            f"(passive_solid: {solid_pct:.1f}%) | "
+            f"Est. solve: ~{parsed_report.estimated_solve_s:.1f} s\n"
+            f"Artifacts: {', '.join(key_paths)}"
+            f"{warnings_block}\n"
             "Open 3D Studio to confirm supports and loads before running mode='solve' "
             "with preview_approved=True."
         )
     else:
         m = parsed_report.metrics
-        vf_str = f"{m.achieved_volume_fraction * 100:.1f}%" if m is not None else "n/a"
-        c_ratio = f"{m.compliance_ratio:.3f}" if m is not None else "n/a"
+        if m is not None:
+            status_tag = (
+                "converged"
+                if m.converged
+                else ("wall-budget stop" if m.stopped_early_wall_budget else "max-iters")
+            )
+            oh_str = (
+                f"{m.overhang_area_pct:.2f}% (max {m.max_overhang_deg:.1f} deg)"
+                if m.overhang_area_pct is not None and m.max_overhang_deg is not None
+                else "n/a"
+            )
+            comp_str = (
+                f"{m.component_count} "
+                f"(bc_connected={m.bc_connected}, dropped={m.dropped_island_count})"
+                if m.component_count is not None
+                else "n/a"
+            )
+            free_m_pct = (
+                m.free_design_fraction * 100.0 if m.free_design_fraction is not None else free_pct
+            )
+            solid_m_pct = (
+                m.passive_solid_fraction * 100.0
+                if m.passive_solid_fraction is not None
+                else solid_pct
+            )
+            metrics_line = (
+                f"Metrics: vf={m.achieved_volume_fraction * 100:.1f}%, "
+                f"compliance_ratio={m.compliance_ratio:.3f}, "
+                f"iters={m.iterations_completed} ({status_tag}), "
+                f"elapsed={m.elapsed_total_s:.1f}s, "
+                f"active_dofs={m.active_fem_dofs:,}, "
+                f"tris={m.triangle_count:,}, "
+                f"watertight={m.is_watertight}, manifold={m.is_manifold}, "
+                f"overhangs={oh_str}, components={comp_str}"
+            )
+        else:
+            free_m_pct, solid_m_pct = free_pct, solid_pct
+            metrics_line = "Metrics: n/a"
         text = (
             f"Solved 3D topology optimization on {proj_dir.name}/{ver} "
-            f"({parsed_report.material_id}, vf={vf_str}, compliance_ratio={c_ratio}, "
-            f"{len(artifacts_rel)} artifacts written)."
+            f"({parsed_report.material_id})\n"
+            f"Grid: {g.nx}x{g.ny}x{g.nz} ({non_void:,} active / {tot_vox:,} total, "
+            f"{void_pct:.0f}% void) | Free space: {free_m_pct:.1f}% "
+            f"(passive_solid: {solid_m_pct:.1f}%)\n"
+            f"{metrics_line}\n"
+            f"Artifacts ({len(artifacts_rel)}): {', '.join(key_paths)}"
+            f"{warnings_block}"
         )
 
     return tool_result(text, response_payload)
@@ -638,8 +740,9 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
             dict[str, Any],
             Field(
                 description=(
-                    "TopOptSpec JSON object (domain_mm, fixed_regions, load_cases, optional "
-                    "passive_solid/passive_void with box/cylinder/mesh regions, symmetry_x/y)."
+                    "TopOptSpec JSON object (domain_mm, origin_mm, voxel_size_mm, fixed_regions "
+                    "with axes or fix_x/fix_y/fix_z, load_cases, passive_solid/passive_void, "
+                    "auto_fit_voxel_size, base_trim_mm, taubin_iterations, symmetry_x/y)."
                 )
             ),
         ],
@@ -691,8 +794,22 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
         ] = None,
         timeout_s: Annotated[
             int,
-            Field(description="Worker timeout in seconds (clamped to 10..600 s)."),
+            Field(
+                description=(
+                    "Sync worker timeout in seconds (default 145 s, clamped to 10..155 s below "
+                    "the 180 s MCP wall; soft solve budget auto-stops cleanly at timeout_s - 15 s)."
+                )
+            ),
         ] = TOPOPT_DEFAULT_TIMEOUT_S,
+        center_xy: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Center standalone exported model.* / preview.glb at XY (0, 0) while keeping "
+                    "topopt_organic.stl in spec.origin_mm domain coordinates."
+                )
+            ),
+        ] = False,
     ) -> types.CallToolResult:
         return handle_run_topology_optimization(
             mcp,
@@ -708,12 +825,14 @@ def register_topopt_tools(mcp: HarnessFastMCP) -> None:
             keep_out_meshes=keep_out_meshes,
             non_design_step_path=non_design_step_path,
             timeout_s=timeout_s,
+            center_xy=center_xy,
         )
 
 
 __all__ = [
     "TOPOPT_DEFAULT_TIMEOUT_S",
     "TOPOPT_MAX_TIMEOUT_S",
+    "TOPOPT_SYNC_MAX_TIMEOUT_S",
     "handle_run_topology_optimization",
     "register_topopt_tools",
     "tool_run_topology_optimization",

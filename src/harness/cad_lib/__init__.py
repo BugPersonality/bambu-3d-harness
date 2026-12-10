@@ -10,6 +10,12 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from harness.cad_lib.closures import (
+        BayonetHousingGeometry,
+        bayonet_cap,
+        bayonet_housing_cutters,
+        cantilever_snap_fit_catch,
+    )
     from harness.cad_lib.coupons import (
         P2S_CLEARANCE_STEPS_MM,
         P2S_GAUGE_PIN_DIAMETER_MM,
@@ -21,6 +27,9 @@ if TYPE_CHECKING:
     from harness.cad_lib.export import (
         BRepTessellation,
         ExportResult,
+        IterationExportBundle,
+        PlateSpec,
+        brep_to_manifold,
         cad_to_gltf_normals,
         cad_to_gltf_points,
         compute_file_sha256,
@@ -49,12 +58,30 @@ if TYPE_CHECKING:
         cantilever_snap_fit,
         dovetail_slot,
         dovetail_tenon,
+        safe_edge_radius,
     )
     from harness.cad_lib.magnets import (
         CaptiveMagnetPocket,
         magnet_bar_pocket,
         magnet_pocket_captive,
         magnet_pocket_press_fit,
+    )
+    from harness.cad_lib.mounts import (
+        gothic_vault_profile,
+        keyhole_mount_cutter,
+        teardrop_bore,
+    )
+    from harness.cad_lib.plate import (
+        DEFAULT_EXTRUDER_CLEARANCE_DIST_TO_ROD_MM,
+        DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM,
+        DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
+        DEFAULT_EXTRUDER_CLEARANCE_RADIUS_MM,
+        PlacedPart,
+        PlatePartInput,
+        PrintByObjectCheckResult,
+        PrintByObjectCollision,
+        pack_plate_2d,
+        validate_print_by_object_clearance,
     )
     from harness.cad_lib.profiles import (
         BUILD_VOLUME_MM,
@@ -76,6 +103,11 @@ if TYPE_CHECKING:
     )
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    # closures
+    "BayonetHousingGeometry": ("harness.cad_lib.closures", "BayonetHousingGeometry"),
+    "bayonet_cap": ("harness.cad_lib.closures", "bayonet_cap"),
+    "bayonet_housing_cutters": ("harness.cad_lib.closures", "bayonet_housing_cutters"),
+    "cantilever_snap_fit_catch": ("harness.cad_lib.closures", "cantilever_snap_fit_catch"),
     # coupons
     "P2S_CLEARANCE_STEPS_MM": ("harness.cad_lib.coupons", "P2S_CLEARANCE_STEPS_MM"),
     "P2S_GAUGE_PIN_DIAMETER_MM": ("harness.cad_lib.coupons", "P2S_GAUGE_PIN_DIAMETER_MM"),
@@ -86,6 +118,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # export
     "BRepTessellation": ("harness.cad_lib.export", "BRepTessellation"),
     "ExportResult": ("harness.cad_lib.export", "ExportResult"),
+    "IterationExportBundle": ("harness.cad_lib.export", "IterationExportBundle"),
+    "PlateSpec": ("harness.cad_lib.export", "PlateSpec"),
+    "brep_to_manifold": ("harness.cad_lib.export", "brep_to_manifold"),
     "cad_to_gltf_normals": ("harness.cad_lib.export", "cad_to_gltf_normals"),
     "cad_to_gltf_points": ("harness.cad_lib.export", "cad_to_gltf_points"),
     "compute_file_sha256": ("harness.cad_lib.export", "compute_file_sha256"),
@@ -112,11 +147,42 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "cantilever_snap_fit": ("harness.cad_lib.joints", "cantilever_snap_fit"),
     "dovetail_slot": ("harness.cad_lib.joints", "dovetail_slot"),
     "dovetail_tenon": ("harness.cad_lib.joints", "dovetail_tenon"),
+    "safe_edge_radius": ("harness.cad_lib.joints", "safe_edge_radius"),
     # magnets
     "CaptiveMagnetPocket": ("harness.cad_lib.magnets", "CaptiveMagnetPocket"),
     "magnet_bar_pocket": ("harness.cad_lib.magnets", "magnet_bar_pocket"),
     "magnet_pocket_captive": ("harness.cad_lib.magnets", "magnet_pocket_captive"),
     "magnet_pocket_press_fit": ("harness.cad_lib.magnets", "magnet_pocket_press_fit"),
+    # mounts
+    "gothic_vault_profile": ("harness.cad_lib.mounts", "gothic_vault_profile"),
+    "keyhole_mount_cutter": ("harness.cad_lib.mounts", "keyhole_mount_cutter"),
+    "teardrop_bore": ("harness.cad_lib.mounts", "teardrop_bore"),
+    # plate
+    "DEFAULT_EXTRUDER_CLEARANCE_DIST_TO_ROD_MM": (
+        "harness.cad_lib.plate",
+        "DEFAULT_EXTRUDER_CLEARANCE_DIST_TO_ROD_MM",
+    ),
+    "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM": (
+        "harness.cad_lib.plate",
+        "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM",
+    ),
+    "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM": (
+        "harness.cad_lib.plate",
+        "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM",
+    ),
+    "DEFAULT_EXTRUDER_CLEARANCE_RADIUS_MM": (
+        "harness.cad_lib.plate",
+        "DEFAULT_EXTRUDER_CLEARANCE_RADIUS_MM",
+    ),
+    "PlacedPart": ("harness.cad_lib.plate", "PlacedPart"),
+    "PlatePartInput": ("harness.cad_lib.plate", "PlatePartInput"),
+    "PrintByObjectCheckResult": ("harness.cad_lib.plate", "PrintByObjectCheckResult"),
+    "PrintByObjectCollision": ("harness.cad_lib.plate", "PrintByObjectCollision"),
+    "pack_plate_2d": ("harness.cad_lib.plate", "pack_plate_2d"),
+    "validate_print_by_object_clearance": (
+        "harness.cad_lib.plate",
+        "validate_print_by_object_clearance",
+    ),
     # profiles
     "BUILD_VOLUME_MM": ("harness.cad_lib.profiles", "BUILD_VOLUME_MM"),
     "CUTTER_EXCLUSION_ZONE_MM": ("harness.cad_lib.profiles", "CUTTER_EXCLUSION_ZONE_MM"),
@@ -142,6 +208,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 __all__ = [
     "BUILD_VOLUME_MM",
     "CUTTER_EXCLUSION_ZONE_MM",
+    "DEFAULT_EXTRUDER_CLEARANCE_DIST_TO_ROD_MM",
+    "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM",
+    "DEFAULT_EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM",
+    "DEFAULT_EXTRUDER_CLEARANCE_RADIUS_MM",
     "MESH_DEFLECTION_MM",
     "NOZZLE_DIAMETER_MM",
     "P2S_CLEARANCE_STEPS_MM",
@@ -150,20 +220,31 @@ __all__ = [
     "P2S_WALL_STEPS_MM",
     "SAFE_AMS_ENVELOPE_MM",
     "BRepTessellation",
+    "BayonetHousingGeometry",
     "CaptiveMagnetPocket",
     "ExportResult",
     "HeatSetInsertSpec",
     "InsertSize",
+    "IterationExportBundle",
+    "PlacedPart",
+    "PlatePartInput",
+    "PlateSpec",
+    "PrintByObjectCheckResult",
+    "PrintByObjectCollision",
     "SnapFitResult",
     "alignment_pin",
     "alignment_socket",
     "alignment_socket_diameter",
     "apply_bottom_chamfer",
+    "bayonet_cap",
+    "bayonet_housing_cutters",
+    "brep_to_manifold",
     "build_fit_test_coupon",
     "build_p2s_calibration_coupon",
     "cad_to_gltf_normals",
     "cad_to_gltf_points",
     "cantilever_snap_fit",
+    "cantilever_snap_fit_catch",
     "compute_file_sha256",
     "default_calibration_profile",
     "dovetail_slot",
@@ -178,9 +259,11 @@ __all__ = [
     "get_min_wall_mm",
     "get_overhang_thresholds",
     "gltf_to_cad_points",
+    "gothic_vault_profile",
     "has_incompatible_monolithic_materials",
     "heat_set_insert_boss",
     "heat_set_insert_pocket",
+    "keyhole_mount_cutter",
     "load_calibration_profile",
     "load_mesh_file",
     "magnet_bar_pocket",
@@ -188,9 +271,13 @@ __all__ = [
     "magnet_pocket_press_fit",
     "normalize_glb",
     "normalize_material_id",
+    "pack_plate_2d",
     "read_glb_extras",
     "read_glb_json",
+    "safe_edge_radius",
+    "teardrop_bore",
     "tessellate_brep_shape",
+    "validate_print_by_object_clearance",
     "write_glb_from_cad_arrays",
 ]
 

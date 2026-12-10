@@ -4,8 +4,8 @@ Every standard tag below matches `src/harness/memory/retro_harvest.py` (`_DEFECT
 
 | Observed Physical / Telemetry Defect | Canonical Tag | `[CAL-NN]` Rule | Remedy (`v+1` vs Workshop) |
 | :--- | :--- | :---: | :--- |
-| Holes/sockets bind or pin will not seat | `fit_too_tight` | `[CAL-04]` | Verify `xy_hole_compensation_mm = 0.0`; run `harness memory retro` (`≥ 0.03 mm` step floor clamped to `[0.05, 0.50] mm` in `printer-calibration.json`) or loosen fit class in `v+1` |
-| Parts rattle or slip out | `fit_too_loose` | `[CAL-04]` | Run `harness memory retro` to tighten CAD clearance or add retention lip/ribs in `v+1` |
+| Holes/sockets bind or pin will not seat | `fit_too_tight` | `[CAL-04]` | Verify single-source CAD clearances (`dfam-bambu-p2s`); run `harness memory retro` (auto-clamped by `retro_harvest.py` for `printer-calibration.json`) or loosen fit class in `v+1` |
+| Parts rattle or slip out | `fit_too_loose` | `[CAL-04]` | Run `harness memory retro` to tighten CAD clearance or add positive mechanical retention/ribs in `v+1` |
 | Flared bottom rim jamming fit | `elephants_foot` | `[CAL-04]` | Apply `45°` bottom chamfer (`apply_bottom_chamfer(..., chamfer_mm=0.4)`) and verify `elefant_foot_compensation_mm` in `printer-calibration.json` |
 | Drooping undersides or curled curves | `overhang_droop` | `[CAL-05]` | Replace bottom fillets with `45°` chamfers, re-orient part, or add `45°` teardrop/roof geometry |
 | Weak, missing, or razor-thin walls | `thin_wall` | `[CAL-05]` | Thicken walls to calibrated material target in `printer-calibration.json` (`v+1`) |

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import json
 import os
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -21,6 +23,7 @@ from harness.cad_sandbox import (
     validate_cad_script_ast,
 )
 from harness.config import (
+    VERSION_RE,
     IterationFiles,
     ProjectFiles,
     get_calibration_path,
@@ -40,7 +43,14 @@ from harness.contracts import (
     utc_now,
 )
 from harness.guards._artifact_proofs import resolve_contained, resolve_iter_artifact
-from harness.guards.circuit_breaker import CircuitBreaker, CircuitBreakerDecision
+from harness.guards.circuit_breaker import (
+    PROJECT_CUMULATIVE_MILESTONE,
+    CircuitBreaker,
+    CircuitBreakerDecision,
+    ProjectFailureCap,
+    evaluate_human_breaker_unlock,
+    format_scoped_milestone,
+)
 from harness.guards.lock_guard import LockViolationError, assert_path_unlocked
 from harness.guards.review_guard import ReviewGuardError, log_review
 from harness.io_atomic import (
@@ -54,6 +64,7 @@ from harness.io_atomic import (
 from harness.mcp.runtime import (
     HarnessFastMCP,
     error_result,
+    format_compact_json_block,
     resolve_active_or_explicit_iteration,
     tool_result,
 )
@@ -63,11 +74,14 @@ from harness.project import (
     get_iteration_dir,
     load_project_state,
     next_iteration,
+    read_decisions,
+    read_ledger,
     update_project_state,
 )
 from harness.render.render_pack import RENDER_MANIFEST_FILENAME, RENDER_SHEET_NAMES
 from harness.render.render_pack import generate_render_pack as run_render_pack
 from harness.studio_state import resolve_strict_project_dir
+from harness.validators.geometry_checks import PLATE_BOUNDS_TOL_MM
 from harness.validators.geometry_qa import run_geometry_qa as run_tier1_geometry_qa
 from harness.validators.slicer_qa import detect_bambu_studio_cli
 from harness.validators.slicer_qa import run_slicer_qa as run_tier2_slicer_qa
@@ -76,6 +90,7 @@ MaterialLiteral = Literal["pla_basic", "petg_cf", "pla_plus", "tpu"]
 RenderBackendLiteral = Literal["auto", "playwright", "python"]
 RenderOnPassLiteral = Literal["never", "python", "auto"]
 CriticVerdictLiteral = Literal["PASS", "CONCERNS", "FAIL"]
+PrintSequenceLiteral = Literal["by layer", "by object"]
 
 CIRCUIT_BREAKER_FILENAME = "circuit-breaker.json"
 
@@ -314,6 +329,22 @@ def _load_iteration_params_for_breaker(
     return {"material": fallback_material} if fallback_material else {}
 
 
+def _load_project_failure_cap(
+    envelope: Mapping[str, Any],
+    project_id: str,
+) -> ProjectFailureCap:
+    """Load persisted cross-plate ``ProjectFailureCap`` from a breaker envelope, or create fresh."""
+    raw_cap = envelope.get("project_failure_cap")
+    if isinstance(raw_cap, Mapping):
+        try:
+            loaded = ProjectFailureCap.from_dict(raw_cap)
+            if loaded.project_id == project_id:
+                return loaded
+        except (ValidationError, ValueError, TypeError):
+            pass
+    return ProjectFailureCap(project_id=project_id)
+
+
 def _record_project_circuit_breaker(
     proj_dir: Path,
     *,
@@ -327,6 +358,9 @@ def _record_project_circuit_breaker(
 ) -> CircuitBreakerDecision:
     """Persistently record one QA/review attempt in ``<proj_dir>/circuit-breaker.json``."""
     cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
+    cap_decision: CircuitBreakerDecision | None = None
+    cap_milestones_snapshot: list[str] = []
+    cap_max_failures = 0
     with flock_directory(proj_dir):
         envelope: dict[str, Any] = {"schema_version": "1.0", "milestones": {}}
         if cb_path.is_file():
@@ -350,10 +384,11 @@ def _record_project_circuit_breaker(
         if breaker is None:
             breaker = CircuitBreaker(project_id=proj_dir.name, milestone=milestone)
 
-        # Start a clean attempt window once the previous cycle already resolved with PASS.
-        if breaker.history and breaker.history[-1].passed:
+        # Start a clean attempt window once the previous untripped cycle resolved with PASS.
+        if not breaker.is_tripped and breaker.history and breaker.history[-1].passed:
             breaker.reset()
 
+        was_tripped = breaker.is_tripped
         decision = breaker.record_attempt(
             params,
             defect_classes,
@@ -363,9 +398,27 @@ def _record_project_circuit_breaker(
             passed=passed,
         )
         milestones[milestone] = breaker.to_dict()
+
+        # Cross-plate cumulative failure cap: counts every failed attempt across all part_tags
+        # without resetting on a single-plate PASS (only a verified human decision resets it).
+        project_cap = _load_project_failure_cap(envelope, proj_dir.name)
+        cap_was_tripped = project_cap.is_tripped
+        if not passed:
+            cap_decision = project_cap.record_failure(
+                milestone=milestone,
+                iteration=iteration,
+                defect_classes=defect_classes,
+                state_hash=decision.state_hash,
+            )
+            cap_milestones_snapshot = project_cap.failed_milestones
+            cap_max_failures = project_cap.max_failures
+            envelope["project_failure_cap"] = project_cap.to_dict()
+        elif "project_failure_cap" in envelope:
+            envelope["project_failure_cap"] = project_cap.to_dict()
+
         atomic_write_text(cb_path, json.dumps(envelope, indent=2) + "\n")
 
-    if decision.tripped:
+    if decision.tripped and not was_tripped:
         append_ledger(
             proj_dir,
             LedgerEntry(
@@ -388,7 +441,608 @@ def _record_project_circuit_breaker(
             ),
         )
 
+    if cap_decision is not None and cap_decision.tripped and not cap_was_tripped:
+        append_ledger(
+            proj_dir,
+            LedgerEntry(
+                event_type="circuit_breaker",
+                project_id=proj_dir.name,
+                actor="mcp",
+                iteration=iteration,
+                status="blocked",
+                summary=(
+                    f"Cross-plate project CircuitBreaker tripped ({cap_decision.reason}, "
+                    f"{cap_decision.attempt_number}/{cap_max_failures} cumulative failures)"
+                ),
+                details={
+                    "milestone": PROJECT_CUMULATIVE_MILESTONE,
+                    "trigger_milestone": milestone,
+                    "reason": cap_decision.reason,
+                    "attempt_number": cap_decision.attempt_number,
+                    "max_failures": cap_max_failures,
+                    "failed_milestones": cap_milestones_snapshot,
+                },
+            ),
+        )
+
+    if decision.tripped:
+        return decision
+    if cap_decision is not None and cap_decision.tripped:
+        return cap_decision
     return decision
+
+
+def _strip_outer_quotes(raw: str) -> str:
+    """Strip accidental stray outer single/double quotes from MCP tool arguments."""
+    cleaned = raw.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip("\"'").strip()
+
+
+def _normalize_critic_evidence(
+    evidence: ReviewEvidenceInput | Mapping[str, Any] | str | None,
+) -> dict[str, Any]:
+    """Coerce dict, BaseModel, JSON string, or None into a clean ``ReviewEvidenceHashes`` dict."""
+    if evidence is None:
+        return {}
+    raw_obj: Any
+    if isinstance(evidence, BaseModel):
+        raw_obj = evidence.model_dump()
+    elif isinstance(evidence, str):
+        stripped = evidence.strip()
+        if not stripped or stripped.lower() in {"null", "none"}:
+            return {}
+        try:
+            raw_obj = json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError(f"evidence JSON string is invalid: {exc}") from exc
+        if raw_obj is None:
+            return {}
+    elif isinstance(evidence, Mapping):
+        raw_obj = dict(evidence)
+    else:
+        raise ValueError(
+            f"evidence must be a dict, JSON string, or None; got {type(evidence).__name__}"
+        )
+
+    if not isinstance(raw_obj, Mapping):
+        raise ValueError("evidence must decode to a JSON object/dict")
+
+    # Allow callers who accidentally wrap {"evidence": {...}} directly from EVIDENCE_JSON
+    if (
+        "evidence" in raw_obj
+        and isinstance(raw_obj["evidence"], Mapping)
+        and not any(
+            k in raw_obj
+            for k in (
+                "model_sha256",
+                "qa_geometry_sha256",
+                "qa_slice_sha256",
+                "plate_sha256",
+                "render_sha256",
+            )
+        )
+    ):
+        raw_obj = raw_obj["evidence"]
+
+    out: dict[str, Any] = {}
+    for sha_key in ("model_sha256", "qa_geometry_sha256", "qa_slice_sha256", "plate_sha256"):
+        if sha_key in raw_obj:
+            val = raw_obj[sha_key]
+            if val is None:
+                out[sha_key] = None
+            elif isinstance(val, str):
+                cleaned = _strip_outer_quotes(val)
+                out[sha_key] = (
+                    None if (not cleaned or cleaned.lower() in {"null", "none"}) else cleaned
+                )
+            else:
+                out[sha_key] = val
+
+    if "render_sha256" in raw_obj:
+        raw_renders = raw_obj["render_sha256"]
+        if raw_renders is None:
+            out["render_sha256"] = {}
+        else:
+            if isinstance(raw_renders, str):
+                rs = raw_renders.strip()
+                if not rs or rs.lower() in {"null", "none"}:
+                    raw_renders = {}
+                else:
+                    try:
+                        raw_renders = json.loads(rs)
+                    except ValueError as exc:
+                        raise ValueError(f"render_sha256 JSON string is invalid: {exc}") from exc
+            if not isinstance(raw_renders, Mapping):
+                raise ValueError("evidence.render_sha256 must be a mapping of filename -> sha256")
+            clean_renders: dict[str, str] = {}
+            for k, v in raw_renders.items():
+                if v is None:
+                    continue
+                ck = _strip_outer_quotes(str(k))
+                cv = _strip_outer_quotes(str(v))
+                if ck:
+                    clean_renders[ck] = cv
+            out["render_sha256"] = clean_renders
+
+    # Forward any unexpected keys so Pydantic extra="forbid" still rejects invalid fields cleanly
+    for k, v in raw_obj.items():
+        if k not in {
+            "model_sha256",
+            "qa_geometry_sha256",
+            "qa_slice_sha256",
+            "plate_sha256",
+            "render_sha256",
+        }:
+            out[k] = v
+    return out
+
+
+def _normalize_vqa_checks(
+    vqa_checks: Sequence[VqaCheckItem | Mapping[str, Any] | str] | str | None,
+) -> list[dict[str, Any]]:
+    """Coerce list of VqaCheckItem/dict/JSON-string or JSON-encoded list string into dicts."""
+    if vqa_checks is None:
+        return []
+    raw_items: Any
+    if isinstance(vqa_checks, str):
+        stripped = vqa_checks.strip()
+        if not stripped or stripped.lower() in {"null", "none"}:
+            return []
+        try:
+            raw_items = json.loads(stripped)
+        except ValueError as exc:
+            raise ValueError(f"vqa_checks JSON string is invalid: {exc}") from exc
+        if raw_items is None:
+            return []
+        if not isinstance(raw_items, list):
+            raise ValueError("vqa_checks JSON string must decode to a list")
+    else:
+        raw_items = list(vqa_checks)
+
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw_items):
+        if isinstance(item, BaseModel):
+            out.append(item.model_dump())
+        elif isinstance(item, str):
+            s = item.strip()
+            try:
+                parsed = json.loads(s)
+            except ValueError as exc:
+                raise ValueError(f"vqa_checks[{idx}] JSON string is invalid: {exc}") from exc
+            if not isinstance(parsed, Mapping):
+                raise ValueError(f"vqa_checks[{idx}] must decode to a JSON object")
+            out.append(dict(parsed))
+        elif isinstance(item, Mapping):
+            out.append(dict(item))
+        else:
+            raise ValueError(
+                f"vqa_checks[{idx}] must be a dict, VqaCheckItem, or JSON string; "
+                f"got {type(item).__name__}"
+            )
+    return out
+
+
+def _normalize_str_list(items: Sequence[str] | str | None) -> list[str]:
+    """Coerce optional ``list[str]`` or JSON-encoded string list into ``list[str]``."""
+    if items is None:
+        return []
+    if isinstance(items, str):
+        stripped = items.strip()
+        if not stripped or stripped.lower() in {"null", "none"}:
+            return []
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return [str(x) for x in parsed if x is not None]
+            except ValueError:
+                pass
+        return [stripped]
+    return [str(x) for x in items if x is not None]
+
+
+def _resolve_part_tag(
+    explicit_part_tag: str | None,
+    *,
+    iter_dir: Path | None = None,
+    parameters: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Resolve optional ``part_tag`` from explicit arg, ``parameters``, or ``params.json``."""
+    if explicit_part_tag is not None and explicit_part_tag.strip():
+        return explicit_part_tag.strip()
+    if parameters is not None:
+        raw = parameters.get("part_tag")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if iter_dir is not None:
+        params_path = iter_dir / IterationFiles.PARAMS_JSON
+        if params_path.is_file():
+            try:
+                parsed = IterationParams.model_validate_json(
+                    params_path.read_text(encoding="utf-8")
+                )
+                raw = parsed.parameters.get("part_tag")
+                if isinstance(raw, str) and raw.strip():
+                    return raw.strip()
+            except (OSError, ValidationError, ValueError):
+                pass
+    return None
+
+
+def _call_with_supported_kwargs(
+    fn: Any,
+    *args: Any,
+    optional_kwargs: Mapping[str, Any],
+    **required_kwargs: Any,
+) -> Any:
+    """Invoke ``fn`` forwarding only ``optional_kwargs`` supported by its signature."""
+    call_kwargs = dict(required_kwargs)
+    try:
+        sig = inspect.signature(fn)
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        for key, val in optional_kwargs.items():
+            if has_var_kw or key in sig.parameters:
+                call_kwargs[key] = val
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **call_kwargs)
+
+
+def _compute_plate_centering_ok(
+    bbox_min_mm: Sequence[float] | None,
+    bbox_max_mm: Sequence[float] | None,
+    build_volume_mm: tuple[float, float, float],
+    exceeds_build_volume: bool,
+    findings: Sequence[Mapping[str, Any]],
+) -> bool:
+    """Return True iff XY coordinates lie inside canonical centered ``[-bx/2, +bx/2]`` bounds."""
+    if exceeds_build_volume:
+        return False
+    if any(str(f.get("code", "")) == "OFF_CENTER_EXCEEDS_PLATE" for f in findings):
+        return False
+    if (
+        bbox_min_mm is not None
+        and bbox_max_mm is not None
+        and len(bbox_min_mm) >= 2
+        and len(bbox_max_mm) >= 2
+    ):
+        half_x = build_volume_mm[0] * 0.5
+        half_y = build_volume_mm[1] * 0.5
+        if (
+            float(bbox_min_mm[0]) < -half_x - PLATE_BOUNDS_TOL_MM
+            or float(bbox_max_mm[0]) > half_x + PLATE_BOUNDS_TOL_MM
+            or float(bbox_min_mm[1]) < -half_y - PLATE_BOUNDS_TOL_MM
+            or float(bbox_max_mm[1]) > half_y + PLATE_BOUNDS_TOL_MM
+        ):
+            return False
+    return True
+
+
+def _format_qa_findings_lines(
+    findings: Sequence[Mapping[str, Any]],
+    *,
+    max_items: int = 6,
+) -> str:
+    """Format top QA findings (code, severity, location_cad_mm, message) for ``TextContent``."""
+    if not findings:
+        return ""
+    sev_rank = {"critical": 0, "fail": 1, "warn": 2, "info": 3}
+    ranked = sorted(
+        findings,
+        key=lambda f: sev_rank.get(str(f.get("severity", "info")).lower(), 4),
+    )
+    lines: list[str] = []
+    for f in ranked[:max_items]:
+        sev = str(f.get("severity", "info")).upper()
+        code = str(f.get("code", "UNKNOWN"))
+        msg = str(f.get("message", "")).strip()
+        loc = f.get("location_cad_mm")
+        loc_str = ""
+        if isinstance(loc, (list, tuple)) and len(loc) == 3:
+            loc_str = f" @ ({float(loc[0]):.1f}, {float(loc[1]):.1f}, {float(loc[2]):.1f})"
+        lines.append(f"- [{sev}] {code}{loc_str}: {msg}")
+    if len(ranked) > max_items:
+        lines.append(f"- ... (+{len(ranked) - max_items} more findings)")
+    return "\n".join(lines)
+
+
+def _format_slicer_metrics_line(slice_payload: Mapping[str, Any]) -> str:
+    """Format concise slicer time/weight/flush/toolchanges line for ``TextContent``."""
+    status = str(slice_payload.get("status", "unknown"))
+    if status == "slicer_unavailable":
+        return "Slicer: unavailable (no Bambu Studio CLI)"
+    t_s = int(slice_payload.get("estimated_time_s") or 0)
+    wt = float(slice_payload.get("total_weight_g") or 0.0)
+    fl = float(slice_payload.get("total_flush_g") or 0.0)
+    fl_ratio = float(slice_payload.get("flush_ratio") or 0.0)
+    tcs = int(slice_payload.get("toolchange_count") or 0)
+    layers = int(slice_payload.get("layer_count") or 0)
+    mins = t_s // 60
+    parts = [
+        f"time={t_s}s ({mins}m)",
+        f"layers={layers}",
+        f"weight={wt:.2f}g",
+        f"flush={fl:.2f}g ({fl_ratio * 100.0:.1f}%)",
+        f"toolchanges={tcs}",
+    ]
+    warns = slice_payload.get("warnings")
+    if isinstance(warns, list) and warns:
+        w_tags = [str(w.get("code", "")) for w in warns[:4] if isinstance(w, Mapping)]
+        if w_tags:
+            parts.append(f"warnings=[{', '.join(w_tags)}]")
+    return "Slicer metrics: " + ", ".join(parts)
+
+
+def _format_breaker_banner(
+    cb_dict: Mapping[str, Any] | None,
+    *,
+    milestone: str = "",
+) -> str:
+    """Format an unmistakable CircuitBreaker tripped banner with EscalationPacket A/B options."""
+    if not cb_dict or not cb_dict.get("tripped"):
+        return ""
+    reason = str(cb_dict.get("reason", "tripped"))
+    attempt = cb_dict.get("attempt_number", "?")
+    best_iter = cb_dict.get("best_iteration")
+    esc = cb_dict.get("escalation")
+    ms_label = milestone
+    opt_bits: list[str] = []
+    if isinstance(esc, Mapping):
+        ms_label = str(esc.get("milestone") or ms_label)
+        options = esc.get("options")
+        if isinstance(options, list):
+            for opt in options[:4]:
+                if isinstance(opt, Mapping):
+                    lbl = str(opt.get("label", ""))
+                    title = str(opt.get("title", ""))
+                    if lbl and title:
+                        opt_bits.append(f"{lbl}: {title}")
+    ms_part = f" milestone={ms_label}" if ms_label else ""
+    best_part = f" best={best_iter}" if best_iter else ""
+    opts_part = f" Options: {' | '.join(opt_bits)}." if opt_bits else ""
+    return (
+        f"[CIRCUIT BREAKER TRIPPED: {reason}{ms_part} on attempt #{attempt}{best_part}; "
+        f"escalate with A/B options and record a post-trip human decision to unlock.{opts_part}]"
+    )
+
+
+def _resolve_copy_script_from(
+    server: HarnessFastMCP,
+    copy_script_from: Mapping[str, Any],
+) -> tuple[str | None, tuple[str, str] | None]:
+    """Read-only cross-project ``model.py`` copy strictly jailed under ``projects/``."""
+    raw_pid = copy_script_from.get("project_id")
+    raw_iter = copy_script_from.get("iteration")
+    if not isinstance(raw_pid, str) or not raw_pid.strip():
+        return None, (
+            "invalid_copy_script_from",
+            "copy_script_from requires non-empty string 'project_id' and 'iteration'.",
+        )
+    if not isinstance(raw_iter, str) or not VERSION_RE.fullmatch(raw_iter.strip()):
+        return None, (
+            "invalid_copy_script_from",
+            f"copy_script_from.iteration {raw_iter!r} must be a valid vNNN tag (e.g. 'v001').",
+        )
+    src_ver = raw_iter.strip()
+    try:
+        src_proj_dir = resolve_strict_project_dir(server.repo_root, raw_pid.strip())
+    except (AssetSecurityError, FileNotFoundError) as exc:
+        return None, ("invalid_copy_script_from", str(exc))
+
+    src_iter_dir = get_iteration_dir(src_proj_dir, src_ver)
+    if not src_iter_dir.is_dir():
+        return None, (
+            "invalid_copy_script_from",
+            f"Source iteration {src_ver!r} not found in project {src_proj_dir.name!r}.",
+        )
+    src_model = resolve_contained(src_iter_dir, IterationFiles.MODEL_PY)
+    if src_model is None or not src_model.is_file() or src_model.is_symlink():
+        return None, (
+            "invalid_copy_script_from",
+            f"Source model.py not found in {src_proj_dir.name}/{src_ver}.",
+        )
+    try:
+        source_code = src_model.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, ("invalid_copy_script_from", f"Failed to read source model.py: {exc}")
+    if not source_code.strip():
+        return None, (
+            "invalid_copy_script_from",
+            f"Source {src_proj_dir.name}/{src_ver}/model.py is empty.",
+        )
+    return source_code, None
+
+
+def _check_and_unlock_tripped_breakers(
+    proj_dir: Path,
+    *,
+    part_tag: str | None = None,
+    override_breaker_decision_id: str | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Enforce mechanical CircuitBreaker gate before CAD builds.
+
+    Returns ``(None, None)`` when clear (or unlocked by a newer human decision in
+    ``ledger.jsonl`` or matching ``override_breaker_decision_id``). Returns
+    ``(details_dict, error_message)`` when a scoped milestone remains tripped.
+    """
+    cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
+    if not cb_path.is_file():
+        return None, None
+
+    target_milestones = {
+        format_scoped_milestone(base, part_tag)
+        for base in ("cad_build", "geometry_qa", "critic_review")
+    }
+    clean_override = (
+        override_breaker_decision_id.strip()
+        if isinstance(override_breaker_decision_id, str) and override_breaker_decision_id.strip()
+        else None
+    )
+
+    with flock_directory(proj_dir):
+        try:
+            envelope = json.loads(cb_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, None
+        if not isinstance(envelope, dict) or not isinstance(envelope.get("milestones"), dict):
+            return None, None
+
+        milestones = envelope["milestones"]
+        tripped_entries: list[tuple[str, CircuitBreaker]] = []
+        for ms_key in sorted(target_milestones):
+            entry = milestones.get(ms_key)
+            if not isinstance(entry, dict):
+                continue
+            try:
+                cb = CircuitBreaker.from_dict(entry)
+            except (ValidationError, ValueError, TypeError):
+                continue
+            if cb.is_tripped:
+                tripped_entries.append((ms_key, cb))
+
+        project_cap = _load_project_failure_cap(envelope, proj_dir.name)
+        project_cap_tripped = project_cap.is_tripped
+
+        if not tripped_entries and not project_cap_tripped:
+            return None, None
+
+        decisions = read_decisions(proj_dir)
+        ledger_entries = read_ledger(proj_dir)
+
+        still_blocked_milestones: list[tuple[str, CircuitBreaker, str | None]] = []
+        unlocked_keys: list[str] = []
+        envelope_dirty = False
+
+        for ms_key, cb in tripped_entries:
+            unlock_check = evaluate_human_breaker_unlock(
+                milestone=ms_key,
+                tripped_at=cb.tripped_at,
+                decisions=decisions,
+                ledger_entries=ledger_entries,
+                override_decision_id=clean_override,
+            )
+            if unlock_check.unlocked:
+                cb.reset()
+                milestones[ms_key] = cb.to_dict()
+                unlocked_keys.append(ms_key)
+                envelope_dirty = True
+            else:
+                still_blocked_milestones.append((ms_key, cb, unlock_check.rejection_reason))
+
+        project_cap_blocked_reason: str | None = None
+        if project_cap_tripped:
+            cap_unlock = evaluate_human_breaker_unlock(
+                milestone=PROJECT_CUMULATIVE_MILESTONE,
+                tripped_at=project_cap.tripped_at,
+                decisions=decisions,
+                ledger_entries=ledger_entries,
+                override_decision_id=clean_override,
+            )
+            if cap_unlock.unlocked:
+                project_cap.reset()
+                envelope["project_failure_cap"] = project_cap.to_dict()
+                unlocked_keys.append(PROJECT_CUMULATIVE_MILESTONE)
+                envelope_dirty = True
+            else:
+                project_cap_blocked_reason = cap_unlock.rejection_reason
+        elif unlocked_keys and project_cap.cumulative_failures > 0:
+            # A verified human decision unlocked a tripped milestone, restarting the
+            # cross-plate failures-without-human-decision window cleanly.
+            project_cap.reset()
+            envelope["project_failure_cap"] = project_cap.to_dict()
+            envelope_dirty = True
+
+        if envelope_dirty:
+            atomic_write_text(cb_path, json.dumps(envelope, indent=2) + "\n")
+
+        if not still_blocked_milestones and project_cap_blocked_reason is None:
+            return None, None
+
+        tripped_ms_names = [k for k, _, _ in still_blocked_milestones]
+        if project_cap_blocked_reason is not None:
+            tripped_ms_names.append(PROJECT_CUMULATIVE_MILESTONE)
+
+        if still_blocked_milestones:
+            block_ms, block_cb, rejection_reason = still_blocked_milestones[0]
+            best = block_cb.best_snapshot
+            best_iter = best.iteration if best is not None else None
+            block_reason = block_cb.tripped_reason
+            attempt_count = len(block_cb.history)
+            escalation_dict = (
+                block_cb.last_escalation.model_dump(mode="json")
+                if block_cb.last_escalation is not None
+                else None
+            )
+        else:
+            block_ms = PROJECT_CUMULATIVE_MILESTONE
+            best_iter = None
+            block_reason = project_cap.tripped_reason
+            attempt_count = project_cap.cumulative_failures
+            rejection_reason = project_cap_blocked_reason
+            escalation_dict = (
+                project_cap.last_escalation.model_dump(mode="json")
+                if project_cap.last_escalation is not None
+                else None
+            )
+
+        cb_summary: dict[str, Any] = {
+            "tripped": True,
+            "milestone": block_ms,
+            "reason": block_reason,
+            "attempt_number": attempt_count,
+            "best_iteration": best_iter,
+            "escalation": escalation_dict,
+        }
+        banner = _format_breaker_banner(cb_summary, milestone=block_ms)
+        rejection_note = f" {rejection_reason}" if rejection_reason else ""
+        msg = (
+            f"Build blocked by active CircuitBreaker on milestone {block_ms!r} "
+            f"({block_reason}).{rejection_note} {banner}"
+        )
+        details: dict[str, Any] = {
+            "milestone": block_ms,
+            "reason": block_reason,
+            "best_iteration": best_iter,
+            "escalation": escalation_dict,
+            "tripped_milestones": tripped_ms_names,
+            "cumulative_failures": project_cap.cumulative_failures,
+            "max_failures": project_cap.max_failures,
+        }
+        if rejection_reason:
+            details["unlock_rejection_reason"] = rejection_reason
+        return details, msg
+
+
+def _clear_existing_cad_build_breaker_on_success(
+    proj_dir: Path,
+    *,
+    milestone: str,
+    iteration: str,
+    params: dict[str, Any],
+) -> None:
+    """Record ``passed=True`` on ``cad_build`` ONLY when that milestone already exists on disk."""
+    cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
+    if not cb_path.is_file():
+        return
+    try:
+        raw = json.loads(cb_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or milestone not in raw.get("milestones", {}):
+            return
+    except (OSError, ValueError):
+        return
+    _record_project_circuit_breaker(
+        proj_dir,
+        milestone=milestone,
+        iteration=iteration,
+        params=params,
+        defect_classes=[],
+        metrics={},
+        passed=True,
+    )
 
 
 def handle_build_cad_iteration(
@@ -406,6 +1060,11 @@ def handle_build_cad_iteration(
     timeout_s: int = 120,
     run_qa: bool = False,
     render_on_pass: str = "never",
+    center_xy: bool = True,
+    part_colors_hex: list[str] | None = None,
+    copy_script_from: dict[str, str] | None = None,
+    part_tag: str | None = None,
+    override_breaker_decision_id: str | None = None,
 ) -> types.CallToolResult:
     """Validate, stage-execute in an isolated temp dir, and atomically commit a CAD iteration.
 
@@ -425,18 +1084,59 @@ def handle_build_cad_iteration(
     except (AssetSecurityError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="project_not_found")
 
-    # Step 1: Validate all script/preset inputs & AST strictly BEFORE touching disk or state.json
-    resolved_source_code, source_err = resolve_cad_source_input(
-        proj_dir=proj_dir,
-        preset=preset,
-        script_code=script_code,
-        script_path=script_path,
-        iteration=iteration,
-        material=material,
+    existing_iter_dir = (
+        get_iteration_dir(proj_dir, iteration.strip())
+        if isinstance(iteration, str) and VERSION_RE.fullmatch(iteration.strip())
+        else None
     )
-    if source_err is not None:
-        code, message = source_err
-        return error_result(message, error_code=code)
+    resolved_part_tag = _resolve_part_tag(
+        part_tag,
+        iter_dir=existing_iter_dir if (existing_iter_dir and existing_iter_dir.is_dir()) else None,
+        parameters=parameters,
+    )
+
+    # Step 0: Mechanical CircuitBreaker gate (blocks retries on tripped scoped milestones
+    # unless a newer ledger decision or explicit override_breaker_decision_id unlocks)
+    breaker_block_details, breaker_block_msg = _check_and_unlock_tripped_breakers(
+        proj_dir,
+        part_tag=resolved_part_tag,
+        override_breaker_decision_id=override_breaker_decision_id,
+    )
+    if breaker_block_msg is not None:
+        return error_result(
+            breaker_block_msg,
+            error_code="circuit_breaker_tripped",
+            details=breaker_block_details,
+        )
+
+    # Step 1: Validate all script/preset/copy_script_from inputs & AST BEFORE touching disk/state
+    copied_from_meta: dict[str, str] | None = None
+    if copy_script_from is not None:
+        if any(x is not None for x in (script_code, script_path, preset)):
+            return error_result(
+                "copy_script_from cannot be combined with script_code, script_path, or preset.",
+                error_code="invalid_copy_script_from",
+            )
+        resolved_source_code, copy_err = _resolve_copy_script_from(server, copy_script_from)
+        if copy_err is not None:
+            code, message = copy_err
+            return error_result(message, error_code=code)
+        copied_from_meta = {
+            "project_id": str(copy_script_from.get("project_id", "")).strip(),
+            "iteration": str(copy_script_from.get("iteration", "")).strip(),
+        }
+    else:
+        resolved_source_code, source_err = resolve_cad_source_input(
+            proj_dir=proj_dir,
+            preset=preset,
+            script_code=script_code,
+            script_path=script_path,
+            iteration=iteration,
+            material=material,
+        )
+        if source_err is not None:
+            code, message = source_err
+            return error_result(message, error_code=code)
 
     if resolved_source_code is not None:
         ast_err = validate_cad_script_ast(resolved_source_code)
@@ -465,7 +1165,7 @@ def handle_build_cad_iteration(
                 if not existing_model.is_file():
                     return error_result(
                         "Provide script_code, script_path, preset='p2s_calibration_coupon', "
-                        "or an existing iterations/vNNN/model.py.",
+                        "copy_script_from, or an existing iterations/vNNN/model.py.",
                         error_code="missing_cad_script",
                     )
                 effective_source_code = existing_model.read_text(encoding="utf-8")
@@ -478,7 +1178,7 @@ def handle_build_cad_iteration(
     if effective_source_code is None:
         return error_result(
             "Provide script_code, script_path, preset='p2s_calibration_coupon', "
-            "or an existing iterations/vNNN/model.py.",
+            "copy_script_from, or an existing iterations/vNNN/model.py.",
             error_code="missing_cad_script",
         )
 
@@ -487,6 +1187,13 @@ def handle_build_cad_iteration(
     staged_files: dict[str, bytes] = {}
     runner_meta: dict[str, Any] = {}
     label_ver = ver or "new iteration"
+    cad_build_milestone = format_scoped_milestone("cad_build", resolved_part_tag)
+    script_hash_short = hashlib.sha256(effective_source_code.encode("utf-8")).hexdigest()[:16]
+    breaker_build_params: dict[str, Any] = {
+        "material": material,
+        "script_sha16": script_hash_short,
+        **(parameters or {}),
+    }
 
     with tempfile.TemporaryDirectory(prefix="harness_cad_stage_") as stage_raw:
         stage_dir = Path(stage_raw).resolve()
@@ -495,7 +1202,12 @@ def handle_build_cad_iteration(
         if target_iter_dir is not None:
             _link_readonly_iter_inputs(target_iter_dir, stage_dir)
 
-        run_res = run_cad_subprocess(
+        run_res = _call_with_supported_kwargs(
+            run_cad_subprocess,
+            optional_kwargs={
+                "center_xy": center_xy,
+                "part_colors_hex": part_colors_hex,
+            },
             repo_root=server.repo_root,
             proj_dir=proj_dir,
             iter_dir=stage_dir,
@@ -506,29 +1218,86 @@ def handle_build_cad_iteration(
             timeout_s=clamped_timeout,
         )
         if run_res.timed_out:
+            cb_fail = _record_project_circuit_breaker(
+                proj_dir,
+                milestone=cad_build_milestone,
+                iteration=ver or "v000",
+                params=breaker_build_params,
+                defect_classes=["cad_timeout"],
+                metrics={"hard_fail_count": 1},
+                passed=False,
+                error_signature=f"cad_timeout:{clamped_timeout}s",
+            )
+            msg = f"CAD build timed out after {clamped_timeout} s in {label_ver}."
+            cb_dict = cb_fail.model_dump(mode="json")
+            banner = _format_breaker_banner(cb_dict, milestone=cad_build_milestone)
+            if banner:
+                msg += f" {banner}"
             return error_result(
-                f"CAD build timed out after {clamped_timeout} s in {label_ver}.",
+                msg,
                 error_code="cad_timeout",
+                details={"circuit_breaker": cb_dict},
             )
         if run_res.exec_error is not None:
+            cb_fail = _record_project_circuit_breaker(
+                proj_dir,
+                milestone=cad_build_milestone,
+                iteration=ver or "v000",
+                params=breaker_build_params,
+                defect_classes=["cad_exec_error"],
+                metrics={"hard_fail_count": 1},
+                passed=False,
+                error_signature=f"cad_exec_error:{run_res.exec_error[:160]}",
+            )
+            msg = f"Failed to execute CAD subprocess: {run_res.exec_error}"
+            cb_dict = cb_fail.model_dump(mode="json")
+            banner = _format_breaker_banner(cb_dict, milestone=cad_build_milestone)
+            if banner:
+                msg += f" {banner}"
             return error_result(
-                f"Failed to execute CAD subprocess: {run_res.exec_error}",
+                msg,
                 error_code="cad_exec_error",
+                details={"circuit_breaker": cb_dict},
             )
         if not run_res.ok:
             err_tail = (run_res.stderr or run_res.stdout or "").strip()[-800:]
+            err_last_line = err_tail.splitlines()[-1].strip()[:160] if err_tail else ""
+            cb_fail = _record_project_circuit_breaker(
+                proj_dir,
+                milestone=cad_build_milestone,
+                iteration=ver or "v000",
+                params=breaker_build_params,
+                defect_classes=["cad_build_failed"],
+                metrics={"hard_fail_count": 1},
+                passed=False,
+                error_signature=f"cad_build_failed:{run_res.returncode}:{err_last_line}",
+            )
+            msg = f"CAD build failed (exit={run_res.returncode}) in {label_ver}: {err_tail}"
+            cb_dict = cb_fail.model_dump(mode="json")
+            banner = _format_breaker_banner(cb_dict, milestone=cad_build_milestone)
+            if banner:
+                msg += f"\n{banner}"
             return error_result(
-                f"CAD build failed (exit={run_res.returncode}) in {label_ver}: {err_tail}",
+                msg,
                 error_code="cad_build_failed",
                 details={
                     "iteration": ver or None,
                     "returncode": run_res.returncode,
                     "stderr_tail": err_tail,
+                    "circuit_breaker": cb_dict,
                 },
             )
 
         runner_meta = run_res.runner_meta
         staged_files = _collect_staged_cad_outputs(stage_dir, effective_source_code)
+
+    # Persist part_tag in params.json when explicitly provided so downstream QA/critic auto-scope
+    effective_parameters = dict(parameters) if parameters is not None else None
+    if resolved_part_tag is not None and part_tag is not None and part_tag.strip():
+        if effective_parameters is None:
+            effective_parameters = {"part_tag": resolved_part_tag}
+        else:
+            effective_parameters.setdefault("part_tag", resolved_part_tag)
 
     # Step 4: Allocate fresh iteration (only after exit 0) and atomically commit staged outputs
     allocated_fresh = False
@@ -538,7 +1307,7 @@ def handle_build_cad_iteration(
                 proj_dir,
                 summary=summary,
                 material=material,
-                parameters=parameters,
+                parameters=effective_parameters,
                 part_materials=part_materials,
                 repo_root=server.repo_root,
                 actor="mcp",
@@ -578,7 +1347,7 @@ def handle_build_cad_iteration(
                     material=material,
                     part_materials=part_materials,
                     summary=summary,
-                    parameters=parameters,
+                    parameters=effective_parameters,
                     repo_root=server.repo_root,
                 )
                 atomic_write_text(
@@ -634,6 +1403,24 @@ def handle_build_cad_iteration(
             _rollback_fresh_iteration(proj_dir, ver, iter_dir)
         return error_result(str(exc), error_code="cad_iteration_locked")
 
+    _clear_existing_cad_build_breaker_on_success(
+        proj_dir,
+        milestone=cad_build_milestone,
+        iteration=ver,
+        params=breaker_build_params,
+    )
+
+    ledger_details: dict[str, Any] = {
+        "material": material,
+        "rebuild": is_rebuild,
+        "artifacts": sorted(artifacts.keys()),
+        "bbox_mm": runner_meta.get("bbox_mm"),
+    }
+    if copied_from_meta is not None:
+        ledger_details["copied_from"] = copied_from_meta
+    if resolved_part_tag is not None:
+        ledger_details["part_tag"] = resolved_part_tag
+
     append_ledger(
         proj_dir,
         LedgerEntry(
@@ -644,12 +1431,7 @@ def handle_build_cad_iteration(
             status="ok",
             artifact_sha256=primary_sha,
             summary=f"{'Rebuilt' if is_rebuild else 'Built'} CAD iteration {ver} ({material})",
-            details={
-                "material": material,
-                "rebuild": is_rebuild,
-                "artifacts": sorted(artifacts.keys()),
-                "bbox_mm": runner_meta.get("bbox_mm"),
-            },
+            details=ledger_details,
         ),
     )
     response_payload: dict[str, Any] = {
@@ -664,9 +1446,20 @@ def handle_build_cad_iteration(
         "solid_count": runner_meta.get("solid_count"),
         "triangle_count": runner_meta.get("triangle_count"),
     }
+    if resolved_part_tag is not None:
+        response_payload["part_tag"] = resolved_part_tag
+    if copied_from_meta is not None:
+        response_payload["copied_from"] = copied_from_meta
+
+    bbox_val = runner_meta.get("bbox_mm")
+    bbox_str = (
+        f", bbox_mm=[{bbox_val[0]:.1f}, {bbox_val[1]:.1f}, {bbox_val[2]:.1f}]"
+        if isinstance(bbox_val, (list, tuple)) and len(bbox_val) == 3
+        else ""
+    )
     response_text = (
         f"{'Rebuilt' if is_rebuild else 'Built'} CAD iteration {ver} in {proj_dir.name} "
-        f"({len(artifacts)} artifacts exported)."
+        f"({len(artifacts)} artifacts exported{bbox_str})."
     )
 
     if run_qa:
@@ -676,6 +1469,7 @@ def handle_build_cad_iteration(
             iteration=ver,
             material=material,
             part_materials=part_materials,
+            part_tag=resolved_part_tag,
         )
         qa_geom_payload = qa_geom_res.structuredContent or {}
         geom_ok = not qa_geom_res.isError and bool(qa_geom_payload.get("ok") is True)
@@ -731,6 +1525,12 @@ def handle_build_cad_iteration(
         response_payload["high_risk_regions_cad_mm"] = high_risk_regions
         response_payload["thin_regions_cad_mm"] = thin_regions
         response_payload["render_pack"] = render_pack_payload
+        response_payload["bbox_min_mm"] = qa_geom_payload.get("bbox_min_mm")
+        response_payload["bbox_max_mm"] = qa_geom_payload.get("bbox_max_mm")
+        response_payload["plate_centering_ok"] = qa_geom_payload.get("plate_centering_ok")
+        geom_cb = qa_geom_payload.get("circuit_breaker")
+        if isinstance(geom_cb, dict):
+            response_payload["circuit_breaker"] = geom_cb
         if render_skipped:
             response_payload["render_skipped"] = True
             response_payload["render_skip_reason"] = "geometry_qa_failed"
@@ -755,6 +1555,30 @@ def handle_build_cad_iteration(
             )
         response_text += " " + "; ".join(qa_summary_parts) + "."
 
+        # Embed bounds, findings, slicer metrics, and breaker status directly in TextContent
+        extra_lines: list[str] = []
+        bmin_g = qa_geom_payload.get("bbox_min_mm")
+        bmax_g = qa_geom_payload.get("bbox_max_mm")
+        plate_ok = qa_geom_payload.get("plate_centering_ok")
+        if bmin_g is not None and bmax_g is not None:
+            extra_lines.append(
+                f"Bounds: bbox_min_mm={bmin_g}, bbox_max_mm={bmax_g}, "
+                f"plate_centering_ok={plate_ok}"
+            )
+        findings_block = _format_qa_findings_lines(findings_list)
+        if findings_block:
+            extra_lines.append("QA Findings:\n" + findings_block)
+        extra_lines.append(_format_slicer_metrics_line(qa_slice_payload))
+        if isinstance(geom_cb, dict) and geom_cb.get("tripped"):
+            extra_lines.append(
+                _format_breaker_banner(
+                    geom_cb,
+                    milestone=format_scoped_milestone("geometry_qa", resolved_part_tag),
+                )
+            )
+        if extra_lines:
+            response_text += "\n" + "\n".join(extra_lines)
+
     return tool_result(response_text, response_payload)
 
 
@@ -766,6 +1590,7 @@ def handle_run_geometry_qa(
     part_materials: list[str] | None = None,
     ams_mode: bool = True,
     plate_coordinates: bool = False,
+    part_tag: str | None = None,
 ) -> types.CallToolResult:
     """Run deterministic Tier 1 B-Rep, manifold, overhang, Z-slice wall, and stability QA."""
     try:
@@ -812,6 +1637,9 @@ def handle_run_geometry_qa(
                 part_materials = [str(m) for m in p_data["part_materials"]]
         except (OSError, ValueError):
             pass
+
+    resolved_part_tag = _resolve_part_tag(part_tag, iter_dir=iter_dir)
+    geom_milestone = format_scoped_milestone("geometry_qa", resolved_part_tag)
 
     footprint_dst = iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET4_FOOTPRINT
     footprint_bytes: bytes | None = None
@@ -908,13 +1736,30 @@ def handle_run_geometry_qa(
     }
     cb_decision = _record_project_circuit_breaker(
         proj_dir,
-        milestone="geometry_qa",
+        milestone=geom_milestone,
         iteration=ver,
         params=_load_iteration_params_for_breaker(iter_dir, fallback_material=resolved_mat),
         defect_classes=fail_codes,
         metrics=cb_metrics,
         passed=portable_report.ok,
     )
+
+    payload = portable_report.model_dump(mode="json")
+    findings_json = payload.get("findings")
+    findings_list = list(findings_json) if isinstance(findings_json, list) else []
+    plate_centering_ok = _compute_plate_centering_ok(
+        portable_report.bbox_min_mm,
+        portable_report.bbox_max_mm,
+        cal_profile.build_volume_mm,
+        portable_report.exceeds_build_volume,
+        findings_list,
+    )
+    payload["plate_centering_ok"] = plate_centering_ok
+    payload["qa_geometry_sha256"] = qa_sha
+    cb_dict = cb_decision.model_dump(mode="json")
+    payload["circuit_breaker"] = cb_dict
+    if resolved_part_tag is not None:
+        payload["part_tag"] = resolved_part_tag
 
     append_ledger(
         proj_dir,
@@ -932,23 +1777,32 @@ def handle_run_geometry_qa(
             summary=f"Tier 1 Geometry QA {portable_report.status.upper()} on {ver}",
             details={
                 "findings_count": len(portable_report.findings),
+                "plate_centering_ok": plate_centering_ok,
+                "milestone": geom_milestone,
                 "circuit_breaker_tripped": cb_decision.tripped,
             },
         ),
     )
-    payload = portable_report.model_dump(mode="json")
-    payload["qa_geometry_sha256"] = qa_sha
-    payload["circuit_breaker"] = cb_decision.model_dump(mode="json")
-    text = (
-        f"Tier 1 Geometry QA on {proj_dir.name}/{ver}: {portable_report.status.upper()} "
-        f"(ok={portable_report.ok}, findings={len(portable_report.findings)})."
+
+    bmin_out = (
+        list(portable_report.bbox_min_mm) if portable_report.bbox_min_mm is not None else None
     )
+    bmax_out = (
+        list(portable_report.bbox_max_mm) if portable_report.bbox_max_mm is not None else None
+    )
+    lines = [
+        f"Tier 1 Geometry QA on {proj_dir.name}/{ver}: {portable_report.status.upper()} "
+        f"(ok={portable_report.ok}, findings={len(portable_report.findings)}).",
+        f"Bounds: bbox_min_mm={bmin_out}, "
+        f"bbox_max_mm={bmax_out}, "
+        f"plate_centering_ok={plate_centering_ok}",
+    ]
+    findings_block = _format_qa_findings_lines(findings_list)
+    if findings_block:
+        lines.append("QA Findings:\n" + findings_block)
     if cb_decision.tripped:
-        text += (
-            f" [CIRCUIT BREAKER TRIPPED: {cb_decision.reason} on attempt "
-            f"#{cb_decision.attempt_number}; escalate with A/B options.]"
-        )
-    return tool_result(text, payload)
+        lines.append(_format_breaker_banner(cb_dict, milestone=geom_milestone))
+    return tool_result("\n".join(lines), payload)
 
 
 def handle_run_slicer_qa(
@@ -956,8 +1810,15 @@ def handle_run_slicer_qa(
     project_id: str,
     iteration: str | None = None,
     timeout_s: int = 180,
+    print_sequence: str = "by layer",
+    arrange: bool = False,
 ) -> types.CallToolResult:
     """Run headless Bambu Studio CLI slicing (or return honest ``slicer_unavailable``)."""
+    if print_sequence not in {"by layer", "by object"}:
+        return error_result(
+            f"Invalid print_sequence {print_sequence!r}; expected 'by layer' or 'by object'.",
+            error_code="invalid_print_sequence",
+        )
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
         ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
@@ -988,8 +1849,13 @@ def handle_run_slicer_qa(
         cal_profile = load_calibration_profile(repo_root=server.repo_root)
         with tempfile.TemporaryDirectory(prefix="harness_slice_qa_") as tmp_dir:
             tmp_plate = Path(tmp_dir) / IterationFiles.PLATE_GCODE_3MF
-            report = run_tier2_slicer_qa(
+            report = _call_with_supported_kwargs(
+                run_tier2_slicer_qa,
                 model_file,
+                optional_kwargs={
+                    "print_sequence": print_sequence,
+                    "arrange": arrange,
+                },
                 out_plate_path=tmp_plate,
                 template_path=get_p2s_template_path(server.repo_root),
                 timeout_s=clamped_timeout,
@@ -1056,15 +1922,31 @@ def handle_run_slicer_qa(
             status=ledger_status,
             artifact_sha256=slice_sha,
             summary=f"Tier 2 Slicer QA {report.status.upper()} on {ver}",
-            details={"plate_sha256": report.plate_sha256},
+            details={
+                "plate_sha256": report.plate_sha256,
+                "print_sequence": print_sequence,
+                "arrange": arrange,
+            },
         ),
     )
     payload = report.model_dump(mode="json")
     payload["qa_slice_sha256"] = slice_sha
-    return tool_result(
+    payload["print_sequence"] = print_sequence
+    payload["arrange"] = arrange
+
+    lines = [
         f"Tier 2 Slicer QA on {proj_dir.name}/{ver}: {report.status.upper()} — {report.message}",
-        payload,
-    )
+        _format_slicer_metrics_line(payload),
+    ]
+    warns = payload.get("warnings")
+    if isinstance(warns, list) and warns:
+        for w in warns[:5]:
+            if isinstance(w, Mapping):
+                w_sev = str(w.get("severity", "warn")).upper()
+                w_code = str(w.get("code", "SLICER_WARNING"))
+                w_msg = str(w.get("message", "")).strip()
+                lines.append(f"- [{w_sev}] {w_code}: {w_msg}")
+    return tool_result("\n".join(lines), payload)
 
 
 def handle_generate_render_pack(
@@ -1074,6 +1956,7 @@ def handle_generate_render_pack(
     backend: str = "auto",
     extra_slices: Sequence[ExtraSliceSpec | dict[str, Any]] | None = None,
     slices_only: bool = False,
+    view_asset: str | None = None,
 ) -> types.CallToolResult:
     """Render 4 diagnostic PNG sheets (plus optional targeted ``sheet5_targeted_slices.png``)."""
     if backend not in {"auto", "playwright", "python"}:
@@ -1102,6 +1985,10 @@ def handle_generate_render_pack(
             error_code="invalid_extra_slices",
         )
 
+    clean_view_asset = (
+        view_asset.strip() if isinstance(view_asset, str) and view_asset.strip() else None
+    )
+
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
         ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
@@ -1115,11 +2002,22 @@ def handle_generate_render_pack(
             rp_kwargs["extra_slices"] = normalized_slices
         if slices_only:
             rp_kwargs["slices_only"] = True
+        if clean_view_asset is not None:
+            rp_kwargs["view_asset"] = clean_view_asset
         manifest = run_render_pack(proj_dir, ver, **rp_kwargs)
     except Exception as exc:
         return error_result(str(exc), error_code="render_pack_failed")
 
     render_hashes = {s.name: s.sha256 for s in manifest.sheets}
+    ledger_details: dict[str, Any] = {
+        "renderer": manifest.sheets[0].renderer if manifest.sheets else "unknown",
+        "sheets": list(render_hashes.keys()),
+        "extra_slice_count": len(normalized_slices),
+        "slices_only": bool(slices_only),
+    }
+    if clean_view_asset is not None:
+        ledger_details["view_asset"] = clean_view_asset
+
     append_ledger(
         proj_dir,
         LedgerEntry(
@@ -1132,28 +2030,29 @@ def handle_generate_render_pack(
                 f"Updated targeted slice sheet for {ver} ({len(manifest.sheets)} total sheets)"
                 if slices_only
                 else f"Generated {len(manifest.sheets)} diagnostic sheets for {ver}"
+                + (f" (view_asset={clean_view_asset})" if clean_view_asset else "")
             ),
-            details={
-                "renderer": manifest.sheets[0].renderer if manifest.sheets else "unknown",
-                "sheets": list(render_hashes.keys()),
-                "extra_slice_count": len(normalized_slices),
-                "slices_only": bool(slices_only),
-            },
+            details=ledger_details,
         ),
     )
     payload = manifest.model_dump(mode="json")
     payload["render_sha256"] = render_hashes
     payload["slices_only"] = bool(slices_only)
-    return tool_result(
-        (
-            f"Updated sheet5_targeted_slices.png for {proj_dir.name}/{ver} "
-            f"(slices_only=True, {len(manifest.sheets)} sheets in manifest)."
-            if slices_only
-            else f"Generated {len(manifest.sheets)} diagnostic render sheets "
-            f"for {proj_dir.name}/{ver}."
-        ),
-        payload,
+    if clean_view_asset is not None:
+        payload["view_asset"] = clean_view_asset
+
+    asset_note = f" (view_asset={clean_view_asset})" if clean_view_asset else ""
+    sheet_paths = ", ".join(s.rel_path for s in manifest.sheets)
+    summary_line = (
+        f"Updated sheet5_targeted_slices.png for {proj_dir.name}/{ver}{asset_note} "
+        f"(slices_only=True, {len(manifest.sheets)} sheets in manifest)."
+        if slices_only
+        else f"Generated {len(manifest.sheets)} diagnostic render sheets "
+        f"for {proj_dir.name}/{ver}{asset_note}."
     )
+    if sheet_paths:
+        summary_line += f"\nSheets: {sheet_paths}"
+    return tool_result(summary_line, payload)
 
 
 def handle_get_iteration_evidence(
@@ -1314,13 +2213,14 @@ def handle_get_iteration_evidence(
         "invalid_renders": invalid_renders,
         "render_manifest_present": render_manifest_present,
     }
-    text = (
+    summary_line = (
         f"Live evidence for {proj_dir.name}/{ver}: "
         f"model={'present' if model_sha else 'missing'}, "
         f"qa_geometry={'ok' if geom_ok else ('present' if qa_geom_sha else 'missing')}, "
         f"qa_slice={slicer_status}, renders={len(render_sha256)} PNG(s) "
         f"(missing_required={len(missing_required_renders)})."
     )
+    text = f"{summary_line}\n{format_compact_json_block('EVIDENCE_JSON', evidence)}"
     return tool_result(text, payload)
 
 
@@ -1330,12 +2230,13 @@ def handle_log_critic_review(
     iteration: str,
     verdict: str,
     summary: str,
-    evidence: ReviewEvidenceInput | dict[str, Any],
+    evidence: ReviewEvidenceInput | Mapping[str, Any] | str | None = None,
     blind_read_description: str = "",
-    vqa_checks: Sequence[VqaCheckItem | dict[str, Any]] | None = None,
-    defect_classes: list[str] | None = None,
+    vqa_checks: Sequence[VqaCheckItem | Mapping[str, Any] | str] | str | None = None,
+    defect_classes: Sequence[str] | str | None = None,
     slicer_unavailable_acknowledged: bool = False,
-    recommended_actions: list[str] | None = None,
+    recommended_actions: Sequence[str] | str | None = None,
+    part_tag: str | None = None,
 ) -> types.CallToolResult:
     """Persist a Tier 3 ``CriticReviewRecord`` via fail-closed SHA-256 proof verification."""
     try:
@@ -1343,14 +2244,13 @@ def handle_log_critic_review(
     except (AssetSecurityError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="project_not_found")
 
-    evidence_payload = (
-        evidence.model_dump() if isinstance(evidence, BaseModel) else dict(evidence)
-    )
-    vqa_payload = (
-        [c.model_dump() if isinstance(c, BaseModel) else c for c in vqa_checks]
-        if vqa_checks
-        else []
-    )
+    try:
+        evidence_payload = _normalize_critic_evidence(evidence)
+        vqa_payload = _normalize_vqa_checks(vqa_checks)
+        defect_list = _normalize_str_list(defect_classes)
+        actions_list = _normalize_str_list(recommended_actions)
+    except ValueError as exc:
+        return error_result(str(exc), error_code="review_invalid")
 
     try:
         record = CriticReviewRecord.model_validate(
@@ -1360,10 +2260,10 @@ def handle_log_critic_review(
                 "summary": summary,
                 "blind_read_description": blind_read_description,
                 "vqa_checks": vqa_payload,
-                "defect_classes": list(defect_classes) if defect_classes else [],
+                "defect_classes": defect_list,
                 "evidence": evidence_payload,
                 "slicer_unavailable_acknowledged": slicer_unavailable_acknowledged,
-                "recommended_actions": list(recommended_actions) if recommended_actions else [],
+                "recommended_actions": actions_list,
             }
         )
         saved = log_review(
@@ -1382,6 +2282,9 @@ def handle_log_critic_review(
         return error_result(str(exc), error_code="review_invalid")
 
     iter_dir = get_iteration_dir(proj_dir, saved.iteration)
+    resolved_part_tag = _resolve_part_tag(part_tag, iter_dir=iter_dir)
+    critic_milestone = format_scoped_milestone("critic_review", resolved_part_tag)
+
     cb_passed = saved.verdict is ReviewVerdict.PASS
     cb_defects = list(saved.defect_classes)
     if not cb_passed and not cb_defects:
@@ -1394,7 +2297,7 @@ def handle_log_critic_review(
     }
     cb_decision = _record_project_circuit_breaker(
         proj_dir,
-        milestone="critic_review",
+        milestone=critic_milestone,
         iteration=saved.iteration,
         params=_load_iteration_params_for_breaker(iter_dir),
         defect_classes=cb_defects,
@@ -1402,24 +2305,22 @@ def handle_log_critic_review(
         passed=cb_passed,
     )
 
+    cb_dict = cb_decision.model_dump(mode="json")
     text = (
         f"Logged Tier 3 critic review ({saved.verdict.value}) "
         f"for {proj_dir.name}/{saved.iteration}."
     )
     if cb_decision.tripped:
-        text += (
-            f" [CIRCUIT BREAKER TRIPPED: {cb_decision.reason} on attempt "
-            f"#{cb_decision.attempt_number}; escalate with A/B options.]"
-        )
-    return tool_result(
-        text,
-        {
-            "ok": True,
-            "project_id": proj_dir.name,
-            "review": saved.model_dump(mode="json"),
-            "circuit_breaker": cb_decision.model_dump(mode="json"),
-        },
-    )
+        text += "\n" + _format_breaker_banner(cb_dict, milestone=critic_milestone)
+    res_payload: dict[str, Any] = {
+        "ok": True,
+        "project_id": proj_dir.name,
+        "review": saved.model_dump(mode="json"),
+        "circuit_breaker": cb_dict,
+    }
+    if resolved_part_tag is not None:
+        res_payload["part_tag"] = resolved_part_tag
+    return tool_result(text, res_payload)
 
 
 def register_cad_qa_tools(server: HarnessFastMCP) -> None:
@@ -1456,6 +2357,15 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             str | None,
             Field(description="Built-in preset name ('p2s_calibration_coupon')."),
         ] = None,
+        copy_script_from: Annotated[
+            dict[str, str] | None,
+            Field(
+                description=(
+                    "Read-only cross-project copy: {'project_id': '<id>', 'iteration': 'vNNN'} "
+                    "(jailed under projects/, alternative to script_code/script_path/preset)."
+                )
+            ),
+        ] = None,
         iteration: Annotated[
             str | None,
             Field(
@@ -1477,6 +2387,19 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             list[int] | None,
             Field(description="Optional 1-based AMS slot indices (1..4) per body."),
         ] = None,
+        part_colors_hex: Annotated[
+            list[str] | None,
+            Field(description="Optional per-body hex RGB colors (e.g. ['#1E1E22', '#E8833A'])."),
+        ] = None,
+        center_xy: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Auto-center exported model XY around (0, 0) on P2S bed (default True; "
+                    "set False only for deliberate asymmetric/plate-fixed layouts)."
+                )
+            ),
+        ] = True,
         summary: Annotated[
             str, Field(description="Short change summary recorded in params.json and state.json.")
         ] = "",
@@ -1485,6 +2408,24 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             Field(
                 description=(
                     "Key design dimensions/parameters persisted in iterations/vNNN/params.json."
+                )
+            ),
+        ] = None,
+        part_tag: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional sub-plate/part tag (e.g. 'plate_a') to scope CircuitBreaker "
+                    "tracking independently across multi-plate iterations."
+                )
+            ),
+        ] = None,
+        override_breaker_decision_id: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional post-trip human decision ID (author='human', timestamp > tripped_at) "
+                    "to unlock a tripped CircuitBreaker for this milestone."
                 )
             ),
         ] = None,
@@ -1516,12 +2457,17 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             script_code=script_code,
             script_path=script_path,
             preset=preset,
+            copy_script_from=copy_script_from,
             iteration=iteration,
             material=material,
             part_materials=part_materials,
             part_slots=part_slots,
+            part_colors_hex=part_colors_hex,
+            center_xy=center_xy,
             summary=summary,
             parameters=parameters,
+            part_tag=part_tag,
+            override_breaker_decision_id=override_breaker_decision_id,
             timeout_s=timeout_s,
             run_qa=run_qa,
             render_on_pass=render_on_pass,
@@ -1554,6 +2500,15 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             bool,
             Field(description="True if coordinates are exact plate positions (cutter keep-out)."),
         ] = False,
+        part_tag: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional sub-plate/part tag (e.g. 'plate_a') to scope CircuitBreaker "
+                    "milestone as geometry_qa:<part_tag>."
+                )
+            ),
+        ] = None,
     ) -> types.CallToolResult:
         return handle_run_geometry_qa(
             server,
@@ -1563,6 +2518,7 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             part_materials=part_materials,
             ams_mode=ams_mode,
             plate_coordinates=plate_coordinates,
+            part_tag=part_tag,
         )
 
     @server.tool(
@@ -1578,12 +2534,24 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         timeout_s: Annotated[
             int, Field(description="Slicer timeout in seconds (clamped 10..600).")
         ] = 180,
+        print_sequence: Annotated[
+            PrintSequenceLiteral,
+            Field(description="Slicer print sequence: 'by layer' (default) or 'by object'."),
+        ] = "by layer",
+        arrange: Annotated[
+            bool,
+            Field(
+                description="Allow Bambu Studio CLI auto-arrange before slicing (default False)."
+            ),
+        ] = False,
     ) -> types.CallToolResult:
         return handle_run_slicer_qa(
             server,
             project_id=project_id,
             iteration=iteration,
             timeout_s=timeout_s,
+            print_sequence=print_sequence,
+            arrange=arrange,
         )
 
     @server.tool(
@@ -1592,7 +2560,8 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         description=(
             "Render 4 diagnostic PNG sheets (iso, ortho+dims, sections, printability) plus "
             "optional sheet5_targeted_slices.png when extra_slices is provided. Set "
-            "slices_only=True with extra_slices to incrementally update only sheet5 (<1 s)."
+            "slices_only=True with extra_slices to incrementally update only sheet5 (<1 s). "
+            "Pass view_asset='assembly' or 'plates/<name>' to render sub-assets."
         ),
     )
     def tool_generate_render_pack(
@@ -1627,6 +2596,15 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
                 )
             ),
         ] = False,
+        view_asset: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional secondary asset inside the iteration to render into an isolated "
+                    "subdir: e.g. 'assembly' or 'plates/<name>'."
+                )
+            ),
+        ] = None,
     ) -> types.CallToolResult:
         return handle_generate_render_pack(
             server,
@@ -1635,6 +2613,7 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             backend=backend,
             extra_slices=extra_slices,
             slices_only=slices_only,
+            view_asset=view_asset,
         )
 
     @server.tool(
@@ -1642,7 +2621,8 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         title="Get Iteration Evidence Hashes (Read-Only)",
         description=(
             "Compute live on-disk SHA-256 digests (model, qa-geometry, qa-slice, plate, and "
-            "render PNGs) plus project-relative artifact paths for fail-closed log_critic_review."
+            "render PNGs) plus project-relative artifact paths for fail-closed log_critic_review. "
+            "Compact EVIDENCE_JSON is embedded directly in TextContent."
         ),
     )
     def tool_get_iteration_evidence(
@@ -1662,7 +2642,9 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         title="Log Critic Review (Fail-Closed)",
         description=(
             "Persist a Tier 3 CriticReviewRecord via fail-closed SHA-256 proof verification "
-            "(obtain exact live digests from get_iteration_evidence) with CircuitBreaker tracking."
+            "(obtain exact live digests from get_iteration_evidence) with CircuitBreaker tracking. "
+            "Accepts evidence and vqa_checks as structured dict/list OR JSON-encoded strings; "
+            "evidence may be omitted on FAIL/CONCERNS (PASS stays 100% fail-closed)."
         ),
     )
     def tool_log_critic_review(
@@ -1674,15 +2656,15 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         ],
         summary: Annotated[str, Field(description="Concise critic verdict summary.")],
         evidence: Annotated[
-            ReviewEvidenceInput,
+            ReviewEvidenceInput | dict[str, Any] | str | None,
             Field(
                 description=(
                     "Live SHA-256 artifact proofs from get_iteration_evidence "
-                    "(model_sha256, qa_geometry_sha256, qa_slice_sha256, plate_sha256, "
-                    "render_sha256)."
+                    "(dict, ReviewEvidenceInput, or JSON string; optional on FAIL/CONCERNS, "
+                    "strictly required & verified against disk on PASS)."
                 )
             ),
-        ],
+        ] = None,
         blind_read_description: Annotated[
             str,
             Field(
@@ -1693,16 +2675,18 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             ),
         ] = "",
         vqa_checks: Annotated[
-            list[VqaCheckItem] | None,
+            list[VqaCheckItem | dict[str, Any] | str] | str | None,
             Field(
                 description=(
-                    "Falsifiable CADCodeVerify VQA items (question, expected, observed, "
-                    "status='PASS'|'FAIL'|'OCCLUDED', optional evidence_sheet)."
+                    "Falsifiable CADCodeVerify VQA items as list or JSON-encoded string "
+                    "(question, expected, observed, status='PASS'|'FAIL'|'OCCLUDED', "
+                    "optional evidence_sheet)."
                 )
             ),
         ] = None,
         defect_classes: Annotated[
-            list[str] | None, Field(description="Canonical defect tags observed (if any).")
+            list[str] | str | None,
+            Field(description="Canonical defect tags observed (list or JSON string)."),
         ] = None,
         slicer_unavailable_acknowledged: Annotated[
             bool,
@@ -1714,7 +2698,17 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             ),
         ] = False,
         recommended_actions: Annotated[
-            list[str] | None, Field(description="Actionable follow-ups when not PASS.")
+            list[str] | str | None,
+            Field(description="Actionable follow-ups when not PASS (list or JSON string)."),
+        ] = None,
+        part_tag: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional sub-plate/part tag (e.g. 'plate_a') to scope CircuitBreaker "
+                    "milestone as critic_review:<part_tag>."
+                )
+            ),
         ] = None,
     ) -> types.CallToolResult:
         return handle_log_critic_review(
@@ -1729,6 +2723,7 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             defect_classes=defect_classes,
             slicer_unavailable_acknowledged=slicer_unavailable_acknowledged,
             recommended_actions=recommended_actions,
+            part_tag=part_tag,
         )
 
 
@@ -1737,6 +2732,7 @@ __all__ = [
     "CriticVerdictLiteral",
     "ExtraSliceSpec",
     "MaterialLiteral",
+    "PrintSequenceLiteral",
     "RenderBackendLiteral",
     "RenderOnPassLiteral",
     "ReviewEvidenceInput",

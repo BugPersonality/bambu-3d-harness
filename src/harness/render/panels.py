@@ -16,6 +16,7 @@ import shapely
 import trimesh
 from PIL import Image, ImageDraw, ImageFont
 from shapely.geometry import Polygon
+from shapely.geometry import box as shapely_box
 from shapely.geometry.base import BaseGeometry
 
 from harness.cad_lib.profiles import default_calibration_profile
@@ -478,6 +479,34 @@ def render_2d_section_panel(
     return img
 
 
+def _describe_plate_overhang(
+    bmin_x: float,
+    bmax_x: float,
+    bmin_y: float,
+    bmax_y: float,
+    bx: float,
+    by: float,
+    tol: float = 0.2,
+) -> tuple[bool, str]:
+    """Check canonical centered XY coordinates against ``[-bx/2, +bx/2] x [-by/2, +by/2]``."""
+    half_x = bx * 0.5
+    half_y = by * 0.5
+    over_neg_x = max(0.0, (-half_x) - bmin_x)
+    over_pos_x = max(0.0, bmax_x - half_x)
+    over_neg_y = max(0.0, (-half_y) - bmin_y)
+    over_pos_y = max(0.0, bmax_y - half_y)
+    parts: list[str] = []
+    if over_pos_x > tol:
+        parts.append(f"+{over_pos_x:.1f} mm +X")
+    if over_neg_x > tol:
+        parts.append(f"+{over_neg_x:.1f} mm -X")
+    if over_pos_y > tol:
+        parts.append(f"+{over_pos_y:.1f} mm +Y")
+    if over_neg_y > tol:
+        parts.append(f"+{over_neg_y:.1f} mm -Y")
+    return (len(parts) > 0, ", ".join(parts))
+
+
 def render_bed_footprint_panel(
     mesh: trimesh.Trimesh,
     manifold: manifold3d.Manifold | None,
@@ -487,47 +516,82 @@ def render_bed_footprint_panel(
     width: int,
     height: int,
 ) -> Image.Image:
-    """Render build-plate footprint, safe AMS envelope, cutter keep-out zone, and CoM map."""
+    """Render build-plate footprint, safe AMS envelope, cutter keep-out zone, and CoM map.
+
+    Maps canonical centered CAD coordinates ``[-bx/2, +bx/2] x [-by/2, +by/2]`` directly
+    onto the ``[0, bx] x [0, by]`` build plate via fixed ``(+bx/2, +by/2)`` transform with
+    ZERO silent per-part auto-centering; overflowing geometry is shaded bright red with an
+    ``OFF-PLATE`` warning banner.
+    """
     cal = profile or default_calibration_profile()
     img = Image.new("RGB", (width, height), BG_PANEL)
     draw = ImageDraw.Draw(img)
     font_sm = load_font(12)
+    font_banner = load_font(13)
 
     bx, by, _ = cal.build_volume_mm
     sx, sy, _ = cal.safe_ams_envelope_mm
     cx, cy = cal.cutter_exclusion_zone_mm
 
-    pad = 26
-    plate_span = max(bx, by, 1.0)
-    plate_px = min(width - 2 * pad, height - 42)
-    scale = plate_px / plate_span
-    plate_w_px = round(bx * scale)
-    plate_h_px = round(by * scale)
-    ox = (width - plate_w_px) // 2
-    oy = 12
-
     bmin = mesh.bounds[0]
     bmax = mesh.bounds[1]
-    shift_x = bx * 0.5 - 0.5 * (float(bmin[0]) + float(bmax[0]))
-    shift_y = by * 0.5 - 0.5 * (float(bmin[1]) + float(bmax[1]))
+    shift_x = bx * 0.5
+    shift_y = by * 0.5
+
+    is_off_plate, overhang_desc = _describe_plate_overhang(
+        float(bmin[0]), float(bmax[0]), float(bmin[1]), float(bmax[1]), bx, by
+    )
+
+    plate_min_x = float(bmin[0]) + shift_x
+    plate_max_x = float(bmax[0]) + shift_x
+    plate_min_y = float(bmin[1]) + shift_y
+    plate_max_y = float(bmax[1]) + shift_y
+
+    pad_x = 24
+    top_pad = 36 if is_off_plate else 12
+    bot_pad = 30
+    if is_off_plate:
+        margin_mm = 10.0
+        view_x0 = min(0.0, plate_min_x) - margin_mm
+        view_x1 = max(bx, plate_max_x) + margin_mm
+        view_y0 = min(0.0, plate_min_y) - margin_mm
+        view_y1 = max(by, plate_max_y) + margin_mm
+    else:
+        view_x0, view_x1 = 0.0, bx
+        view_y0, view_y1 = 0.0, by
+
+    view_w = max(view_x1 - view_x0, 1.0)
+    view_h = max(view_y1 - view_y0, 1.0)
+    avail_w = max(40.0, float(width - 2 * pad_x))
+    avail_h = max(40.0, float(height - top_pad - bot_pad))
+    scale = min(avail_w / view_w, avail_h / view_h)
+    used_w_px = view_w * scale
+    used_h_px = view_h * scale
+    ox = (width - used_w_px) * 0.5
+    oy = top_pad + (avail_h - used_h_px) * 0.5
 
     def plate_to_px(px_mm: float, py_mm: float) -> tuple[float, float]:
-        return (ox + px_mm * scale, oy + plate_h_px - py_mm * scale)
+        return (
+            ox + (px_mm - view_x0) * scale,
+            oy + used_h_px - (py_mm - view_y0) * scale,
+        )
 
-    # Full build plate
+    # Full build plate [0, bx] x [0, by] (canonical CAD [-bx/2, +bx/2] x [-by/2, +by/2])
+    p_x0, p_y1 = plate_to_px(0.0, 0.0)
+    p_x1, p_y0 = plate_to_px(bx, by)
     draw.rectangle(
-        [ox, oy, ox + plate_w_px, oy + plate_h_px],
+        [p_x0, p_y0, p_x1, p_y1],
         fill=(28, 33, 45),
-        outline=(110, 125, 148),
-        width=2,
+        outline=ACCENT_RED if is_off_plate else (110, 125, 148),
+        width=3 if is_off_plate else 2,
     )
     # 32 mm grid lines
     for mm in range(32, int(bx), 32):
         gx, _ = plate_to_px(float(mm), 0.0)
-        draw.line([gx, oy, gx, oy + plate_h_px], fill=GRID_COLOR, width=1)
+        draw.line([gx, p_y0, gx, p_y1], fill=GRID_COLOR, width=1)
     for mm in range(32, int(by), 32):
         _, gy = plate_to_px(0.0, float(mm))
-        draw.line([ox, gy, ox + plate_w_px, gy], fill=GRID_COLOR, width=1)
+        draw.line([p_x0, gy, p_x1, gy], fill=GRID_COLOR, width=1)
 
     # Safe AMS envelope
     ams_mx = (bx - sx) / 2.0
@@ -574,6 +638,34 @@ def render_bed_footprint_panel(
                 outline_width=2,
             )
 
+    if is_off_plate:
+        plate_cad_rect = shapely_box(-shift_x, -shift_y, shift_x, shift_y)
+        off_parts = [
+            g.difference(plate_cad_rect)
+            for g in (env_geom, foot_geom)
+            if not g.is_empty
+        ]
+        overflow_geom = shapely.unary_union([g for g in off_parts if not g.is_empty])
+        if overflow_geom.is_empty:
+            # Fallback to bounding-box overflow if slice planes missed a protruding feature
+            overflow_geom = shapely_box(
+                float(bmin[0]), float(bmin[1]), float(bmax[0]), float(bmax[1])
+            ).difference(plate_cad_rect)
+        if not overflow_geom.is_empty:
+            draw_shapely_geometry(
+                draw,
+                overflow_geom,
+                _cad_to_plate_px,
+                fill=ACCENT_RED,
+                outline=(255, 255, 255),
+                outline_width=2,
+            )
+        # Re-stroke plate boundary on top so the overhang cut-line is unmistakable
+        draw.rectangle([p_x0, p_y0, p_x1, p_y1], outline=ACCENT_RED, width=3)
+        banner_msg = f"OFF-PLATE: {overhang_desc} (NOT CENTERED)"
+        draw.rectangle([8, 4, width - 8, 28], fill=(153, 27, 27), outline=ACCENT_RED, width=1)
+        draw.text((16, 9), banner_msg, fill=(255, 255, 255), font=font_banner)
+
     if qa_report is not None and qa_report.stability is not None:
         com_x, com_y, _ = qa_report.stability.com_cad_mm
         com_ok = qa_report.stability.com_inside_support_hull
@@ -595,8 +687,8 @@ def render_bed_footprint_panel(
 
     draw.text(
         (14, height - 22),
-        f"Plate {bx:g}×{by:g} | AMS {sx:g}×{sy:g} | Red: Cutter {cx:g}×{cy:g} | "
-        "Green: Bed Contact | + CoM",
+        f"Plate [-{shift_x:g},+{shift_x:g}]×[-{shift_y:g},+{shift_y:g}] | AMS {sx:g}×{sy:g} | "
+        f"Red: Cutter/Off-Plate | Green: Bed | + CoM",
         fill=TEXT_SECONDARY,
         font=font_sm,
     )
@@ -846,39 +938,64 @@ def render_scale_and_specs_panel(
     fit_vol = ext[0] <= bx + 1e-4 and ext[1] <= by + 1e-4 and ext[2] <= bz + 1e-4
     fit_ams = ext[0] <= sx + 1e-4 and ext[1] <= sy + 1e-4 and ext[2] <= sz + 1e-4
     vol_lbl = f"{bx:g}³" if (bx == by == bz) else f"{bx:g}×{by:g}×{bz:g}"
+    is_off_plate, overhang_desc = _describe_plate_overhang(
+        float(bmin[0]), float(bmax[0]), float(bmin[1]), float(bmax[1]), bx, by
+    )
+    half_x, half_y = bx * 0.5, by * 0.5
+    plate_center_val = (
+        f"PASS (inside [-{half_x:g},+{half_x:g}]×[-{half_y:g},+{half_y:g}])"
+        if not is_off_plate
+        else f"FAIL: {overhang_desc}"
+    )
+    plate_center_col = ACCENT_RED if is_off_plate else ACCENT_EMERALD
 
-    spec_rows = [
+    spec_rows: list[tuple[str, str, ColorRGB]] = [
         (
             "X Range (Width)",
             f"[{format_mm(float(bmin[0]), 2)}, {format_mm(float(bmax[0]), 2)}] "
             f"-> {format_mm(float(ext[0]), 2)} mm",
+            TEXT_PRIMARY,
         ),
         (
             "Y Range (Depth)",
             f"[{format_mm(float(bmin[1]), 2)}, {format_mm(float(bmax[1]), 2)}] "
             f"-> {format_mm(float(ext[1]), 2)} mm",
+            TEXT_PRIMARY,
         ),
         (
             "Z Range (Height)",
             f"[{format_mm(float(bmin[2]), 2)}, {format_mm(float(bmax[2]), 2)}] "
             f"-> {format_mm(float(ext[2]), 2)} mm",
+            TEXT_PRIMARY,
         ),
         (
             "Bed Seating (Z_min)",
             f"{format_mm(float(bmin[2]), 3)} mm "
             f"({'OK' if abs(float(bmin[2])) <= BED_FOOTPRINT_Z_MAX_MM else 'CHECK'})",
+            TEXT_PRIMARY,
         ),
-        ("Volume / Triangles", f"{vol_cm3:.2f} cm³  |  {len(mesh.faces):,} tris  |  {material}"),
+        (
+            "Volume / Triangles",
+            f"{vol_cm3:.2f} cm³  |  {len(mesh.faces):,} tris  |  {material}",
+            TEXT_PRIMARY,
+        ),
         (
             "Build Fit Check",
             f"Build {vol_lbl}: {'PASS' if fit_vol else 'FAIL'}  |  "
             f"AMS {sx:g}×{sy:g}×{sz:g}: {'PASS' if fit_ams else 'WARN'}",
+            ACCENT_RED if not fit_vol else TEXT_PRIMARY,
+        ),
+        (
+            "Plate Centering",
+            plate_center_val,
+            plate_center_col,
         ),
     ]
-    for lbl, val in spec_rows:
+    row_step = 20 if height < 340 else 23
+    for lbl, val, val_col in spec_rows:
         draw.text((20, y), f"{lbl}:", fill=TEXT_SECONDARY, font=font_row)
-        draw.text((205, y), val, fill=TEXT_PRIMARY, font=font_row)
-        y += 24
+        draw.text((205, y), val, fill=val_col, font=font_row)
+        y += row_step
 
     return img
 
@@ -897,8 +1014,15 @@ def render_footprint_map(
     status: Literal["pass", "warn", "fail"],
     is_manifold: bool,
     size_px: int = 900,
+    profile: CalibrationProfile | None = None,
 ) -> Path:
     """Render a fast (<200 ms) Pillow 2D bed-footprint, CoM stability & defect map PNG."""
+    cal = profile or default_calibration_profile()
+    bx, by, _ = cal.build_volume_mm
+    cut_x, cut_y = cal.cutter_exclusion_zone_mm
+    half_x = bx * 0.5
+    half_y = by * 0.5
+
     bg_rgba: ColorRGBA = (15, 23, 42, 255)
     img = Image.new("RGBA", (size_px, size_px), bg_rgba)
     draw = ImageDraw.Draw(img, "RGBA")
@@ -908,13 +1032,23 @@ def render_footprint_map(
     margin = 48
     plot_size = size_px - header_h - footer_h - 2 * margin
 
-    xs: list[float] = [stability.com_cad_mm[0]]
-    ys: list[float] = [stability.com_cad_mm[1]]
+    part_xs: list[float] = []
+    part_ys: list[float] = []
     for geom in (envelope_geom, footprint_geom, hull_geom):
         if not geom.is_empty:
             gx0, gy0, gx1, gy1 = geom.bounds
-            xs.extend([gx0, gx1])
-            ys.extend([gy0, gy1])
+            part_xs.extend([gx0, gx1])
+            part_ys.extend([gy0, gy1])
+
+    is_off_plate = False
+    overhang_desc = ""
+    if part_xs and part_ys:
+        is_off_plate, overhang_desc = _describe_plate_overhang(
+            min(part_xs), max(part_xs), min(part_ys), max(part_ys), bx, by
+        )
+
+    xs: list[float] = [stability.com_cad_mm[0], -half_x, half_x, *part_xs]
+    ys: list[float] = [stability.com_cad_mm[1], -half_y, half_y, *part_ys]
     for island in floating_islands:
         xs.append(island.centroid_cad_mm[0])
         ys.append(island.centroid_cad_mm[1])
@@ -924,7 +1058,7 @@ def render_footprint_map(
 
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    span = max(max_x - min_x, max_y - min_y, 10.0) * 1.25
+    span = max(max_x - min_x, max_y - min_y, 10.0) * 1.15
     cx = 0.5 * (min_x + max_x)
     cy = 0.5 * (min_y + max_y)
     scale = plot_size / span
@@ -945,6 +1079,25 @@ def render_footprint_map(
         grid_step=grid_step,
         color=(30, 41, 59, 255),
     )
+
+    # 0. Canonical centered build plate boundary [-bx/2, +bx/2] x [-by/2, +by/2] & cutter zone
+    pb_x0, pb_y1 = _to_px(-half_x, -half_y)
+    pb_x1, pb_y0 = _to_px(half_x, half_y)
+    draw.rectangle(
+        [(pb_x0, pb_y0), (pb_x1, pb_y1)],
+        fill=(22, 30, 46, 120),
+        outline=(239, 68, 68, 255) if is_off_plate else (148, 163, 184, 210),
+        width=3 if is_off_plate else 2,
+    )
+    if cut_x > 0.0 and cut_y > 0.0:
+        cz_x0, cz_y1 = _to_px(-half_x, -half_y)
+        cz_x1, cz_y0 = _to_px(-half_x + cut_x, -half_y + cut_y)
+        draw.rectangle(
+            [(cz_x0, cz_y0), (cz_x1, cz_y1)],
+            fill=(153, 27, 27, 130),
+            outline=(239, 68, 68, 230),
+            width=2,
+        )
 
     # 1. Full XY shadow outline of part
     draw_shapely_geometry(
@@ -976,6 +1129,34 @@ def render_footprint_map(
         hole_fill=(15, 23, 42, 230),
         outline_width=2,
     )
+    # 3b. Highlight any off-plate overflowing geometry in bright red
+    if is_off_plate:
+        plate_rect = shapely_box(-half_x, -half_y, half_x, half_y)
+        off_geom = envelope_geom.difference(plate_rect)
+        if not off_geom.is_empty:
+            draw_shapely_geometry(
+                draw,
+                off_geom,
+                _to_px,
+                fill=(239, 68, 68, 210),
+                outline=(255, 255, 255, 240),
+                outline_width=2,
+            )
+        draw.rectangle([(pb_x0, pb_y0), (pb_x1, pb_y1)], outline=(239, 68, 68, 255), width=3)
+        draw.rectangle(
+            [(margin, header_h + 6), (size_px - margin, header_h + 32)],
+            fill=(153, 27, 27, 235),
+            outline=(239, 68, 68, 255),
+            width=1,
+        )
+        draw.text(
+            (margin + 10, header_h + 12),
+            (
+                f"OFF-PLATE: {overhang_desc} "
+                f"(plate [-{half_x:g},+{half_x:g}]×[-{half_y:g},+{half_y:g}] mm)"
+            ),
+            fill=(255, 255, 255, 255),
+        )
 
     # 4. Thin-wall markers (magenta)
     for tx, ty, _tz in walls.thin_regions_cad_mm:

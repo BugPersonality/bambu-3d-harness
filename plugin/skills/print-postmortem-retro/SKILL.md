@@ -1,8 +1,8 @@
 ---
 name: print-postmortem-retro
 description: >-
-  P6 print postmortem and retro. Use after printing to triage photos, calipers,
-  and telemetry for v+1 or workshop updates.
+  Print postmortem and workshop retro (P6). Use after printing to triage photos,
+  calipers, and P5 telemetry into v+1 fixes or human-gated workshop updates.
 ---
 
 # P6 Physical Postmortem & Sim-to-Real Workshop Retro
@@ -24,7 +24,7 @@ Combine automated print records with physical inspection:
 | Root Cause | Action | Target |
 | :--- | :--- | :--- |
 | **Part-specific geometry bug** (wrong mating spec, missing bevel, stress corner) | Append `## [DL-NN]` (with `Supersedes:` if overriding) to `design-log.md`, verify via `uv run harness memory compile <project_id> --verify`, allocate `vNNN+1` (leaving prior version `LOCKED`), and rebuild via `cad-worker`. | `projects/<id>/iterations/vNNN+1/` |
-| **Systemic clearance bias** (repeatable tight/loose fit across holes or coupons) | Harvest `CalibrationPatchProposal` adjusting CAD per-side clearances while strictly keeping **`xy_hole_compensation_mm = 0.0`**. | `workshop/printer-calibration.json` |
+| **Systemic clearance bias** (repeatable tight/loose fit across holes or coupons) | Harvest `CalibrationPatchProposal` adjusting CAD per-side clearances in `workshop/printer-calibration.json` (keeping slicer hole compensation at zero per `dfam-bambu-p2s`). | `workshop/printer-calibration.json` |
 | **Hardware, plate, or filament pattern** (bed lift, wet CF, flush waste, overhang droop, watchdog HMS) | Harvest `AceBulletProposal` (`ADD`, `BUMP_HELPFUL`, `BUMP_HARMFUL`, or `SUPERSEDE` with `verified=YYYY-MM-DD`) targeting `[CAL-NN]`. | `workshop/printer-profile.md` |
 | **Proven reusable parametric mechanism** | Offer to graduate the generalized `build123d` builder into `library/`. | `library/` |
 
@@ -36,7 +36,7 @@ uv run harness memory retro <project_id> --json
 
 Review the emitted `RetroHarvestPacket` (ingests `ledger.jsonl`, `review.json`, `prints/pNNN/telemetry.json`, `snapshots/`, and `postmortem/*.json`):
 - `recurring_defects` & `watchdog_summary` across reviews, P5 logs, and physical postmortems.
-- `calibration_proposals` (`CalibrationPatchProposal` using a **`≥ 0.03 mm` minimum step floor**, clamped to **`[0.05, 0.50] mm`**, always keeping `xy_hole_compensation_mm = 0.0`).
+- `calibration_proposals` (`CalibrationPatchProposal` automatically step-floored and clamped by `retro_harvest.py` while keeping single-source CAD clearances in `workshop/printer-calibration.json`).
 - `ace_proposals` (`AceBulletProposal` updating counters or rules while respecting `workshop/printer-profile.md` line budget).
 
 ## 4. Human-Gated Workshop Update Protocol (One-Way Door)

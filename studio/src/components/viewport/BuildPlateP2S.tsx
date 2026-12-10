@@ -33,7 +33,14 @@ export function BuildPlateP2S({
   const halfX = sizeX / 2;
   const halfZ = sizeY / 2;
 
-  const { minorGridGeo, majorGridGeo, cutterHatchGeo, buildBoxGeo, amsBoxGeo } = useMemo(() => {
+  const {
+    minorGridGeo,
+    majorGridGeo,
+    plateBorderGeo,
+    cutterHatchGeo,
+    buildBoxGeo,
+    amsBoxGeo,
+  } = useMemo(() => {
     const minorPts: number[] = [];
     const majorPts: number[] = [];
 
@@ -51,6 +58,15 @@ export function BuildPlateP2S({
 
     const majorGeo = new THREE.BufferGeometry();
     majorGeo.setAttribute("position", new THREE.Float32BufferAttribute(majorPts, 3));
+
+    const borderPts: number[] = [
+      -halfX, 0.08, -halfZ, halfX, 0.08, -halfZ,
+      halfX, 0.08, -halfZ, halfX, 0.08, halfZ,
+      halfX, 0.08, halfZ, -halfX, 0.08, halfZ,
+      -halfX, 0.08, halfZ, -halfX, 0.08, -halfZ,
+    ];
+    const borderGeo = new THREE.BufferGeometry();
+    borderGeo.setAttribute("position", new THREE.Float32BufferAttribute(borderPts, 3));
 
     // Front-left filament cutter exclusion zone:
     // CAD front-left is X in [-128, -128 + 18], Y in [-128, -128 + 28]
@@ -92,6 +108,7 @@ export function BuildPlateP2S({
     return {
       minorGridGeo: minorGeo,
       majorGridGeo: majorGeo,
+      plateBorderGeo: borderGeo,
       cutterHatchGeo: hatchGeo,
       buildBoxGeo: fullBox,
       amsBoxGeo: safeAmsBox,
@@ -102,11 +119,12 @@ export function BuildPlateP2S({
     return () => {
       minorGridGeo.dispose();
       majorGridGeo.dispose();
+      plateBorderGeo.dispose();
       cutterHatchGeo.dispose();
       buildBoxGeo.dispose();
       amsBoxGeo.dispose();
     };
-  }, [minorGridGeo, majorGridGeo, cutterHatchGeo, buildBoxGeo, amsBoxGeo]);
+  }, [minorGridGeo, majorGridGeo, plateBorderGeo, cutterHatchGeo, buildBoxGeo, amsBoxGeo]);
 
   if (!visible) return null;
 
@@ -134,6 +152,31 @@ export function BuildPlateP2S({
       <lineSegments geometry={minorGridGeo}>
         <lineBasicMaterial color={minorColor} transparent opacity={0.4} />
       </lineSegments>
+
+      {/* High-contrast red plate boundary highlight when model exceeds centered P2S bed */}
+      {outOfBounds && (
+        <group name="p2s_out_of_bounds_border">
+          <lineSegments geometry={plateBorderGeo}>
+            <lineBasicMaterial color="#EF4444" transparent opacity={0.98} />
+          </lineSegments>
+          <mesh position={[0, 0.07, -halfZ + 1.2]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[sizeX, 2.4]} />
+            <meshBasicMaterial color="#EF4444" transparent opacity={0.55} depthWrite={false} />
+          </mesh>
+          <mesh position={[0, 0.07, halfZ - 1.2]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[sizeX, 2.4]} />
+            <meshBasicMaterial color="#EF4444" transparent opacity={0.55} depthWrite={false} />
+          </mesh>
+          <mesh position={[-halfX + 1.2, 0.07, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[2.4, sizeY - 4.8]} />
+            <meshBasicMaterial color="#EF4444" transparent opacity={0.55} depthWrite={false} />
+          </mesh>
+          <mesh position={[halfX - 1.2, 0.07, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[2.4, sizeY - 4.8]} />
+            <meshBasicMaterial color="#EF4444" transparent opacity={0.55} depthWrite={false} />
+          </mesh>
+        </group>
+      )}
 
       {/* 18 x 28 mm Front-Left Filament Cutter Exclusion Zone */}
       <mesh

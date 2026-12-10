@@ -14,12 +14,14 @@ if TYPE_CHECKING:
     from harness.topopt.postprocess import (
         PostprocessResult,
         boolean_merge_with_interfaces,
+        compute_mesh_overhang_metrics,
         extract_isosurface_mesh,
         postprocess_topopt_result,
         taubin_smooth_pinned,
     )
     from harness.topopt.preview import (
         render_bc_preview,
+        render_topopt_result_preview,
         render_topopt_setup_preview,
     )
     from harness.topopt.solver import (
@@ -35,9 +37,12 @@ if TYPE_CHECKING:
         solve_topology_optimization,
     )
     from harness.topopt.spec import (
+        AUTO_FIT_OVERSHOOT_RATIO,
         BUILD_DIRECTIONS,
         MAX_ACTIVE_VOXELS,
+        MAX_TOTAL_GRID_VOXELS,
         MIN_MEMBER_SIZE_FLOOR_MM,
+        PASSIVE_SOLID_WARN_THRESHOLD,
         BoxRegion,
         BuildDirection,
         CylinderRegion,
@@ -64,9 +69,12 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # spec (zero heavy imports)
+    "AUTO_FIT_OVERSHOOT_RATIO": ("harness.topopt.spec", "AUTO_FIT_OVERSHOOT_RATIO"),
     "BUILD_DIRECTIONS": ("harness.topopt.spec", "BUILD_DIRECTIONS"),
     "MAX_ACTIVE_VOXELS": ("harness.topopt.spec", "MAX_ACTIVE_VOXELS"),
+    "MAX_TOTAL_GRID_VOXELS": ("harness.topopt.spec", "MAX_TOTAL_GRID_VOXELS"),
     "MIN_MEMBER_SIZE_FLOOR_MM": ("harness.topopt.spec", "MIN_MEMBER_SIZE_FLOOR_MM"),
+    "PASSIVE_SOLID_WARN_THRESHOLD": ("harness.topopt.spec", "PASSIVE_SOLID_WARN_THRESHOLD"),
     "BoxRegion": ("harness.topopt.spec", "BoxRegion"),
     "BuildDirection": ("harness.topopt.spec", "BuildDirection"),
     "CylinderRegion": ("harness.topopt.spec", "CylinderRegion"),
@@ -94,6 +102,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "validate_rigid_body_constraints": ("harness.topopt.spec", "validate_rigid_body_constraints"),
     # preview (Pillow + NumPy)
     "render_bc_preview": ("harness.topopt.preview", "render_bc_preview"),
+    "render_topopt_result_preview": ("harness.topopt.preview", "render_topopt_result_preview"),
     "render_topopt_setup_preview": ("harness.topopt.preview", "render_topopt_setup_preview"),
     # solver (NumPy + SciPy + PyAMG)
     "PreindexedBSRAssembler": ("harness.topopt.solver", "PreindexedBSRAssembler"),
@@ -112,15 +121,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "harness.topopt.postprocess",
         "boolean_merge_with_interfaces",
     ),
+    "compute_mesh_overhang_metrics": (
+        "harness.topopt.postprocess",
+        "compute_mesh_overhang_metrics",
+    ),
     "extract_isosurface_mesh": ("harness.topopt.postprocess", "extract_isosurface_mesh"),
     "postprocess_topopt_result": ("harness.topopt.postprocess", "postprocess_topopt_result"),
     "taubin_smooth_pinned": ("harness.topopt.postprocess", "taubin_smooth_pinned"),
 }
 
 __all__ = [
+    "AUTO_FIT_OVERSHOOT_RATIO",
     "BUILD_DIRECTIONS",
     "MAX_ACTIVE_VOXELS",
+    "MAX_TOTAL_GRID_VOXELS",
     "MIN_MEMBER_SIZE_FLOOR_MM",
+    "PASSIVE_SOLID_WARN_THRESHOLD",
     "BoxRegion",
     "BuildDirection",
     "CylinderRegion",
@@ -143,6 +159,7 @@ __all__ = [
     "build_cone_filter",
     "build_rigid_body_modes",
     "check_topopt_dependencies",
+    "compute_mesh_overhang_metrics",
     "compute_voxel_grid",
     "estimate_solve_time_s",
     "expand_load_cases_with_perturbations",
@@ -155,6 +172,7 @@ __all__ = [
     "orthotropic_constitutive_matrix",
     "postprocess_topopt_result",
     "render_bc_preview",
+    "render_topopt_result_preview",
     "render_topopt_setup_preview",
     "solve_topology_optimization",
     "symmetry_voxel_divisor",

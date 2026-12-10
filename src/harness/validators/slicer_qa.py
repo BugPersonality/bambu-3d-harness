@@ -12,16 +12,24 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from harness.config import (
     AMS_FLUSH_WARN_RATIO,
+    BUILD_VOLUME_MM,
+    DEFAULT_PLATE_TYPE,
+    EXTRUDER_CLEARANCE_DIST_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_RADIUS_MM,
     IterationFiles,
     get_bambu_studio_cli_path,
     get_p2s_template_path,
@@ -34,10 +42,14 @@ from harness.contracts import (
     SlicerQAReport,
     SlicerWarning,
     has_incompatible_monolithic_materials,
+    normalize_material_id,
 )
 from harness.io_atomic import sha256_file as compute_file_sha256
 from harness.mesh.threemf import (
     MAX_XML_BYTES as _MAX_XML_BYTES,
+)
+from harness.mesh.threemf import (
+    THREEMF_CORE_NS as _THREEMF_CORE_NS,
 )
 from harness.mesh.threemf import (
     inject_model_into_template,
@@ -58,22 +70,37 @@ _LAYER_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _GCODE_WEIGHT_RE = re.compile(
-    r"^\s*;\s*total\s+filament\s+weight\s*\[g\]\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)",
+    r"^\s*;\s*total\s+filament\s+weight\s*\[g\]\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:\s*,\s*[0-9]+(?:\.[0-9]+)?)*)",
     re.IGNORECASE,
 )
 _GCODE_FLUSH_RE = re.compile(
-    r"^\s*;\s*(?:total\s+|filament\s+)?flush\s+weight\s*\[g\]\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)",
+    r"^\s*;\s*(?:total\s+|filament\s+)?flush\s+weight\s*\[g\]\s*[:=]\s*"
+    r"([0-9]+(?:\.[0-9]+)?(?:\s*,\s*[0-9]+(?:\.[0-9]+)?)*)",
     re.IGNORECASE,
 )
 _GCODE_TIME_RE = re.compile(
-    r"^\s*;\s*estimated\s+printing\s+time\b.*?[:=]\s*(.+)$",
+    r"^\s*;.*?(?:total\s+estimated\s+time|estimated\s+printing\s+time)\b[^:=]*[:=]\s*([^;]+)$",
     re.IGNORECASE,
 )
 _GCODE_VERSION_RE = re.compile(
-    r"^\s*;\s*generated\s+by\s+BambuStudio\s+([0-9A-Za-z._-]+)",
+    r"^\s*;\s*(?:generated\s+by\s+)?BambuStudio\s+([0-9A-Za-z._-]+)",
     re.IGNORECASE,
 )
 _M620_TOOLCHANGE_RE = re.compile(r"\bM620\s+S(\d+)A\b", re.IGNORECASE)
+_M82_RE = re.compile(r"^M82\b", re.IGNORECASE)
+_M83_RE = re.compile(r"^M83\b", re.IGNORECASE)
+_G92_RE = re.compile(r"^G92\b", re.IGNORECASE)
+_G_MOVE_RE = re.compile(r"^G0?[0123]\b", re.IGNORECASE)
+_VG_MOVE_RE = re.compile(r"^;\s*VG0?[01]\b", re.IGNORECASE)
+_E_PARAM_RE = re.compile(r"(?:^|\s)E([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
+_FLUSH_START_RE = re.compile(r"^;\s*FLUSH_START\b", re.IGNORECASE)
+_FLUSH_END_RE = re.compile(r"^;\s*FLUSH_END\b", re.IGNORECASE)
+_VFLUSH_START_RE = re.compile(r"^;\s*VFLUSH_START\b", re.IGNORECASE)
+_VFLUSH_END_RE = re.compile(r"^;\s*VFLUSH_END\b", re.IGNORECASE)
+_FEATURE_RE = re.compile(r"^;\s*FEATURE\s*:\s*(.+)$", re.IGNORECASE)
+_PRINTABLE_AREA_PT_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*[xX]\s*([+-]?\d+(?:\.\d+)?)\s*$")
+_XMLNS_DECL_RE = re.compile(rb'xmlns(?::([A-Za-z0-9_.-]+))?\s*=\s*"([^"]+)"')
 
 _FLOATING_KEYWORDS = (
     "floating",
@@ -100,6 +127,63 @@ _HARD_FAIL_KEYWORDS = (
 _MAX_GCODE_BYTES = 256 * 1024 * 1024  # 256 MiB streaming cap for sliced plate G-code
 _MAX_GCODE_LINE_CHARS = 1024 * 1024  # 1 MiB cap per single G-code line
 
+_FILAMENT_DIAMETER_MM = 1.75
+_FILAMENT_AREA_MM2 = math.pi * (_FILAMENT_DIAMETER_MM / 2.0) ** 2
+_DEFAULT_DENSITY_PLA_G_CM3 = 1.24
+_DEFAULT_DENSITY_PETG_CF_G_CM3 = 1.27
+
+_P2S_MACHINE_PROFILE = "Bambu Lab P2S 0.4 nozzle.json"
+_P2S_PROCESS_PROFILE = "0.20mm Standard @BBL P2S.json"
+_P2S_FILAMENT_PLA_PROFILE = "Bambu PLA Basic @BBL P2S.json"
+_P2S_FILAMENT_PETG_CF_PROFILE = "Bambu PETG-CF @BBL P2S 0.4 nozzle.json"
+_P2S_FILAMENT_PETG_PROFILE = "Bambu PETG Basic @BBL P2S 0.4 nozzle.json"
+_P2S_FILAMENT_TPU_PROFILE = "Bambu TPU 95A HF @BBL P2S.json"
+_P2S_FILAMENT_PLA_CF_PROFILE = "Bambu PLA-CF @BBL P2S 0.4 nozzle.json"
+_DEFAULT_AMS_SLOTS: tuple[tuple[str, str], ...] = (
+    ("PLA", "#F4D03F"),
+    ("PLA", "#F8F9FA"),
+    ("PLA", "#DC2626"),
+    ("PETG-CF", "#1F2937"),
+)
+_IDENTITY_3MF_TRANSFORM: tuple[float, ...] = (
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+    1.0,
+    0.0,
+    0.0,
+    0.0,
+)
+_STD_3MF_NAMESPACES: dict[str, str] = {
+    "": _THREEMF_CORE_NS,
+    "m": "http://schemas.microsoft.com/3dmanufacturing/material/2015/02",
+    "p": "http://schemas.microsoft.com/3dmanufacturing/production/2015/06",
+    "b": "http://schemas.microsoft.com/3dmanufacturing/beamlattice/2017/02",
+    "s": "http://schemas.microsoft.com/3dmanufacturing/slice/2015/07",
+    "t": "http://schemas.microsoft.com/3dmanufacturing/trianglesets/2021/07",
+    "sc": "http://schemas.microsoft.com/3dmanufacturing/securecontent/2019/04",
+}
+_PROFILE_META_KEYS = frozenset({"name", "type", "from", "inherits", "include", "instantiation"})
+
+
+@dataclass
+class _GcodeParseResult:
+    """Detailed G-code stream parse result including flush and prime-tower extrusion."""
+
+    version: str | None = None
+    layer_count: int = 0
+    time_s: int = 0
+    weight_g: float = 0.0
+    flush_g: float = 0.0
+    toolchanges: list[str] = field(default_factory=list)
+    flush_mm_by_slot: dict[int, float] = field(default_factory=dict)
+    prime_tower_mm_by_slot: dict[int, float] = field(default_factory=dict)
+
 
 def _extract_first_scalar(val: Any) -> Any:
     """Unwrap single-element JSON config arrays used by Bambu Studio settings."""
@@ -108,7 +192,38 @@ def _extract_first_scalar(val: Any) -> Any:
     return val
 
 
-def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
+def _parse_printable_area_dims(raw_area: Any) -> tuple[float, float] | None:
+    """Parse Bambu ``printable_area`` (e.g. ``['0x0', '256x0', '256x256', '0x256']``) -> (W, D)."""
+    if not isinstance(raw_area, list) or len(raw_area) < 3:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    for item in raw_area:
+        if not isinstance(item, str):
+            return None
+        match = _PRINTABLE_AREA_PT_RE.match(item)
+        if not match:
+            return None
+        x_val = float(match.group(1))
+        y_val = float(match.group(2))
+        if not (math.isfinite(x_val) and math.isfinite(y_val)):
+            return None
+        xs.append(x_val)
+        ys.append(y_val)
+    return (max(xs) - min(xs), max(ys) - min(ys))
+
+
+def _is_textured_pei_bed_name(bed_name: str) -> bool:
+    """Return True if a Bambu Studio ``curr_bed_type`` token refers to Textured PEI."""
+    low = bed_name.strip().lower()
+    return "textured" in low and ("pei" in low or low == "textured_plate")
+
+
+def _parse_project_settings_warnings(
+    raw_bytes: bytes,
+    *,
+    profile: CalibrationProfile | None = None,
+) -> list[SlicerWarning]:
     """Inspect optional ``Metadata/project_settings.config`` for P2S calibration traps."""
     if len(raw_bytes) > _MAX_XML_BYTES:
         raise ValueError(
@@ -199,6 +314,60 @@ def _parse_project_settings_warnings(raw_bytes: bytes) -> list[SlicerWarning]:
             )
         )
 
+    expected_bx, expected_by, _expected_bz = (
+        profile.build_volume_mm if profile is not None else BUILD_VOLUME_MM
+    )
+    if cfg.get("printable_area"):
+        dims = _parse_printable_area_dims(cfg["printable_area"])
+        if dims is None:
+            found.append(
+                SlicerWarning(
+                    code="PRINTABLE_AREA_MISMATCH",
+                    message=(
+                        f"Slicer printable_area ({cfg['printable_area']!r}) is malformed; "
+                        f"expected {expected_bx:g}x{expected_by:g} mm P2S build plate."
+                    ),
+                    severity=Severity.FAIL,
+                    is_hard_fail=True,
+                )
+            )
+        else:
+            pa_w, pa_d = dims
+            if abs(pa_w - expected_bx) > 1.0 or abs(pa_d - expected_by) > 1.0:
+                found.append(
+                    SlicerWarning(
+                        code="PRINTABLE_AREA_MISMATCH",
+                        message=(
+                            f"Slicer printable_area is {pa_w:g}x{pa_d:g} mm, which does not match "
+                            f"calibrated build volume {expected_bx:g}x{expected_by:g} mm "
+                            "(possible generic slicer fallback profile)."
+                        ),
+                        severity=Severity.FAIL,
+                        is_hard_fail=True,
+                    )
+                )
+
+    expected_plate = (profile.plate_type if profile is not None else DEFAULT_PLATE_TYPE).lower()
+    raw_bed = _extract_first_scalar(cfg.get("curr_bed_type"))
+    if (
+        isinstance(raw_bed, str)
+        and raw_bed.strip()
+        and "textured" in expected_plate
+        and "pei" in expected_plate
+        and not _is_textured_pei_bed_name(raw_bed)
+    ):
+        found.append(
+            SlicerWarning(
+                code="BED_TYPE_MISMATCH",
+                message=(
+                    f"Slicer curr_bed_type is {raw_bed!r} instead of 'Textured PEI Plate' "
+                    "(verify plate preset matches the physical P2S Textured PEI sheet)."
+                ),
+                severity=Severity.WARN,
+                is_hard_fail=False,
+            )
+        )
+
     return found
 
 
@@ -282,6 +451,22 @@ def _parse_bool_flag(raw: str | None) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_wipe_tower_object(obj_id: int, name: str | None) -> bool:
+    """Return True if a ``plate_1.json`` ``bbox_objects`` entry is Bambu's prime/wipe tower."""
+    if obj_id == 1000:
+        return True
+    if name is None:
+        return False
+    norm = "_".join(name.strip().lower().replace("-", "_").split())
+    return norm in {"wipe_tower", "prime_tower"}
+
+
+def _normalize_plate_object_name(name: str | None) -> str:
+    if not name:
+        return ""
+    return " ".join(name.strip().lower().split())
+
+
 def _parse_plate_json_bboxes(
     raw_bytes: bytes,
 ) -> dict[int, tuple[tuple[float, float, float, float] | None, float | None, str | None]]:
@@ -314,6 +499,11 @@ def _parse_plate_json_bboxes(
         if obj_id < 0:
             continue
 
+        raw_name = entry.get("name")
+        name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None
+        if _is_wipe_tower_object(obj_id, name):
+            continue
+
         bbox_tuple: tuple[float, float, float, float] | None = None
         raw_bbox = entry.get("bbox")
         if isinstance(raw_bbox, list) and len(raw_bbox) == 4:
@@ -339,8 +529,6 @@ def _parse_plate_json_bboxes(
         ):
             area_mm2 = round(float(raw_area), 3)
 
-        raw_name = entry.get("name")
-        name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else None
         result[obj_id] = (bbox_tuple, area_mm2, name)
 
     return result
@@ -352,16 +540,59 @@ def _merge_plate_objects(
         int, tuple[tuple[float, float, float, float] | None, float | None, str | None]
     ],
 ) -> list[PlateObjectInfo]:
-    """Join ``Metadata/slice_info.config`` objects with ``Metadata/plate_1.json`` bounding boxes."""
-    if not xml_objects and not bbox_map:
+    """Join ``Metadata/slice_info.config`` objects with ``Metadata/plate_1.json`` bounding boxes.
+
+    Matches by ``identify_id`` first, then falls back by normalized object ``name`` for
+    Bambu Studio 02.09+ archives where ``plate_1.json`` IDs differ from ``slice_info.config``
+    ``identify_id`` values, while filtering out ``wipe_tower`` / ``id == 1000``.
+    """
+    filtered_bbox_map = {
+        oid: val for oid, val in bbox_map.items() if not _is_wipe_tower_object(oid, val[2])
+    }
+    if not xml_objects and not filtered_bbox_map:
         return []
+
+    if not xml_objects:
+        return [
+            PlateObjectInfo(
+                identify_id=obj_id,
+                name=json_name or f"Object {obj_id}",
+                bbox_mm=bbox_mm,
+                area_mm2=area_mm2,
+                skipped=False,
+            )
+            for obj_id, (bbox_mm, area_mm2, json_name) in sorted(filtered_bbox_map.items())
+        ]
+
+    # Pass 1: exact identify_id match
+    matched_by_idx: dict[int, int] = {}
+    used_json_ids: set[int] = set()
+    for idx, obj in enumerate(xml_objects):
+        if obj.identify_id in filtered_bbox_map:
+            matched_by_idx[idx] = obj.identify_id
+            used_json_ids.add(obj.identify_id)
+
+    # Pass 2: normalized name fallback for remaining unmatched XML objects
+    by_norm_name: dict[str, deque[int]] = {}
+    for json_id in sorted(filtered_bbox_map):
+        if json_id in used_json_ids:
+            continue
+        norm_json_name = _normalize_plate_object_name(filtered_bbox_map[json_id][2])
+        if norm_json_name:
+            by_norm_name.setdefault(norm_json_name, deque()).append(json_id)
+
     merged: list[PlateObjectInfo] = []
-    seen_ids: set[int] = set()
-    for obj in xml_objects:
-        seen_ids.add(obj.identify_id)
-        extra = bbox_map.get(obj.identify_id)
-        if extra is not None:
-            bbox_mm, area_mm2, json_name = extra
+    for idx, obj in enumerate(xml_objects):
+        matched_id: int | None = matched_by_idx.get(idx)
+        if matched_id is None:
+            norm_xml_name = _normalize_plate_object_name(obj.name)
+            queue = by_norm_name.get(norm_xml_name)
+            if queue:
+                matched_id = queue.popleft()
+                used_json_ids.add(matched_id)
+
+        if matched_id is not None:
+            bbox_mm, area_mm2, json_name = filtered_bbox_map[matched_id]
             merged.append(
                 obj.model_copy(
                     update={
@@ -374,20 +605,6 @@ def _merge_plate_objects(
         else:
             merged.append(obj)
 
-    if not xml_objects:
-        for obj_id in sorted(bbox_map):
-            if obj_id in seen_ids:
-                continue
-            bbox_mm, area_mm2, json_name = bbox_map[obj_id]
-            merged.append(
-                PlateObjectInfo(
-                    identify_id=obj_id,
-                    name=json_name or f"Object {obj_id}",
-                    bbox_mm=bbox_mm,
-                    area_mm2=area_mm2,
-                    skipped=False,
-                )
-            )
     return merged
 
 
@@ -642,17 +859,32 @@ def _iter_bounded_gcode_lines(
             yield line
 
 
-def _parse_gcode_lines(
+def _sum_csv_floats(raw: str) -> float | None:
+    """Parse and sum comma-separated finite float values (e.g. ``'33.14,26.71'``)."""
+    values: list[float] = []
+    for tok in raw.split(","):
+        cleaned = tok.strip()
+        if not cleaned:
+            continue
+        val = float(cleaned)
+        if not math.isfinite(val):
+            return None
+        values.append(val)
+    return round(sum(values), 4) if values else None
+
+
+def _parse_gcode_lines_detailed(
     lines: io.TextIOBase | list[str],
-) -> tuple[str | None, int, int, float, float, list[str]]:
-    """Stream-extract version, layer count, fallback time/weights, and ``M620`` toolchanges."""
-    version: str | None = None
-    layer_count = 0
-    time_s = 0
-    weight_g = 0.0
-    flush_g = 0.0
-    toolchanges: list[str] = []
+) -> _GcodeParseResult:
+    """Stream-extract version, layers, weights, real ``M620`` swaps, and flush/prime extrusion."""
+    res = _GcodeParseResult()
     bytes_seen = 0
+    active_slot: int | None = None
+    in_flush = False
+    in_vflush = False
+    in_prime_tower = False
+    relative_e = False
+    cur_e = 0.0
 
     for line in _iter_bounded_gcode_lines(lines):
         bytes_seen += len(line)
@@ -662,42 +894,117 @@ def _parse_gcode_lines(
         if not stripped:
             continue
         if stripped.startswith(";"):
-            if version is None:
+            if res.version is None:
                 m_ver = _GCODE_VERSION_RE.match(stripped)
                 if m_ver:
-                    version = m_ver.group(1)
-            if layer_count == 0:
+                    res.version = m_ver.group(1)
+            if res.layer_count == 0:
                 m_lay = _LAYER_COUNT_RE.match(stripped)
                 if m_lay:
-                    layer_count = int(m_lay.group(1))
+                    res.layer_count = int(m_lay.group(1))
             m_wt = _GCODE_WEIGHT_RE.match(stripped)
             if m_wt:
-                parsed_wt = float(m_wt.group(1))
-                if math.isfinite(parsed_wt):
-                    weight_g = parsed_wt
+                summed_wt = _sum_csv_floats(m_wt.group(1))
+                if summed_wt is not None:
+                    res.weight_g = summed_wt
             m_fl = _GCODE_FLUSH_RE.match(stripped)
             if m_fl:
-                parsed_fl = float(m_fl.group(1))
-                if math.isfinite(parsed_fl):
-                    flush_g = parsed_fl
-            if time_s == 0:
+                summed_fl = _sum_csv_floats(m_fl.group(1))
+                if summed_fl is not None:
+                    res.flush_g = summed_fl
+            if res.time_s == 0:
                 m_tm = _GCODE_TIME_RE.match(stripped)
                 if m_tm:
-                    time_s = _parse_duration_text(m_tm.group(1))
+                    res.time_s = _parse_duration_text(m_tm.group(1))
+
+            if _FLUSH_START_RE.match(stripped):
+                in_flush = True
+            elif _FLUSH_END_RE.match(stripped):
+                in_flush = False
+            elif _VFLUSH_START_RE.match(stripped):
+                in_vflush = True
+            elif _VFLUSH_END_RE.match(stripped):
+                in_vflush = False
+            elif m_feat := _FEATURE_RE.match(stripped):
+                in_prime_tower = m_feat.group(1).strip().lower() == "prime tower"
+            elif in_vflush and _VG_MOVE_RE.match(stripped):
+                m_ve = _E_PARAM_RE.search(stripped)
+                if m_ve:
+                    v_val = float(m_ve.group(1))
+                    if math.isfinite(v_val) and v_val > 0.0:
+                        slot_1b = (active_slot + 1) if active_slot is not None else 1
+                        res.flush_mm_by_slot[slot_1b] = (
+                            res.flush_mm_by_slot.get(slot_1b, 0.0) + v_val
+                        )
             continue
 
         # Strip inline comment before inspecting G-code command
         code_part = stripped.split(";", 1)[0].strip()
         if not code_part:
             continue
+
         m_tc = _M620_TOOLCHANGE_RE.search(code_part)
         if m_tc:
             slot_idx = int(m_tc.group(1))
             # Exclude 255 (unload-to-idle command, not an AMS material swap)
             if slot_idx != 255:
-                toolchanges.append(f"M620 S{slot_idx}A")
+                if active_slot is not None and slot_idx != active_slot:
+                    res.toolchanges.append(f"M620 S{slot_idx}A")
+                active_slot = slot_idx
+            continue
 
-    return (version, layer_count, time_s, weight_g, flush_g, toolchanges)
+        if _M83_RE.match(code_part):
+            relative_e = True
+            continue
+        if _M82_RE.match(code_part):
+            relative_e = False
+            continue
+        if _G92_RE.match(code_part):
+            m_e = _E_PARAM_RE.search(code_part)
+            if m_e:
+                e_val = float(m_e.group(1))
+                if math.isfinite(e_val):
+                    cur_e = e_val
+            continue
+
+        if _G_MOVE_RE.match(code_part):
+            m_e = _E_PARAM_RE.search(code_part)
+            if m_e:
+                e_val = float(m_e.group(1))
+                if math.isfinite(e_val):
+                    if relative_e:
+                        delta_e = e_val
+                        cur_e += e_val
+                    else:
+                        delta_e = e_val - cur_e
+                        cur_e = e_val
+                    if delta_e > 0.0:
+                        slot_1b = (active_slot + 1) if active_slot is not None else 1
+                        if in_flush:
+                            res.flush_mm_by_slot[slot_1b] = (
+                                res.flush_mm_by_slot.get(slot_1b, 0.0) + delta_e
+                            )
+                        elif in_prime_tower:
+                            res.prime_tower_mm_by_slot[slot_1b] = (
+                                res.prime_tower_mm_by_slot.get(slot_1b, 0.0) + delta_e
+                            )
+
+    return res
+
+
+def _parse_gcode_lines(
+    lines: io.TextIOBase | list[str],
+) -> tuple[str | None, int, int, float, float, list[str]]:
+    """Stream-extract version, layer count, fallback time/weights, and ``M620`` toolchanges."""
+    parsed = _parse_gcode_lines_detailed(lines)
+    return (
+        parsed.version,
+        parsed.layer_count,
+        parsed.time_s,
+        parsed.weight_g,
+        parsed.flush_g,
+        parsed.toolchanges,
+    )
 
 
 def _parse_gcode_metadata(
@@ -705,6 +1012,28 @@ def _parse_gcode_metadata(
 ) -> tuple[str | None, int, int, float, float, list[str]]:
     """Extract version, layer count, fallback time/weights, and ``M620`` toolchanges."""
     return _parse_gcode_lines(gcode_text.splitlines())
+
+
+def _grams_per_mm_for_slot(
+    slot_1b: int,
+    filament_by_slot: dict[int, FilamentUsage],
+) -> float:
+    """Derive filament linear mass (g/mm) from ``slice_info.config`` or nominal density."""
+    fil = filament_by_slot.get(slot_1b)
+    if fil is not None and fil.used_g > 0.0 and fil.used_m > 0.0:
+        ratio = fil.used_g / (fil.used_m * 1000.0)
+        if math.isfinite(ratio) and ratio > 0.0:
+            return ratio
+
+    mat_str = fil.material if fil is not None else ""
+    if not mat_str and filament_by_slot:
+        mat_str = next(iter(filament_by_slot.values())).material
+    density = (
+        _DEFAULT_DENSITY_PETG_CF_G_CM3
+        if "petg" in mat_str.strip().lower()
+        else _DEFAULT_DENSITY_PLA_G_CM3
+    )
+    return (_FILAMENT_AREA_MM2 * density) / 1000.0
 
 
 def parse_sliced_3mf(
@@ -801,7 +1130,7 @@ def parse_sliced_3mf(
 
             if project_settings_name is not None:
                 ps_bytes = _read_zip_member_bounded(zf, project_settings_name, _MAX_XML_BYTES)
-                warnings.extend(_parse_project_settings_warnings(ps_bytes))
+                warnings.extend(_parse_project_settings_warnings(ps_bytes, profile=profile))
 
             used_materials = [
                 f.material
@@ -829,6 +1158,8 @@ def parse_sliced_3mf(
             gcode_weight_g = 0.0
             gcode_flush_g = 0.0
             toolchanges: list[str] = []
+            flush_mm_by_slot: dict[int, float] = {}
+            prime_tower_mm_by_slot: dict[int, float] = {}
 
             for gcode_name in gcode_names:
                 g_info = zf.getinfo(gcode_name)
@@ -838,16 +1169,18 @@ def parse_sliced_3mf(
                     )
                 with zf.open(gcode_name, "r") as raw_stream:
                     text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")
-                    g_ver, g_layers, g_time, g_weight, g_flush, g_tcs = _parse_gcode_lines(
-                        text_stream
-                    )
-                if slicer_version is None and g_ver is not None:
-                    slicer_version = g_ver
-                layer_count += g_layers
-                gcode_time_s += g_time
-                gcode_weight_g += g_weight
-                gcode_flush_g += g_flush
-                toolchanges.extend(g_tcs)
+                    parsed_gc = _parse_gcode_lines_detailed(text_stream)
+                if slicer_version is None and parsed_gc.version is not None:
+                    slicer_version = parsed_gc.version
+                layer_count += parsed_gc.layer_count
+                gcode_time_s += parsed_gc.time_s
+                gcode_weight_g += parsed_gc.weight_g
+                gcode_flush_g += parsed_gc.flush_g
+                toolchanges.extend(parsed_gc.toolchanges)
+                for slot_k, mm_v in parsed_gc.flush_mm_by_slot.items():
+                    flush_mm_by_slot[slot_k] = flush_mm_by_slot.get(slot_k, 0.0) + mm_v
+                for slot_k, mm_v in parsed_gc.prime_tower_mm_by_slot.items():
+                    prime_tower_mm_by_slot[slot_k] = prime_tower_mm_by_slot.get(slot_k, 0.0) + mm_v
     except (
         ET.ParseError,
         zipfile.BadZipFile,
@@ -871,7 +1204,29 @@ def parse_sliced_3mf(
 
     sum_used_g = sum(f.used_g for f in filaments)
     sum_flush_g = sum(f.flush_g for f in filaments)
-    total_flush_g = round(sum_flush_g if sum_flush_g > 0.0 else gcode_flush_g, 4)
+
+    filament_by_slot = {f.slot: f for f in filaments}
+    gcode_waste_g_by_slot: dict[int, float] = {}
+    for slot_k in set(flush_mm_by_slot) | set(prime_tower_mm_by_slot):
+        waste_mm = flush_mm_by_slot.get(slot_k, 0.0) + prime_tower_mm_by_slot.get(slot_k, 0.0)
+        if waste_mm > 0.0:
+            gcode_waste_g_by_slot[slot_k] = waste_mm * _grams_per_mm_for_slot(
+                slot_k, filament_by_slot
+            )
+    gcode_integrated_waste_g = sum(gcode_waste_g_by_slot.values())
+
+    if sum_flush_g > 0.0:
+        total_flush_g = round(sum_flush_g, 4)
+    elif gcode_flush_g > 0.0:
+        total_flush_g = round(gcode_flush_g, 4)
+    elif gcode_integrated_waste_g > 0.0:
+        total_flush_g = round(gcode_integrated_waste_g, 4)
+        filaments = [
+            f.model_copy(update={"flush_g": round(gcode_waste_g_by_slot.get(f.slot, 0.0), 4)})
+            for f in filaments
+        ]
+    else:
+        total_flush_g = 0.0
 
     if weight_meta_g > 0.0:
         total_weight_g = round(weight_meta_g, 4)
@@ -879,6 +1234,31 @@ def parse_sliced_3mf(
         total_weight_g = round(sum_used_g + (sum_flush_g if sum_flush_g > 0.0 else 0.0), 4)
     else:
         total_weight_g = round(gcode_weight_g, 4)
+
+    if layer_count <= 0:
+        warnings.append(
+            SlicerWarning(
+                code="SLICE_ZERO_LAYERS",
+                message=(
+                    "Sliced archive reports 0 layers; verify model geometry sits inside the "
+                    "P2S build volume and slicer settings loaded properly."
+                ),
+                severity=Severity.FAIL,
+                is_hard_fail=True,
+            )
+        )
+    if total_weight_g <= 0.0:
+        warnings.append(
+            SlicerWarning(
+                code="SLICE_ZERO_WEIGHT",
+                message=(
+                    "Sliced archive reports 0.0 g total filament weight (likely missing filament "
+                    "density from an unresolved profile fallback)."
+                ),
+                severity=Severity.FAIL,
+                is_hard_fail=True,
+            )
+        )
 
     flush_warn_ratio = (
         profile.ams_flush_warn_ratio if profile is not None else AMS_FLUSH_WARN_RATIO
@@ -949,6 +1329,722 @@ def parse_sliced_3mf(
     )
 
 
+# ---------------------------------------------------------------------------
+# Pure-stdlib 3MF bounds inspection & centered CAD -> Bambu plate translation
+# ---------------------------------------------------------------------------
+def _parse_3mf_transform(raw: str | None) -> tuple[float, ...]:
+    """Parse a 12-float 3MF row-vector affine matrix, defaulting to identity."""
+    if not raw or not raw.strip():
+        return _IDENTITY_3MF_TRANSFORM
+    parts = raw.strip().split()
+    if len(parts) != 12:
+        return _IDENTITY_3MF_TRANSFORM
+    try:
+        vals = tuple(float(tok) for tok in parts)
+    except ValueError:
+        return _IDENTITY_3MF_TRANSFORM
+    if not all(math.isfinite(v) for v in vals):
+        return _IDENTITY_3MF_TRANSFORM
+    return vals
+
+
+def _compose_3mf_transforms(a: tuple[float, ...], b: tuple[float, ...]) -> tuple[float, ...]:
+    """Compose two 4x3 row-vector 3MF affine matrices (apply ``a`` first, then ``b``)."""
+    out = [0.0] * 12
+    for r in range(3):
+        ra = r * 3
+        for c in range(3):
+            out[ra + c] = a[ra] * b[c] + a[ra + 1] * b[3 + c] + a[ra + 2] * b[6 + c]
+    for c in range(3):
+        out[9 + c] = a[9] * b[c] + a[10] * b[3 + c] + a[11] * b[6 + c] + b[9 + c]
+    return tuple(out)
+
+
+def _format_3mf_transform(matrix: tuple[float, ...]) -> str:
+    """Format a 12-float 3MF transform string without trailing zeros or ``-0``."""
+    tokens: list[str] = []
+    for val in matrix:
+        cleaned = 0.0 if abs(val) < 1e-12 else val
+        tok = f"{cleaned:.6f}".rstrip("0").rstrip(".")
+        tokens.append(tok or "0")
+    return " ".join(tokens)
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _get_attr_local(el: ET.Element, local_name: str) -> str | None:
+    if local_name in el.attrib:
+        return el.attrib[local_name]
+    suffix = f"}}{local_name}"
+    for key, val in el.attrib.items():
+        if key.endswith(suffix):
+            return val
+    return None
+
+
+def _inspect_3mf_xy_bounds(
+    threemf_path: Path,
+) -> tuple[float, float, float, float] | None:
+    """Compute world XY bounds ``(min_x, max_x, min_y, max_y)`` of a ``.3mf`` using pure stdlib."""
+    if not threemf_path.is_file() or not zipfile.is_zipfile(threemf_path):
+        return None
+    with zipfile.ZipFile(threemf_path, "r") as zf:
+        member_map: dict[str, str] = {}
+        for name in zf.namelist():
+            if not _is_safe_zip_member(name):
+                raise ValueError(f"Unsafe ZIP entry path in 3MF archive: {name!r}")
+            member_map[name.lower().lstrip("/")] = name
+
+        root_key = "3d/3dmodel.model"
+        if root_key not in member_map:
+            return None
+
+        parsed_roots: dict[str, ET.Element] = {}
+        objects_by_file: dict[str, dict[str, ET.Element]] = {}
+        local_bbox_cache: dict[
+            tuple[str, str], tuple[float, float, float, float, float, float] | None
+        ] = {}
+
+        def _load_model(norm_key: str) -> tuple[ET.Element, dict[str, ET.Element]] | None:
+            if norm_key in parsed_roots:
+                return parsed_roots[norm_key], objects_by_file[norm_key]
+            actual_name = member_map.get(norm_key)
+            if actual_name is None:
+                return None
+            raw_xml = _read_zip_member_bounded(zf, actual_name, _MAX_XML_BYTES)
+            root_el = _safe_xml_fromstring(raw_xml)
+            obj_map: dict[str, ET.Element] = {}
+            for child in root_el:
+                if _local_tag(child.tag) == "resources":
+                    for res_el in child:
+                        if _local_tag(res_el.tag) == "object" and "id" in res_el.attrib:
+                            obj_map[res_el.attrib["id"]] = res_el
+            parsed_roots[norm_key] = root_el
+            objects_by_file[norm_key] = obj_map
+            return root_el, obj_map
+
+        root_loaded = _load_model(root_key)
+        if root_loaded is None:
+            return None
+        root_el, root_objs = root_loaded
+
+        min_x = math.inf
+        max_x = -math.inf
+        min_y = math.inf
+        max_y = -math.inf
+
+        def _update_xy(x_val: float, y_val: float) -> None:
+            nonlocal min_x, max_x, min_y, max_y
+            if x_val < min_x:
+                min_x = x_val
+            if x_val > max_x:
+                max_x = x_val
+            if y_val < min_y:
+                min_y = y_val
+            if y_val > max_y:
+                max_y = y_val
+
+        def _local_mesh_bbox(
+            file_key: str, obj_id: str, mesh_el: ET.Element
+        ) -> tuple[float, float, float, float, float, float] | None:
+            cache_key = (file_key, obj_id)
+            if cache_key in local_bbox_cache:
+                return local_bbox_cache[cache_key]
+            lx0 = ly0 = lz0 = math.inf
+            lx1 = ly1 = lz1 = -math.inf
+            found_any = False
+            for child in mesh_el:
+                if _local_tag(child.tag) != "vertices":
+                    continue
+                for v_el in child:
+                    if _local_tag(v_el.tag) != "vertex":
+                        continue
+                    try:
+                        vx = float(v_el.attrib["x"])
+                        vy = float(v_el.attrib["y"])
+                        vz = float(v_el.attrib["z"])
+                    except (KeyError, ValueError):
+                        continue
+                    if not (math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)):
+                        continue
+                    found_any = True
+                    if vx < lx0:
+                        lx0 = vx
+                    if vx > lx1:
+                        lx1 = vx
+                    if vy < ly0:
+                        ly0 = vy
+                    if vy > ly1:
+                        ly1 = vy
+                    if vz < lz0:
+                        lz0 = vz
+                    if vz > lz1:
+                        lz1 = vz
+            result = (lx0, lx1, ly0, ly1, lz0, lz1) if found_any else None
+            local_bbox_cache[cache_key] = result
+            return result
+
+        def _visit_object(
+            file_key: str,
+            obj_id: str,
+            matrix: tuple[float, ...],
+            visiting: frozenset[tuple[str, str]],
+            depth: int = 0,
+        ) -> None:
+            if depth > 16 or (file_key, obj_id) in visiting:
+                return
+            loaded = _load_model(file_key)
+            if loaded is None:
+                return
+            _, obj_map = loaded
+            obj_el = obj_map.get(obj_id)
+            if obj_el is None:
+                return
+            next_visiting = visiting | {(file_key, obj_id)}
+            is_axis_aligned = (
+                abs(matrix[1]) < 1e-12
+                and abs(matrix[2]) < 1e-12
+                and abs(matrix[3]) < 1e-12
+                and abs(matrix[5]) < 1e-12
+                and abs(matrix[6]) < 1e-12
+                and abs(matrix[7]) < 1e-12
+            )
+            for child in obj_el:
+                tag = _local_tag(child.tag)
+                if tag == "mesh":
+                    if is_axis_aligned:
+                        lb = _local_mesh_bbox(file_key, obj_id, child)
+                        if lb is not None:
+                            lx0, lx1, ly0, ly1, _lz0, _lz1 = lb
+                            wx0 = lx0 * matrix[0] + matrix[9]
+                            wx1 = lx1 * matrix[0] + matrix[9]
+                            wy0 = ly0 * matrix[4] + matrix[10]
+                            wy1 = ly1 * matrix[4] + matrix[10]
+                            _update_xy(wx0, wy0)
+                            _update_xy(wx1, wy1)
+                    else:
+                        for sub in child:
+                            if _local_tag(sub.tag) != "vertices":
+                                continue
+                            for v_el in sub:
+                                if _local_tag(v_el.tag) != "vertex":
+                                    continue
+                                try:
+                                    vx = float(v_el.attrib["x"])
+                                    vy = float(v_el.attrib["y"])
+                                    vz = float(v_el.attrib["z"])
+                                except (KeyError, ValueError):
+                                    continue
+                                if not (
+                                    math.isfinite(vx) and math.isfinite(vy) and math.isfinite(vz)
+                                ):
+                                    continue
+                                wx = vx * matrix[0] + vy * matrix[3] + vz * matrix[6] + matrix[9]
+                                wy = vx * matrix[1] + vy * matrix[4] + vz * matrix[7] + matrix[10]
+                                _update_xy(wx, wy)
+                elif tag == "components":
+                    for comp in child:
+                        if _local_tag(comp.tag) != "component":
+                            continue
+                        comp_oid = comp.attrib.get("objectid")
+                        if not comp_oid:
+                            continue
+                        comp_path = _get_attr_local(comp, "path")
+                        target_key = (
+                            comp_path.lstrip("/").lower()
+                            if comp_path and comp_path.strip()
+                            else file_key
+                        )
+                        comp_m = _parse_3mf_transform(comp.attrib.get("transform"))
+                        _visit_object(
+                            target_key,
+                            comp_oid,
+                            _compose_3mf_transforms(comp_m, matrix),
+                            next_visiting,
+                            depth + 1,
+                        )
+
+        build_items: list[ET.Element] = []
+        for child in root_el:
+            if _local_tag(child.tag) == "build":
+                for item in child:
+                    if _local_tag(item.tag) == "item" and "objectid" in item.attrib:
+                        build_items.append(item)
+
+        if build_items:
+            for item in build_items:
+                item_m = _parse_3mf_transform(item.attrib.get("transform"))
+                _visit_object(root_key, item.attrib["objectid"], item_m, frozenset())
+        else:
+            for oid in root_objs:
+                _visit_object(root_key, oid, _IDENTITY_3MF_TRANSFORM, frozenset())
+
+    if not all(math.isfinite(v) for v in (min_x, max_x, min_y, max_y)):
+        return None
+    return (min_x, max_x, min_y, max_y)
+
+
+def _register_xml_namespaces(raw_xml: bytes) -> None:
+    """Register standard 3MF namespaces and any prefixes declared in ``raw_xml``."""
+    for prefix, uri in _STD_3MF_NAMESPACES.items():
+        ET.register_namespace(prefix, uri)
+    for m_ns in _XMLNS_DECL_RE.finditer(raw_xml[:4096]):
+        prefix_b, uri_b = m_ns.group(1), m_ns.group(2)
+        prefix_s = prefix_b.decode("ascii", errors="ignore") if prefix_b else ""
+        uri_s = uri_b.decode("utf-8", errors="ignore")
+        if uri_s:
+            ET.register_namespace(prefix_s, uri_s)
+
+
+def _translate_3mf_to_plate_frame(
+    src_3mf: Path,
+    dst_3mf: Path,
+    *,
+    build_volume_mm: tuple[float, float, float] = BUILD_VOLUME_MM,
+    strip_project_settings: bool = False,
+) -> tuple[Path, bool]:
+    """Translate centered CAD ``[-bx/2, +bx/2]`` 3MF into Bambu ``[0, bx]`` plate coords.
+
+    Never mutates ``src_3mf``. When ``strip_project_settings=True``, removes any embedded
+    ``Metadata/project_settings.config`` from the temporary ``dst_3mf`` copy so partial or
+    legacy embedded configs (missing ``printer_settings_id``, ``print_settings_id``,
+    ``printable_height``, or ``filament_extruder_variant``) cannot crash Bambu Studio
+    ``02.09.02.62`` (``Slic3r::CLI::run`` SIGSEGV) before ``--load-settings`` is applied.
+
+    Returns ``(out_path, was_shifted)``, where ``out_path`` is ``dst_3mf`` whenever the
+    mesh was translated or ``Metadata/project_settings.config`` was stripped, else
+    ``src_3mf``.
+    """
+    bounds = _inspect_3mf_xy_bounds(src_3mf)
+    bx, by, _bz = build_volume_mm
+    half_x = bx / 2.0
+    half_y = by / 2.0
+
+    needs_shift = False
+    if bounds is not None:
+        min_x, max_x, min_y, max_y = bounds
+        is_centered_cad = min_x < -0.5 or min_y < -0.5
+        fits_centered_bed = (
+            min_x >= -half_x - 0.5
+            and max_x <= half_x + 0.5
+            and min_y >= -half_y - 0.5
+            and max_y <= half_y + 0.5
+        )
+        needs_shift = is_centered_cad and fits_centered_bed
+
+    needs_strip = False
+    if strip_project_settings and src_3mf.is_file() and zipfile.is_zipfile(src_3mf):
+        with zipfile.ZipFile(src_3mf, "r") as zchk:
+            needs_strip = any(
+                n.lower() == "metadata/project_settings.config" for n in zchk.namelist()
+            )
+
+    if not needs_shift and not needs_strip:
+        return src_3mf, False
+
+    with zipfile.ZipFile(src_3mf, "r") as zin:
+        entries: dict[str, bytes] = {}
+        model_key: str | None = None
+        for name in zin.namelist():
+            if not _is_safe_zip_member(name):
+                raise ValueError(f"Unsafe ZIP entry path in 3MF archive: {name!r}")
+            if needs_strip and name.lower() == "metadata/project_settings.config":
+                continue
+            data = _read_zip_member_bounded(zin, name, _MAX_GCODE_BYTES)
+            entries[name] = data
+            if name.lower() == "3d/3dmodel.model":
+                model_key = name
+
+    if needs_shift and model_key is not None:
+        raw_model_xml = entries[model_key]
+        _register_xml_namespaces(raw_model_xml)
+        root = _safe_xml_fromstring(raw_model_xml)
+
+        shifted_items = 0
+        for child in root:
+            if _local_tag(child.tag) == "build":
+                for item in child:
+                    if _local_tag(item.tag) == "item":
+                        mat = list(_parse_3mf_transform(item.attrib.get("transform")))
+                        mat[9] += half_x
+                        mat[10] += half_y
+                        item.attrib["transform"] = _format_3mf_transform(tuple(mat))
+                        shifted_items += 1
+
+        if shifted_items == 0:
+            for el in root.iter():
+                if _local_tag(el.tag) == "vertex" and "x" in el.attrib and "y" in el.attrib:
+                    try:
+                        vx = float(el.attrib["x"]) + half_x
+                        vy = float(el.attrib["y"]) + half_y
+                    except ValueError:
+                        continue
+                    el.attrib["x"] = f"{vx:.6f}"
+                    el.attrib["y"] = f"{vy:.6f}"
+
+        entries[model_key] = b'<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(
+            root, encoding="utf-8"
+        )
+    elif needs_shift and model_key is None and not needs_strip:
+        return src_3mf, False
+
+    dst_3mf.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst_3mf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for name, payload in entries.items():
+            zout.writestr(name, payload)
+    return dst_3mf, needs_shift and model_key is not None
+
+
+# ---------------------------------------------------------------------------
+# Auto-flattened Bambu Lab P2S profile pipeline (no base template required)
+# ---------------------------------------------------------------------------
+def _find_bambu_profiles_dir(cli: Path) -> Path | None:
+    """Locate bundled ``Resources/profiles/BBL`` relative to the detected Bambu Studio CLI."""
+    candidates = [
+        cli.parent.parent / "Resources" / "profiles" / "BBL",
+        cli.parent / "resources" / "profiles" / "BBL",
+        cli.parent.parent / "resources" / "profiles" / "BBL",
+    ]
+    for cand in candidates:
+        if (
+            (cand / "machine").is_dir()
+            and (cand / "process").is_dir()
+            and (cand / "filament").is_dir()
+        ):
+            return cand.resolve()
+    return None
+
+
+def _deep_merge_profile_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    """Merge Bambu profile JSON dictionaries (deep-merging nested dicts, replacing lists)."""
+    merged = dict(base)
+    for key, val in overlay.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_profile_dicts(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
+def _resolve_bambu_profile_chain(
+    profiles_root: Path,
+    category: str,
+    profile_name_or_filename: str,
+) -> dict[str, Any]:
+    """Recursively flatten a Bambu profile's ``inherits`` and ``include`` chains."""
+    cat_dir = profiles_root / category
+    chain: list[dict[str, Any]] = []
+    cur: str | None = profile_name_or_filename
+    seen: set[str] = set()
+
+    while cur and len(chain) < 24:
+        fname = cur if cur.endswith(".json") else f"{cur}.json"
+        if fname in seen:
+            break
+        seen.add(fname)
+        prof_path = cat_dir / fname
+        if not prof_path.is_file():
+            if not chain:
+                raise FileNotFoundError(f"Bundled Bambu profile not found: {prof_path}")
+            break
+        data = json.loads(prof_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Bambu profile root must be a JSON object: {prof_path}")
+        chain.append(data)
+        parent = data.get("inherits")
+        cur = parent.strip() if isinstance(parent, str) and parent.strip() else None
+
+    flattened: dict[str, Any] = {}
+    for layer in reversed(chain):
+        includes = layer.get("include")
+        if isinstance(includes, list):
+            for inc_name in includes:
+                if not isinstance(inc_name, str) or not inc_name.strip():
+                    continue
+                inc_fname = inc_name if inc_name.endswith(".json") else f"{inc_name}.json"
+                inc_path = cat_dir / inc_fname
+                if not inc_path.is_file():
+                    continue
+                inc_data = json.loads(inc_path.read_text(encoding="utf-8"))
+                if isinstance(inc_data, dict):
+                    filtered_inc = {
+                        k: v for k, v in inc_data.items() if k not in _PROFILE_META_KEYS
+                    }
+                    flattened = _deep_merge_profile_dicts(flattened, filtered_inc)
+
+        own_clean = {k: v for k, v in layer.items() if k not in {"inherits", "include"}}
+        flattened = _deep_merge_profile_dicts(flattened, own_clean)
+
+    # Preserve "from": "system" and "instantiation": "true" (prevents CLI rc=251 / rc=239)
+    flattened["from"] = "system"
+    flattened["instantiation"] = "true"
+    return flattened
+
+
+def _select_bambu_filament_profile(profiles_root: Path, material_label: str) -> str:
+    """Choose the matching bundled P2S filament profile JSON filename for ``material_label``."""
+    fil_dir = profiles_root / "filament"
+    norm = normalize_material_id(material_label)
+    candidates: list[str]
+    if norm == "petg_cf" or ("petg" in norm and "cf" in norm):
+        candidates = [_P2S_FILAMENT_PETG_CF_PROFILE, _P2S_FILAMENT_PETG_PROFILE]
+    elif "petg" in norm:
+        candidates = [_P2S_FILAMENT_PETG_PROFILE, _P2S_FILAMENT_PETG_CF_PROFILE]
+    elif "tpu" in norm:
+        candidates = [_P2S_FILAMENT_TPU_PROFILE, "Bambu TPU 95A @BBL P2S.json"]
+    elif "pla" in norm and "cf" in norm:
+        candidates = [_P2S_FILAMENT_PLA_CF_PROFILE, _P2S_FILAMENT_PLA_PROFILE]
+    else:
+        candidates = [_P2S_FILAMENT_PLA_PROFILE]
+
+    for cand in candidates:
+        if (fil_dir / cand).is_file():
+            return cand
+    return _P2S_FILAMENT_PLA_PROFILE
+
+
+def _inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list[str]]:
+    """Inspect ``model_settings.config`` & ``project_settings.config`` for AMS slot hints."""
+    if not threemf_path.is_file() or not zipfile.is_zipfile(threemf_path):
+        return 1, [], []
+    max_slot = 1
+    fil_types: list[str] = []
+    fil_colors: list[str] = []
+    try:
+        with zipfile.ZipFile(threemf_path, "r") as zf:
+            names = zf.namelist()
+            if any(not _is_safe_zip_member(n) for n in names):
+                return 1, [], []
+            ms_name = next(
+                (n for n in names if n.lower() == "metadata/model_settings.config"), None
+            )
+            ps_name = next(
+                (n for n in names if n.lower() == "metadata/project_settings.config"), None
+            )
+            if ms_name is not None:
+                ms_root = _safe_xml_fromstring(
+                    _read_zip_member_bounded(zf, ms_name, _MAX_XML_BYTES)
+                )
+                for meta in ms_root.iter("metadata"):
+                    if (meta.attrib.get("key") or "").strip().lower() == "extruder":
+                        slot = _parse_int(meta.attrib.get("value"), 0)
+                        if slot > max_slot:
+                            max_slot = slot
+            if ps_name is not None:
+                ps_data = json.loads(
+                    _read_zip_member_bounded(zf, ps_name, _MAX_XML_BYTES).decode("utf-8")
+                )
+                if isinstance(ps_data, dict):
+                    raw_types = ps_data.get("filament_type")
+                    if isinstance(raw_types, list):
+                        fil_types = [str(v).strip() for v in raw_types if str(v).strip()]
+                    raw_colors = ps_data.get("filament_colour")
+                    if isinstance(raw_colors, list):
+                        fil_colors = [str(v).strip() for v in raw_colors if str(v).strip()]
+    except (
+        ET.ParseError,
+        zipfile.BadZipFile,
+        zlib.error,
+        ValueError,
+        OSError,
+        json.JSONDecodeError,
+    ):
+        return 1, [], []
+    return max_slot, fil_types, fil_colors
+
+
+def _prepare_bambu_p2s_profile_args(
+    profiles_root: Path,
+    out_dir: Path,
+    *,
+    model_3mf: Path | None,
+    profile: CalibrationProfile | None,
+    print_sequence: str,
+) -> list[str]:
+    """Generate flattened P2S machine, process, and distinct-named filament JSON profiles."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bed_type_str = "Textured PEI Plate"
+    xy_hole_comp = profile.xy_hole_compensation_mm if profile is not None else 0.0
+    xy_contour_comp = profile.xy_contour_compensation_mm if profile is not None else 0.0
+    elefant_foot = profile.elefant_foot_compensation_mm if profile is not None else 0.15
+    infill_pattern = profile.default_infill_pattern if profile is not None else "gyroid"
+    infill_density_pct = profile.default_infill_density_pct if profile is not None else 20
+
+    machine_cfg = _resolve_bambu_profile_chain(profiles_root, "machine", _P2S_MACHINE_PROFILE)
+    machine_cfg["curr_bed_type"] = bed_type_str
+    machine_cfg["extruder_clearance_radius"] = f"{EXTRUDER_CLEARANCE_RADIUS_MM:g}"
+    machine_cfg["extruder_clearance_max_radius"] = f"{EXTRUDER_CLEARANCE_RADIUS_MM:g}"
+    machine_cfg["extruder_clearance_height_to_rod"] = f"{EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM:g}"
+    machine_cfg["extruder_clearance_dist_to_rod"] = f"{EXTRUDER_CLEARANCE_DIST_TO_ROD_MM:g}"
+    machine_path = out_dir / "p2s_machine.json"
+    machine_path.write_text(json.dumps(machine_cfg, indent=2), encoding="utf-8")
+
+    process_cfg = _resolve_bambu_profile_chain(profiles_root, "process", _P2S_PROCESS_PROFILE)
+    process_cfg["xy_hole_compensation"] = f"{xy_hole_comp:g}"
+    process_cfg["xy_contour_compensation"] = f"{xy_contour_comp:g}"
+    process_cfg["elefant_foot_compensation"] = f"{elefant_foot:g}"
+    process_cfg["sparse_infill_pattern"] = infill_pattern
+    process_cfg["sparse_infill_density"] = f"{infill_density_pct}%"
+    process_cfg["wall_loops"] = "3"
+    process_cfg["curr_bed_type"] = bed_type_str
+    process_cfg["print_sequence"] = print_sequence
+    process_path = out_dir / "p2s_process.json"
+    process_path.write_text(json.dumps(process_cfg, indent=2), encoding="utf-8")
+
+    max_slot = 1
+    model_types: list[str] = []
+    model_colors: list[str] = []
+    if model_3mf is not None and model_3mf.suffix.lower() == ".3mf":
+        max_slot, model_types, model_colors = _inspect_3mf_filament_hints(model_3mf)
+
+    profile_slots = (
+        {s.slot: (s.material_id, s.color_hex) for s in profile.ams_slots}
+        if profile is not None and profile.ams_slots
+        else {i + 1: pair for i, pair in enumerate(_DEFAULT_AMS_SLOTS)}
+    )
+    slot_count = max(max_slot, len(model_types), len(profile_slots), 1)
+
+    filament_paths: list[str] = []
+    for slot_idx in range(1, slot_count + 1):
+        default_mat, default_col = profile_slots.get(slot_idx, ("PLA", "#94A3B8"))
+        mat_label = (
+            model_types[slot_idx - 1]
+            if slot_idx - 1 < len(model_types) and model_types[slot_idx - 1]
+            else default_mat
+        )
+        raw_col = (
+            model_colors[slot_idx - 1]
+            if slot_idx - 1 < len(model_colors) and model_colors[slot_idx - 1]
+            else default_col
+        )
+        norm_col = _normalize_hex_color(raw_col) or default_col
+
+        fil_filename = _select_bambu_filament_profile(profiles_root, mat_label)
+        fil_cfg = _resolve_bambu_profile_chain(profiles_root, "filament", fil_filename)
+        base_name = str(fil_cfg.get("name") or Path(fil_filename).stem)
+        # Distinct name per slot prevents Bambu Studio CLI rc=156 duplicate-preset error
+        fil_cfg["name"] = f"{base_name} [Slot {slot_idx}]"
+        fil_cfg["filament_colour"] = [norm_col]
+        fil_cfg["default_filament_colour"] = [norm_col]
+
+        fil_path = out_dir / f"p2s_filament_slot_{slot_idx}.json"
+        fil_path.write_text(json.dumps(fil_cfg, indent=2), encoding="utf-8")
+        filament_paths.append(str(fil_path))
+
+    return [
+        "--load-settings",
+        f"{machine_path};{process_path}",
+        "--load-filaments",
+        ";".join(filament_paths),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Subprocess result.json structured error parsing & CLI execution
+# ---------------------------------------------------------------------------
+def _parse_cli_failure_warnings(
+    tmp_root: Path,
+    exit_code: int,
+    stderr_tail: str,
+) -> tuple[list[SlicerWarning], str]:
+    """Read ``tmp_root/result.json`` (if present) and emit structured CLI failure warnings."""
+    result_path = tmp_root / "result.json"
+    return_code: int | None = None
+    return_code_string = ""
+    error_string = ""
+
+    if result_path.is_file():
+        try:
+            raw_bytes = result_path.read_bytes()
+            if len(raw_bytes) <= _MAX_XML_BYTES:
+                data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+                if isinstance(data, dict):
+                    rc_val = data.get("return_code")
+                    if isinstance(rc_val, int) and not isinstance(rc_val, bool):
+                        return_code = rc_val
+                    rcs_val = data.get("return_code_string")
+                    if isinstance(rcs_val, str):
+                        return_code_string = rcs_val.strip()
+                    err_val = data.get("error_string")
+                    if isinstance(err_val, str):
+                        error_string = err_val.strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    combined_l = f"{return_code_string} {error_string} {stderr_tail}".lower()
+    detail = error_string or stderr_tail or f"exit={exit_code}"
+
+    if (
+        return_code == -63
+        or exit_code == 193
+        or "by_object_collision" in combined_l
+        or "print-by-object" in combined_l
+        or "too close to others" in combined_l
+    ):
+        code = "CLI_SLICING_BY_OBJECT_COLLISION"
+        msg = (
+            f"Bambu Studio print-by-object toolhead collision (return_code={return_code or -63}, "
+            f"exit={exit_code}; P2S extruder_clearance_radius={EXTRUDER_CLEARANCE_RADIUS_MM:g} "
+            f"mm): {detail}"
+        )
+    elif (
+        return_code == -50
+        or exit_code == 206
+        or "nothing to be sliced" in combined_l
+        or "outside the print volume" in combined_l
+        or "no object fully inside" in combined_l
+    ):
+        code = "CLI_OUTSIDE_PRINT_VOLUME"
+        msg = (
+            f"Bambu Studio reported object outside print volume / empty plate "
+            f"(return_code={return_code if return_code is not None else -50}, exit={exit_code}): "
+            f"{detail}"
+        )
+    elif return_code_string:
+        code = return_code_string
+        msg = f"Bambu Studio CLI failed ({code}, exit={exit_code}): {detail}"
+    elif return_code is not None and return_code != 0:
+        code = f"CLI_RETURN_CODE_{abs(return_code)}"
+        msg = f"Bambu Studio CLI failed (return_code={return_code}, exit={exit_code}): {detail}"
+    else:
+        code = f"CLI_EXIT_{exit_code}"
+        msg = f"Bambu Studio CLI failed (exit={exit_code}): {detail}"
+
+    warning = SlicerWarning(
+        code=code,
+        message=msg,
+        severity=Severity.FAIL,
+        is_hard_fail=True,
+    )
+    return [warning], detail
+
+
+def _normalize_print_sequence(print_sequence: str) -> str:
+    cleaned = " ".join(print_sequence.strip().lower().replace("_", " ").split())
+    if cleaned in {"by layer", "by object"}:
+        return cleaned
+    raise ValueError(
+        f"Invalid print_sequence {print_sequence!r}; expected 'by layer' or 'by object'."
+    )
+
+
+def _atomic_copy_file(src: Path, dst: Path) -> None:
+    """Atomically copy ``src`` to ``dst`` via a same-directory temp file + ``os.replace``."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def run_slicer_qa(
     model_path: Path | str,
     *,
@@ -957,12 +2053,15 @@ def run_slicer_qa(
     cli_path: Path | str | None = None,
     timeout_s: int = 180,
     profile: CalibrationProfile | None = None,
+    print_sequence: str = "by layer",
+    arrange: bool = False,
 ) -> SlicerQAReport:
     """Run headless Bambu Studio CLI slicing and return a validated ``SlicerQAReport``.
 
     Returns an honest ``status="slicer_unavailable"`` (``ok=False``) when
     ``BambuStudio.app`` is not installed on the host.
     """
+    seq_mode = _normalize_print_sequence(print_sequence)
     m_path = Path(model_path)
     if not m_path.is_file():
         raise FileNotFoundError(f"Model file not found: {m_path}")
@@ -977,8 +2076,8 @@ def run_slicer_qa(
             model_sha256=model_sha256,
             message=(
                 f"Bambu Studio CLI is not installed at {expected}. "
-                "Install BambuStudio.app (and save workshop/p2s_base_template.3mf) "
-                "to enable Tier 2 headless slicing, or slice manually in Bambu Studio GUI."
+                "Install BambuStudio.app to enable Tier 2 headless slicing, "
+                "or slice manually in Bambu Studio GUI."
             ),
         )
 
@@ -990,28 +2089,64 @@ def run_slicer_qa(
     plate_out.parent.mkdir(parents=True, exist_ok=True)
 
     tpl = Path(template_path) if template_path is not None else get_p2s_template_path()
+    build_vol = profile.build_volume_mm if profile is not None else BUILD_VOLUME_MM
+    profiles_root = _find_bambu_profiles_dir(cli)
 
     with tempfile.TemporaryDirectory(prefix="harness_slice_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        if tpl.is_file():
-            slice_input = inject_model_into_template(m_path, tpl, tmp_root / "working.3mf")
+        use_template = tpl.is_file()
+        if use_template:
+            staged_input = inject_model_into_template(m_path, tpl, tmp_root / "working_tpl.3mf")
         else:
-            slice_input = m_path
+            staged_input = m_path
+
+        # Build flattened P2S profile args BEFORE stripping embedded project_settings.config
+        # so slot colors/types from model.3mf still flow into --load-filaments.
+        profile_args: list[str] = []
+        if profiles_root is not None and (not use_template or seq_mode == "by object"):
+            profile_args = _prepare_bambu_p2s_profile_args(
+                profiles_root,
+                tmp_root / "profiles",
+                model_3mf=staged_input if staged_input.suffix.lower() == ".3mf" else None,
+                profile=profile,
+                print_sequence=seq_mode,
+            )
+
+        # Auto-translate canonical centered [-128, +128] CAD 3MF into Bambu [0, 256] plate coords
+        # and strip any embedded Metadata/project_settings.config when --load-settings supplies
+        # complete P2S profiles (defense-in-depth against Bambu Studio 02.09.02.62 SIGSEGV on
+        # partial third-party/legacy project_settings.config). Never mutates canonical model.3mf.
+        if staged_input.suffix.lower() == ".3mf":
+            slice_input, _was_shifted = _translate_3mf_to_plate_frame(
+                staged_input,
+                tmp_root / "working.3mf",
+                build_volume_mm=build_vol,
+                strip_project_settings=bool(profile_args),
+            )
+        else:
+            slice_input = staged_input
+
+        export_basename = IterationFiles.PLATE_GCODE_3MF
+        tmp_plate_out = tmp_root / export_basename
 
         cmd = [
             str(cli),
             "--slice",
             "0",
             "--arrange",
-            "0",
+            "1" if arrange else "0",
             "--ensure-on-bed",
+            "--outputdir",
+            str(tmp_root),
+            *profile_args,
             "--export-3mf",
-            str(plate_out),
+            export_basename,
             str(slice_input),
         ]
         try:
             proc = subprocess.run(
                 cmd,
+                cwd=str(tmp_root),
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,
@@ -1022,6 +2157,16 @@ def run_slicer_qa(
                 ok=False,
                 status="fail",
                 model_sha256=model_sha256,
+                warnings=[
+                    SlicerWarning(
+                        code="CLI_TIMEOUT",
+                        message=(
+                            f"Bambu Studio CLI timed out after {timeout_s} s slicing {m_path.name}."
+                        ),
+                        severity=Severity.FAIL,
+                        is_hard_fail=True,
+                    )
+                ],
                 message=f"Bambu Studio CLI timed out after {timeout_s} s slicing {m_path.name}.",
             )
         except OSError as exc:
@@ -1029,20 +2174,34 @@ def run_slicer_qa(
                 ok=False,
                 status="fail",
                 model_sha256=model_sha256,
+                warnings=[
+                    SlicerWarning(
+                        code="CLI_LAUNCH_ERROR",
+                        message=f"Failed to launch Bambu Studio CLI ({cli}): {exc}",
+                        severity=Severity.FAIL,
+                        is_hard_fail=True,
+                    )
+                ],
                 message=f"Failed to launch Bambu Studio CLI ({cli}): {exc}",
             )
 
-        if proc.returncode != 0 or not plate_out.is_file():
+        if proc.returncode != 0 or not tmp_plate_out.is_file():
             stderr_tail = (proc.stderr or proc.stdout or "").strip()[-400:]
+            cli_warnings, detail = _parse_cli_failure_warnings(
+                tmp_root, proc.returncode, stderr_tail
+            )
             return SlicerQAReport(
                 ok=False,
                 status="fail",
                 model_sha256=model_sha256,
+                warnings=cli_warnings,
                 message=(
-                    f"Bambu Studio CLI failed (exit={proc.returncode}) while slicing "
-                    f"{m_path.name}: {stderr_tail}"
+                    f"Bambu Studio CLI failed ({cli_warnings[0].code}, exit={proc.returncode}) "
+                    f"while slicing {m_path.name}: {detail}"
                 ),
             )
+
+        _atomic_copy_file(tmp_plate_out, plate_out)
 
     return parse_sliced_3mf(plate_out, model_sha256=model_sha256, profile=profile)
 

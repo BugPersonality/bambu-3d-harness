@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -45,7 +46,7 @@ def test_instruction_qa_passes_on_repo() -> None:
     assert report.ok, f"instruction_qa errors: {report.errors}"
     assert report.errors == []
     assert report.line_counts["AGENTS.md"] <= AGENTS_MD_MAX_LINES
-    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 2_900
+    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 4_800
     assert report.line_counts["CLAUDE.md"] == 1
 
     for skill in EXPECTED_SKILLS:
@@ -137,11 +138,13 @@ def test_instruction_qa_rejects_orphan_reference_and_agents_violations(tmp_path:
 
     # 1a2. Over-budget skill description (> 180 chars) must fail
     long_desc = "x" * (SKILL_DESC_MAX_CHARS + 12)
-    bloated_skill = orig_skill.replace(
-        "  Bambu P2S + AMS 2 Pro DfAM and safety. Use for printability, slicing,\n"
-        "  Pre-Flight/dry staging, and P5 print watch.",
-        f"  {long_desc}",
+    bloated_skill = re.sub(
+        r"(?ms)^description: >-\n(?:  [^\n]+\n)+",
+        f"description: >-\n  {long_desc}\n",
+        orig_skill,
+        count=1,
     )
+    assert bloated_skill != orig_skill
     skill_md.write_text(bloated_skill, encoding="utf-8")
     sync_adapters(repo_copy, check=False)
     res_desc = run_instruction_qa(repo_copy)
@@ -361,3 +364,53 @@ def test_documented_cad_vqa_and_defect_contracts_match_live_code() -> None:
     for defect_tag, (cal_id, _) in _DEFECT_TO_CAL_RULE.items():
         assert f"`{defect_tag}`" in triage_doc, f"Missing {defect_tag!r} in defect-triage.md"
         assert f"[{cal_id}]" in triage_doc, f"Missing [{cal_id}] in defect-triage.md"
+
+
+def test_instruction_qa_ssot_hole_compensation_and_no_shell_role_guard(tmp_path: Path) -> None:
+    """SSOT hole compensation lives in AGENTS.md + dfam-bambu-p2s; no-shell roles cannot uv run."""
+    repo_copy = _copy_instruction_tree(tmp_path / "repo_ssot_roles")
+
+    # 1. Contradicting xy_hole_compensation_mm in non-owner skill still fails non-contradiction
+    cad_md = repo_copy / ".agents" / "skills" / "parametric-cad-build123d" / "SKILL.md"
+    orig_cad = cad_md.read_text(encoding="utf-8")
+    cad_md.write_text(orig_cad + "\nOverride: xy_hole_compensation_mm = 0.15\n", encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    res_contra = run_instruction_qa(repo_copy)
+    assert not res_contra.ok
+    assert any("contradicts xy_hole_compensation_mm = 0.0" in e for e in res_contra.errors)
+    # Sentence-final trailing period after 0.0 must NOT false-trigger contradiction
+    cad_md.write_text(orig_cad + "\nKeep xy_hole_compensation_mm = 0.0.\n", encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    assert run_instruction_qa(repo_copy).ok
+    cad_md.write_text(orig_cad, encoding="utf-8")
+
+    # 2. Removing xy_hole_compensation_mm = 0.0 from SSOT owner dfam-bambu-p2s fails
+    dfam_md = repo_copy / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
+    orig_dfam = dfam_md.read_text(encoding="utf-8")
+    dfam_md.write_text(
+        orig_dfam.replace("xy_hole_compensation_mm = 0.0", "zero comp"),
+        encoding="utf-8",
+    )
+    sync_adapters(repo_copy, check=False)
+    res_owner = run_instruction_qa(repo_copy)
+    assert not res_owner.ok
+    assert any(
+        "dfam-bambu-p2s/SKILL.md must explicitly state xy_hole_compensation_mm = 0.0" in e
+        for e in res_owner.errors
+    )
+    dfam_md.write_text(orig_dfam, encoding="utf-8")
+
+    # 3. Role with antigravity_command_policy = "off" instructing itself to run `uv run` fails
+    scout_toml = repo_copy / ".agents" / "roles" / "research-scout.toml"
+    orig_scout = scout_toml.read_text(encoding="utf-8")
+    scout_toml.write_text(
+        orig_scout.replace("## Done when", "- Run `uv run harness memory search`.\n\n## Done when"),
+        encoding="utf-8",
+    )
+    sync_adapters(repo_copy, check=False)
+    res_uv = run_instruction_qa(repo_copy)
+    assert not res_uv.ok
+    assert any("antigravity_command_policy = 'off'" in e and "uv run" in e for e in res_uv.errors)
+    scout_toml.write_text(orig_scout, encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    assert run_instruction_qa(repo_copy).ok

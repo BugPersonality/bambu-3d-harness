@@ -31,6 +31,7 @@ from scipy.spatial import cKDTree
 from harness.contracts import CalibrationProfile, Vec3
 from harness.topopt.spec import (
     _RBM_MODE_NAMES,
+    PASSIVE_SOLID_WARN_THRESHOLD,
     BuildDirection,
     MaterialElasticity,
     RegionSpec,
@@ -597,6 +598,10 @@ class PreindexedBSRAssembler:
     Exploits the structured grid property that for each of the 64 local node-pair slots
     ``(a, b)``, the global ``(row_node, col_node)`` block index is strictly injective across
     all elements — eliminating scatter collisions and delivering 5x+ faster assembly.
+
+    When ``active_elem_mask`` is provided, pure-``passive_void`` dead nodes (nodes not incident
+    to any active element) are eliminated completely from the BSR matrix, shrinking DOFs and
+    removing ``1e-6`` void diagonal ill-conditioning from SA-AMG aggregation.
     """
 
     def __init__(
@@ -604,11 +609,13 @@ class PreindexedBSRAssembler:
         grid: VoxelGrid,
         ke: np.ndarray,
         fixed_dofs_mask: np.ndarray,
+        *,
+        active_elem_mask: np.ndarray | None = None,
     ) -> None:
         self.grid = grid
         self.n_nodes = grid.node_count
         self.n_dofs = grid.dof_count
-        self.n_elem = grid.active_voxels
+        self.n_elem = grid.nx * grid.ny * grid.nz
         self.ke = np.asarray(ke, dtype=np.float64)
 
         nx, ny, nz = grid.nx, grid.ny, grid.nz
@@ -629,13 +636,64 @@ class PreindexedBSRAssembler:
             elem_nodes[:, a] = ((ix_f + ox) * ny1 + (iy_f + oy)) * nz1 + (iz_f + oz)
         self.elem_nodes = elem_nodes
 
-        # Precompute (n_elem, 24) DOF map for fast vectorized element strain energy
-        elem_dofs = np.empty((self.n_elem, 24), dtype=np.int32)
+        if active_elem_mask is None:
+            active_mask_flat = np.ones(self.n_elem, dtype=bool)
+        else:
+            active_mask_flat = np.asarray(active_elem_mask, dtype=bool).ravel()
+            if len(active_mask_flat) != self.n_elem:
+                raise ValueError(
+                    f"active_elem_mask length {len(active_mask_flat)} does not match "
+                    f"n_elem={self.n_elem}"
+                )
+
+        self.active_elem_mask = active_mask_flat
+        self.active_elem_indices = np.flatnonzero(active_mask_flat).astype(np.int32)
+        self.n_active_elem = len(self.active_elem_indices)
+        if self.n_active_elem == 0:
+            raise ValueError("PreindexedBSRAssembler requires at least one active element")
+
+        self._has_inactive = self.n_active_elem < self.n_elem
+        if self._has_inactive:
+            active_elem_nodes_full = elem_nodes[self.active_elem_indices]
+            self.active_node_ids = np.unique(active_elem_nodes_full).astype(np.int32)
+            self.n_active_nodes = len(self.active_node_ids)
+            self.n_active_dofs = 3 * self.n_active_nodes
+            self.full_to_active_node = np.full(self.n_nodes, -1, dtype=np.int32)
+            self.full_to_active_node[self.active_node_ids] = np.arange(
+                self.n_active_nodes, dtype=np.int32
+            )
+            active_elem_nodes = self.full_to_active_node[active_elem_nodes_full]
+        else:
+            self.active_node_ids = np.arange(self.n_nodes, dtype=np.int32)
+            self.n_active_nodes = self.n_nodes
+            self.n_active_dofs = self.n_dofs
+            self.full_to_active_node = np.arange(self.n_nodes, dtype=np.int32)
+            active_elem_nodes = elem_nodes
+
+        self.active_elem_nodes = active_elem_nodes
+        active_dof_ids = np.empty(self.n_active_dofs, dtype=np.int32)
+        active_dof_ids[0::3] = 3 * self.active_node_ids
+        active_dof_ids[1::3] = 3 * self.active_node_ids + 1
+        active_dof_ids[2::3] = 3 * self.active_node_ids + 2
+        self.active_dof_ids = active_dof_ids
+
+        # Precompute (n_active_elem, 24) active DOF map for vectorized element strain energy
+        active_elem_dofs = np.empty((self.n_active_elem, 24), dtype=np.int32)
         for a in range(8):
-            elem_dofs[:, 3 * a] = 3 * elem_nodes[:, a]
-            elem_dofs[:, 3 * a + 1] = 3 * elem_nodes[:, a] + 1
-            elem_dofs[:, 3 * a + 2] = 3 * elem_nodes[:, a] + 2
-        self.elem_dofs = elem_dofs
+            active_elem_dofs[:, 3 * a] = 3 * active_elem_nodes[:, a]
+            active_elem_dofs[:, 3 * a + 1] = 3 * active_elem_nodes[:, a] + 1
+            active_elem_dofs[:, 3 * a + 2] = 3 * active_elem_nodes[:, a] + 2
+        self.active_elem_dofs = active_elem_dofs
+
+        if not self._has_inactive:
+            self.elem_dofs = active_elem_dofs
+        else:
+            full_elem_dofs = np.empty((self.n_elem, 24), dtype=np.int32)
+            for a in range(8):
+                full_elem_dofs[:, 3 * a] = 3 * elem_nodes[:, a]
+                full_elem_dofs[:, 3 * a + 1] = 3 * elem_nodes[:, a] + 1
+                full_elem_dofs[:, 3 * a + 2] = 3 * elem_nodes[:, a] + 2
+            self.elem_dofs = full_elem_dofs
 
         # Local (64, 3, 3) nodal stiffness blocks
         ke_blocks = np.empty((64, 3, 3), dtype=np.float64)
@@ -644,44 +702,78 @@ class PreindexedBSRAssembler:
                 ke_blocks[a * 8 + b] = self.ke[3 * a : 3 * a + 3, 3 * b : 3 * b + 3]
         self._ke_blocks = ke_blocks
 
-        # Build sorted unique (row_node, col_node) BSR sparsity pattern once
-        row_nodes = np.repeat(elem_nodes, 8, axis=1).ravel()
-        col_nodes = np.tile(elem_nodes, (1, 8)).ravel()
-        keys = row_nodes.astype(np.int64) * np.int64(self.n_nodes) + col_nodes.astype(np.int64)
+        # Build sorted unique (row_node, col_node) BSR sparsity pattern over active nodes only
+        row_nodes = np.repeat(active_elem_nodes, 8, axis=1).ravel()
+        col_nodes = np.tile(active_elem_nodes, (1, 8)).ravel()
+        keys = row_nodes.astype(np.int64) * np.int64(self.n_active_nodes) + col_nodes.astype(
+            np.int64
+        )
         unique_keys, inv_idx = np.unique(keys, return_inverse=True)
 
-        u_rows = (unique_keys // np.int64(self.n_nodes)).astype(np.int32)
-        u_cols = (unique_keys % np.int64(self.n_nodes)).astype(np.int32)
+        u_rows = (unique_keys // np.int64(self.n_active_nodes)).astype(np.int32)
+        u_cols = (unique_keys % np.int64(self.n_active_nodes)).astype(np.int32)
         self.n_blocks = len(unique_keys)
-        self.indptr = np.searchsorted(u_rows, np.arange(self.n_nodes + 1, dtype=np.int32)).astype(
-            np.int32
-        )
+        self.indptr = np.searchsorted(
+            u_rows, np.arange(self.n_active_nodes + 1, dtype=np.int32)
+        ).astype(np.int32)
         self.indices = u_cols
-        # Shape (64, n_elem): for each local pair ab, strictly unique block indices
-        self._pair_to_block = inv_idx.reshape(self.n_elem, 64).T.copy()
+        # Shape (64, n_active_elem): for each local pair ab, strictly unique block indices
+        self._pair_to_block = inv_idx.reshape(self.n_active_elem, 64).T.copy()
 
-        # Precompute symmetric Dirichlet elimination mask & diagonal penalty indices
-        fixed_mask_n3 = np.asarray(fixed_dofs_mask, dtype=bool).reshape(self.n_nodes, 3)
-        self.fixed_dofs_flat = fixed_mask_n3.ravel()
+        # Precompute symmetric Dirichlet elimination mask & diagonal penalty over active nodes
+        fixed_mask_full_n3 = np.asarray(fixed_dofs_mask, dtype=bool).reshape(self.n_nodes, 3)
+        fixed_mask_active_n3 = fixed_mask_full_n3[self.active_node_ids]
+        self.fixed_dofs_full_flat = fixed_mask_full_n3.ravel()
+        self.fixed_dofs_flat = fixed_mask_active_n3.ravel()
 
-        row_free = (~fixed_mask_n3[u_rows]).astype(np.float64)  # (n_blocks, 3)
-        col_free = (~fixed_mask_n3[u_cols]).astype(np.float64)  # (n_blocks, 3)
+        row_free = (~fixed_mask_active_n3[u_rows]).astype(np.float64)  # (n_blocks, 3)
+        col_free = (~fixed_mask_active_n3[u_cols]).astype(np.float64)  # (n_blocks, 3)
         self._bc_block_mask = row_free[:, :, None] * col_free[:, None, :]
 
         diag_block_mask = u_rows == u_cols
         diag_block_indices = np.flatnonzero(diag_block_mask)
         diag_node_ids = u_rows[diag_block_indices]
-        node_to_diag_block = np.empty(self.n_nodes, dtype=np.int32)
+        node_to_diag_block = np.empty(self.n_active_nodes, dtype=np.int32)
         node_to_diag_block[diag_node_ids] = diag_block_indices.astype(np.int32)
 
-        fixed_node_idx, fixed_axis_idx = np.nonzero(fixed_mask_n3)
+        fixed_node_idx, fixed_axis_idx = np.nonzero(fixed_mask_active_n3)
         self._fixed_diag_blocks = node_to_diag_block[fixed_node_idx]
         self._fixed_diag_axes = fixed_axis_idx.astype(np.int32)
         self._diag_penalty = float(np.mean(np.diag(self.ke)))
 
+    def restrict_vector(self, v_full: np.ndarray) -> np.ndarray:
+        """Restrict a full-grid DOF vector to active DOFs."""
+        vec = np.asarray(v_full, dtype=np.float64).ravel()
+        if not self._has_inactive:
+            return vec.copy()
+        return np.ascontiguousarray(vec[self.active_dof_ids], dtype=np.float64)
+
+    def scatter_vector(self, v_active: np.ndarray) -> np.ndarray:
+        """Scatter an active-DOF vector back onto the full grid (zeros on pure-void nodes)."""
+        vec = np.asarray(v_active, dtype=np.float64).ravel()
+        if not self._has_inactive:
+            return vec.copy()
+        out = np.zeros(self.n_dofs, dtype=np.float64)
+        out[self.active_dof_ids] = vec
+        return out
+
+    def project_rbm(self, b_rbm_full: np.ndarray, *, zero_fixed: bool = True) -> np.ndarray:
+        """Project 6-column near-nullspace ``B`` onto active DOFs and zero Dirichlet DOFs."""
+        b_arr = np.asarray(b_rbm_full, dtype=np.float64)
+        b_act = (
+            np.ascontiguousarray(b_arr[self.active_dof_ids, :], dtype=np.float64)
+            if self._has_inactive
+            else b_arr.copy()
+        )
+        if zero_fixed:
+            b_act[self.fixed_dofs_flat, :] = 0.0
+        return b_act
+
     def assemble(self, e_scale: np.ndarray) -> sp.bsr_matrix:
-        """Assemble symmetric positive definite ``(3, 3)`` BSR stiffness matrix for ``e_scale``."""
+        """Assemble symmetric positive definite ``(3, 3)`` BSR stiffness matrix on active DOFs."""
         scale = np.asarray(e_scale, dtype=np.float64).ravel()
+        if self._has_inactive and len(scale) == self.n_elem:
+            scale = scale[self.active_elem_indices]
         data = np.zeros((self.n_blocks, 3, 3), dtype=np.float64)
         for ab in range(64):
             idx = self._pair_to_block[ab]
@@ -692,16 +784,26 @@ class PreindexedBSRAssembler:
         )
         return sp.bsr_matrix(
             (data, self.indices, self.indptr),
-            shape=(self.n_dofs, self.n_dofs),
+            shape=(self.n_active_dofs, self.n_active_dofs),
             blocksize=(3, 3),
             copy=False,
         )
 
     def element_strain_energy(self, u: np.ndarray) -> np.ndarray:
-        """Compute ``u_e^T K_e u_e`` for every element in vectorized float64."""
-        ue = u[self.elem_dofs]  # (n_elem, 24)
-        kue = ue @ self.ke  # (n_elem, 24)
-        return np.asarray(np.einsum("ij,ij->i", ue, kue), dtype=np.float64)
+        """Compute ``u_e^T K_e u_e`` for every grid element (0 on passive-void elements)."""
+        u_arr = np.asarray(u, dtype=np.float64).ravel()
+        if self._has_inactive and len(u_arr) == self.n_dofs:
+            u_act = u_arr[self.active_dof_ids]
+        else:
+            u_act = u_arr
+        ue = u_act[self.active_elem_dofs]  # (n_active_elem, 24)
+        kue = ue @ self.ke  # (n_active_elem, 24)
+        ce_act = np.asarray(np.einsum("ij,ij->i", ue, kue), dtype=np.float64)
+        if not self._has_inactive:
+            return ce_act
+        ce_full = np.zeros(self.n_elem, dtype=np.float64)
+        ce_full[self.active_elem_indices] = ce_act
+        return ce_full
 
 
 # ---------------------------------------------------------------------------
@@ -904,11 +1006,22 @@ class _RhsChannel:
     is_perturbation: bool = False
 
 
+def _active_node_mask_for_elements(grid: VoxelGrid, active_elem_mask: np.ndarray) -> np.ndarray:
+    """Return boolean mask of grid nodes incident to at least one active (non-void) element."""
+    mask_3d = np.asarray(active_elem_mask, dtype=bool).reshape(grid.nx, grid.ny, grid.nz)
+    node_mask_3d = np.zeros((grid.nx + 1, grid.ny + 1, grid.nz + 1), dtype=bool)
+    for ox, oy, oz in _H8_NODE_OFFSETS:
+        node_mask_3d[ox : ox + grid.nx, oy : oy + grid.ny, oz : oz + grid.nz] |= mask_3d
+    return node_mask_3d.ravel()
+
+
 def _build_rhs_channels(
     spec: TopOptSpec,
     grid: VoxelGrid,
     node_coords: np.ndarray,
     fixed_dofs_flat: np.ndarray,
+    *,
+    active_node_mask: np.ndarray | None = None,
 ) -> tuple[list[_RhsChannel], int]:
     """Assemble linearity-reduced RHS channels for primary + optional ±15% perturbations."""
     n_dofs = grid.dof_count
@@ -924,6 +1037,14 @@ def _build_rhs_channels(
             raise ValueError(
                 f"LoadCase {lc.name!r} matched 0 grid nodes on {grid.nx}x{grid.ny}x{grid.nz} grid"
             )
+        if active_node_mask is not None:
+            active_matched = matched_nodes[active_node_mask[matched_nodes]]
+            if len(active_matched) == 0:
+                raise ValueError(
+                    f"LoadCase {lc.name!r} matched only pure passive_void nodes "
+                    "(0 active structural nodes). Adjust load_cases or passive_void."
+                )
+            matched_nodes = active_matched
 
         def _assemble_force(
             force_vec: tuple[float, float, float],
@@ -1023,10 +1144,28 @@ class _ParityFemGroup:
     parity: tuple[int, int]
     assembler: PreindexedBSRAssembler
     fixed_dofs_flat: np.ndarray
+    b_rbm_active: np.ndarray
     channels: list[_RhsChannel]
     u_prev: list[np.ndarray]
     ml: Any = None
     m_precond: Any = None
+
+
+def _build_sa_amg_preconditioner(
+    pyamg_mod: Any,
+    k_bsr: sp.bsr_matrix,
+    b_rbm_active: np.ndarray,
+) -> tuple[Any, Any]:
+    """Build exact symmetric SPD SA-AMG hierarchy using forward/backward scalar Gauss-Seidel."""
+    ml = pyamg_mod.smoothed_aggregation_solver(
+        k_bsr,
+        B=b_rbm_active,
+        strength=("symmetric", {"theta": 0.08}),
+        presmoother=("gauss_seidel", {"sweep": "forward", "iterations": 1}),
+        postsmoother=("gauss_seidel", {"sweep": "backward", "iterations": 1}),
+        max_coarse=500,
+    )
+    return ml, ml.aspreconditioner(cycle="V")
 
 
 def _enforce_symmetry(arr_3d: np.ndarray, *, sym_x: bool, sym_y: bool) -> np.ndarray:
@@ -1134,22 +1273,46 @@ def _build_parity_fem_groups(
     fixed_grid_full: np.ndarray,
     rhs_channels_full: list[_RhsChannel],
     *,
+    active_elem_mask_sub: np.ndarray,
+    b_rbm_sub: np.ndarray,
     reduce_x: bool,
     reduce_y: bool,
     warnings_list: list[str],
 ) -> list[_ParityFemGroup]:
-    """Project full-grid RHS channels onto exact symmetric/antisymmetric half/quarter FEM groups."""
+    """Project full-grid RHS channels onto exact symmetric/antisymmetric active-DOF FEM groups."""
     if not reduce_x and not reduce_y:
         fixed_n3 = fixed_grid_full.reshape(full_grid.node_count, 3)
-        assembler = PreindexedBSRAssembler(full_grid, ke, fixed_n3)
+        assembler = PreindexedBSRAssembler(
+            full_grid, ke, fixed_n3, active_elem_mask=active_elem_mask_sub
+        )
+        active_channels: list[_RhsChannel] = []
+        for ch in rhs_channels_full:
+            rhs_act = assembler.restrict_vector(ch.rhs)
+            rhs_act[assembler.fixed_dofs_flat] = 0.0
+            if float(np.linalg.norm(rhs_act)) <= 1e-15:
+                continue
+            active_channels.append(
+                _RhsChannel(
+                    name=ch.name,
+                    rhs=rhs_act,
+                    weight=ch.weight,
+                    is_perturbation=ch.is_perturbation,
+                )
+            )
+        if not active_channels:
+            raise ValueError(
+                "All load cases vanished on active non-void DOFs; "
+                "verify load_cases and passive_void"
+            )
         return [
             _ParityFemGroup(
                 parity=(0, 0),
                 assembler=assembler,
-                fixed_dofs_flat=fixed_n3.ravel(),
-                channels=rhs_channels_full,
+                fixed_dofs_flat=assembler.fixed_dofs_flat,
+                b_rbm_active=assembler.project_rbm(b_rbm_sub, zero_fixed=True),
+                channels=active_channels,
                 u_prev=[
-                    np.zeros(full_grid.dof_count, dtype=np.float64) for _ in rhs_channels_full
+                    np.zeros(assembler.n_active_dofs, dtype=np.float64) for _ in active_channels
                 ],
             )
         ]
@@ -1181,6 +1344,8 @@ def _build_parity_fem_groups(
                     sub_fixed[:, sub_ny, :, 0] = True
                     sub_fixed[:, sub_ny, :, 2] = True
 
+            sub_fixed_n3 = sub_fixed.reshape(sub_grid.node_count, 3)
+            sub_assembler: PreindexedBSRAssembler | None = None
             sub_channels: list[_RhsChannel] = []
             for ch in rhs_channels_full:
                 f_grid = ch.rhs.reshape(nx + 1, ny + 1, nz + 1, 3)
@@ -1204,27 +1369,35 @@ def _build_parity_fem_groups(
                 f_sub[sub_fixed] = 0.0
                 if float(np.linalg.norm(f_sub)) <= 1e-15:
                     continue
+                if sub_assembler is None:
+                    sub_assembler = PreindexedBSRAssembler(
+                        sub_grid, ke, sub_fixed_n3, active_elem_mask=active_elem_mask_sub
+                    )
+                rhs_act = sub_assembler.restrict_vector(f_sub.ravel())
+                rhs_act[sub_assembler.fixed_dofs_flat] = 0.0
+                if float(np.linalg.norm(rhs_act)) <= 1e-15:
+                    continue
                 tag = f"p{px:+d}_{py:+d}"
                 sub_channels.append(
                     _RhsChannel(
                         name=f"{ch.name}__{tag}",
-                        rhs=f_sub.ravel(),
+                        rhs=rhs_act,
                         weight=ch.weight,
                         is_perturbation=ch.is_perturbation,
                     )
                 )
 
-            if sub_channels:
-                sub_fixed_n3 = sub_fixed.reshape(sub_grid.node_count, 3)
-                assembler = PreindexedBSRAssembler(sub_grid, ke, sub_fixed_n3)
+            if sub_channels and sub_assembler is not None:
                 groups.append(
                     _ParityFemGroup(
                         parity=(px, py),
-                        assembler=assembler,
-                        fixed_dofs_flat=sub_fixed_n3.ravel(),
+                        assembler=sub_assembler,
+                        fixed_dofs_flat=sub_assembler.fixed_dofs_flat,
+                        b_rbm_active=sub_assembler.project_rbm(b_rbm_sub, zero_fixed=True),
                         channels=sub_channels,
                         u_prev=[
-                            np.zeros(sub_grid.dof_count, dtype=np.float64) for _ in sub_channels
+                            np.zeros(sub_assembler.n_active_dofs, dtype=np.float64)
+                            for _ in sub_channels
                         ],
                     )
                 )
@@ -1245,51 +1418,26 @@ def solve_topology_optimization(
     spec: TopOptSpec,
     *,
     profile: CalibrationProfile | None = None,
+    max_wall_s: float | None = None,
 ) -> SolverOutput:
-    """Execute full FP64 CPU 3D FDM-aware SIMP + Langelaar + SA-AMG topology optimization."""
+    """Execute full FP64 CPU 3D FDM-aware SIMP + Langelaar + SA-AMG topology optimization.
+
+    When ``max_wall_s`` is provided, checks elapsed wall-clock time at the end of each SIMP
+    iteration; if exceeded, stops gracefully, projects a crisp physical density field, emits
+    a warning, and returns valid solver output instead of timing out.
+    """
     t_start = time.perf_counter()
     pyamg = _import_pyamg()
 
     mat_el = get_material_elasticity(spec.material_id, profile=profile)
     grid = compute_voxel_grid(spec, profile=profile)
     full_shape = (grid.nx, grid.ny, grid.nz)
-    n_elem_full = grid.active_voxels
-    warnings_list: list[str] = []
+    n_elem_full = grid.nx * grid.ny * grid.nz
+    warnings_list: list[str] = list(grid.warnings)
 
     # 1. Rasterize BCs and passive regions on canonical full grid
     node_coords = _grid_node_coords(grid)
     voxel_centers = _grid_voxel_centers(grid)
-
-    fixed_mask_n3 = np.zeros((grid.node_count, 3), dtype=bool)
-    for fr in spec.fixed_regions:
-        nodes = _match_nodes_for_region(node_coords, fr.region, grid, domain_mm=spec.domain_mm)
-        if len(nodes) == 0:
-            raise ValueError(
-                f"FixedRegion {fr.name!r} matched 0 grid nodes on "
-                f"{grid.nx}x{grid.ny}x{grid.nz} grid"
-            )
-        for ax_i, is_fixed in enumerate(fr.axes):
-            if is_fixed:
-                fixed_mask_n3[nodes, ax_i] = True
-
-    fixed_dofs_flat = fixed_mask_n3.ravel()
-    fixed_dof_count = int(np.sum(fixed_dofs_flat))
-    if fixed_dof_count < 6:
-        raise ValueError(
-            f"Fixed DOFs on voxel grid ({fixed_dof_count}) insufficient to constrain "
-            "6 rigid-body modes"
-        )
-    discrete_rank, unconstrained_modes = _discrete_rbm_constraint_rank(
-        node_coords, fixed_mask_n3, spec.domain_mm
-    )
-    if discrete_rank < 6:
-        raise ValueError(
-            f"Discrete voxel-grid fixed DOFs are under-constrained: rigid-body rank is "
-            f"{discrete_rank}/6 on {grid.nx}x{grid.ny}x{grid.nz} grid "
-            f"(fixed_dof_count={fixed_dof_count}). Unconstrained rigid-body mode(s): "
-            f"{', '.join(unconstrained_modes)}. Enlarge fixed_regions or refine voxel_size_mm "
-            "so non-collinear discrete grid nodes constrain all 6 rigid-body modes."
-        )
 
     solid_mask_flat_full = np.zeros(n_elem_full, dtype=bool)
     for ps in spec.passive_solid:
@@ -1310,6 +1458,43 @@ def solve_topology_optimization(
             "keep-in and keep-out regions must be disjoint"
         )
 
+    active_elem_mask_full = ~void_mask_flat_full
+    if not np.any(active_elem_mask_full):
+        raise ValueError("passive_void covers 100% of design domain; 0 active voxels remain")
+    active_node_mask_full = _active_node_mask_for_elements(grid, active_elem_mask_full)
+
+    fixed_mask_n3 = np.zeros((grid.node_count, 3), dtype=bool)
+    for fr in spec.fixed_regions:
+        nodes = _match_nodes_for_region(node_coords, fr.region, grid, domain_mm=spec.domain_mm)
+        if len(nodes) == 0:
+            raise ValueError(
+                f"FixedRegion {fr.name!r} matched 0 grid nodes on "
+                f"{grid.nx}x{grid.ny}x{grid.nz} grid"
+            )
+        for ax_i, is_fixed in enumerate(fr.axes):
+            if is_fixed:
+                fixed_mask_n3[nodes, ax_i] = True
+
+    fixed_mask_active_n3 = fixed_mask_n3 & active_node_mask_full[:, None]
+    fixed_dofs_flat = fixed_mask_n3.ravel()
+    fixed_dof_count = int(np.sum(fixed_mask_active_n3))
+    if fixed_dof_count < 6:
+        raise ValueError(
+            f"Fixed DOFs on active voxel grid ({fixed_dof_count}) insufficient to constrain "
+            "6 rigid-body modes"
+        )
+    discrete_rank, unconstrained_modes = _discrete_rbm_constraint_rank(
+        node_coords, fixed_mask_active_n3, spec.domain_mm
+    )
+    if discrete_rank < 6:
+        raise ValueError(
+            f"Discrete voxel-grid fixed DOFs are under-constrained: rigid-body rank is "
+            f"{discrete_rank}/6 on {grid.nx}x{grid.ny}x{grid.nz} grid "
+            f"(fixed_dof_count={fixed_dof_count}). Unconstrained rigid-body mode(s): "
+            f"{', '.join(unconstrained_modes)}. Enlarge fixed_regions or refine voxel_size_mm "
+            "so non-collinear discrete grid nodes constrain all 6 rigid-body modes."
+        )
+
     solid_mask_3d_full = solid_mask_flat_full.reshape(full_shape)
     void_mask_3d_full = void_mask_flat_full.reshape(full_shape)
     fixed_grid_full = fixed_mask_n3.reshape(grid.nx + 1, grid.ny + 1, grid.nz + 1, 3)
@@ -1326,12 +1511,6 @@ def solve_topology_optimization(
     sub_nz = grid.nz
     sub_shape = (sub_nx, sub_ny, sub_nz)
     n_elem = sub_nx * sub_ny * sub_nz
-    if n_elem > spec.max_voxels:
-        raise ValueError(
-            f"Effective solve grid {sub_nx}x{sub_ny}x{sub_nz} = {n_elem:,} voxels exceeds "
-            f"max_voxels={spec.max_voxels:,} after symmetry compatibility fallback "
-            f"(warnings: {'; '.join(warnings_list)}). Fix asymmetric BCs or increase voxel_size_mm."
-        )
 
     if reduce_x or reduce_y:
         sub_nodes = (sub_nx + 1) * (sub_ny + 1) * (sub_nz + 1)
@@ -1363,6 +1542,13 @@ def solve_topology_optimization(
     void_mask_flat = void_mask_3d.ravel()
     free_mask_flat = (~solid_mask_flat) & (~void_mask_flat)
     active_count = n_elem - int(np.sum(void_mask_flat))
+    if active_count > spec.max_voxels:
+        raise ValueError(
+            f"Effective solve grid {sub_nx}x{sub_ny}x{sub_nz} has {active_count:,} active "
+            f"non-void voxels, exceeding max_voxels={spec.max_voxels:,} after symmetry "
+            f"compatibility fallback (warnings: {'; '.join(warnings_list)}). "
+            "Fix asymmetric BCs or increase voxel_size_mm."
+        )
     if active_count <= 0 or not np.any(free_mask_flat):
         raise ValueError(
             "No designable free voxels remain after passive_solid/passive_void masking"
@@ -1370,30 +1556,48 @@ def solve_topology_optimization(
 
     target_vf = float(spec.volume_fraction)
     solid_vf = float(np.sum(solid_mask_flat)) / float(active_count)
+    free_vf = float(np.sum(free_mask_flat)) / float(active_count)
+    if solid_vf > PASSIVE_SOLID_WARN_THRESHOLD and not any(
+        "High passive_solid_fraction" in w for w in warnings_list
+    ):
+        warnings_list.append(
+            f"High passive_solid_fraction ({solid_vf:.1%} > "
+            f"{PASSIVE_SOLID_WARN_THRESHOLD:.0%}; free design space is {free_vf:.1%}). "
+            "Trim non-essential passive_solid keep-in zones to <= 25-30% so the optimizer "
+            "can carve open organic ribs instead of a solid box with bumps."
+        )
     if solid_vf >= target_vf:
         warnings_list.append(
             f"passive_solid fills {solid_vf:.1%} of active domain (>= target {target_vf:.1%}); "
             "free region will shrink toward minimum volume."
         )
 
-    # 3. Full-grid RHS channels -> exact half/quarter parity groups (roller BCs on mid-planes)
+    # 3. Full-grid RHS channels -> exact half/quarter parity groups on active non-void DOFs
     rhs_channels_full, effective_load_count = _build_rhs_channels(
-        spec, grid, node_coords, fixed_dofs_flat
+        spec,
+        grid,
+        node_coords,
+        fixed_dofs_flat,
+        active_node_mask=active_node_mask_full,
     )
     c_mat = orthotropic_constitutive_matrix(mat_el, build_direction=spec.build_direction)
     ke = hex8_element_stiffness(grid.dx_mm, grid.dy_mm, grid.dz_mm, c_mat)
+    b_rbm_sub = build_rigid_body_modes(sub_grid)
+    active_elem_mask_sub = ~void_mask_flat
     fem_groups = _build_parity_fem_groups(
         grid,
         sub_grid,
         ke,
         fixed_grid_full,
         rhs_channels_full,
+        active_elem_mask_sub=active_elem_mask_sub,
+        b_rbm_sub=b_rbm_sub,
         reduce_x=reduce_x,
         reduce_y=reduce_y,
         warnings_list=warnings_list,
     )
     sym_mult = (2.0 if reduce_x else 1.0) * (2.0 if reduce_y else 1.0)
-    b_rbm = build_rigid_body_modes(sub_grid)
+    active_fem_dof_count = fem_groups[0].assembler.n_active_dofs
 
     r_min_mm = max(float(spec.min_member_size_mm), 1.5 * max(grid.dx_mm, grid.dy_mm, grid.dz_mm))
     w_filter = build_cone_filter(
@@ -1449,11 +1653,14 @@ def solve_topology_optimization(
 
     amg_rebuilds = 0
     total_cg_iters = 0
+    fgmres_fallbacks = 0
     max_cg_rel_res = 0.0
     prev_iter_max_cg = 0
+    prev_max_change = 1.0
     prev_compliance: float | None = None
     initial_compliance: float | None = None
     converged = False
+    stopped_early_wall_budget = False
     history: list[TopOptIterationHistory] = []
 
     p_exp = float(spec.penalization)
@@ -1464,7 +1671,7 @@ def solve_topology_optimization(
     final_compliance = 0.0
 
     def _run_pcg(
-        k_mat: sp.bsr_matrix,
+        k_mat: sp.spmatrix,
         rhs_vec: np.ndarray,
         precond: Any,
         init_x: np.ndarray,
@@ -1488,18 +1695,42 @@ def solve_topology_optimization(
         )
         return np.asarray(u_sol, dtype=np.float64), int(info), cg_count
 
+    def _run_fgmres_w_cycle(
+        k_mat: sp.spmatrix,
+        rhs_vec: np.ndarray,
+        ml_hierarchy: Any,
+        tol: float,
+    ) -> tuple[np.ndarray, int, int]:
+        w_precond = ml_hierarchy.aspreconditioner(cycle="W")
+        res_hist: list[float] = []
+        u_fg, fg_info = pyamg.krylov.fgmres(
+            k_mat,
+            rhs_vec,
+            x0=np.zeros_like(rhs_vec),
+            tol=tol,
+            restart=40,
+            maxiter=5,
+            M=w_precond,
+            residuals=res_hist,
+        )
+        return np.asarray(u_fg, dtype=np.float64), int(fg_info), max(1, len(res_hist) - 1)
+
     for it in range(spec.max_iterations):
         beta = float(beta_schedule[beta_idx])
         xi, dxi_hat, l_cache = _eval_physical_density(rho, beta)
         xi_clamped = np.clip(xi, 0.0, 1.0)
         e_scale = SIMP_E_MIN + e_contrast * (xi_clamped**p_exp)
 
-        # Decide whether to build/rebuild SA-AMG hierarchy across active parity groups
+        # Decide whether to build/rebuild SA-AMG hierarchy across active parity groups.
+        # Under adaptive default reuse (interval <= 2), also rebuild immediately while the
+        # density field is undergoing large early/mid SIMP moves (prev_max_change > 0.08)
+        # to avoid expensive CG blowups on stale hierarchies, then reuse once settling.
         need_amg_rebuild = (
             any(grp.ml is None for grp in fem_groups)
             or (it % spec.amg_rebuild_interval == 0)
             or (iters_at_beta == 0 and it > 0)
             or (prev_iter_max_cg > spec.amg_max_cg_iters_before_rebuild)
+            or (spec.amg_rebuild_interval <= 2 and prev_max_change > 0.08)
         )
 
         # Adaptive PCG tolerance (cg_rtol_start -> cg_rtol_end); looser for perturbation RHS
@@ -1521,15 +1752,12 @@ def solve_topology_optimization(
 
         for grp in fem_groups:
             k_bsr = grp.assembler.assemble(e_scale)
+            k_csr = k_bsr.tocsr()
             grp_rebuilt = False
             if need_amg_rebuild or grp.ml is None:
-                grp.ml = pyamg.smoothed_aggregation_solver(
-                    k_bsr,
-                    B=b_rbm,
-                    presmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
-                    postsmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
+                grp.ml, grp.m_precond = _build_sa_amg_preconditioner(
+                    pyamg, k_bsr, grp.b_rbm_active
                 )
-                grp.m_precond = grp.ml.aspreconditioner(cycle="V")
                 grp_rebuilt = True
                 iter_amg_rebuilt = True
 
@@ -1540,33 +1768,45 @@ def solve_topology_optimization(
                 x0[grp.fixed_dofs_flat] = 0.0
                 ch_rtol = pert_rtol if ch.is_perturbation else cg_rtol
 
-                u_sol, info, cg_count = _run_pcg(k_bsr, rhs, grp.m_precond, x0, ch_rtol)
-                rel_res = float(np.linalg.norm(k_bsr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
+                u_sol, info, cg_count = _run_pcg(k_csr, rhs, grp.m_precond, x0, ch_rtol)
+                rel_res = float(np.linalg.norm(k_csr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
 
-                # Fail-safe: rebuild AMG once and retry if reused hierarchy struggled
+                retry_tol = max(1e-3, 10.0 * ch_rtol)
                 needs_retry = (
                     info != 0
+                    or not np.all(np.isfinite(u_sol))
                     or not math.isfinite(rel_res)
-                    or rel_res > max(1e-3, 10.0 * ch_rtol)
+                    or rel_res > retry_tol
                 )
+                # Tier-1 fail-safe: rebuild SA-AMG hierarchy and retry CG from zero initial guess
                 if needs_retry and not grp_rebuilt:
-                    grp.ml = pyamg.smoothed_aggregation_solver(
-                        k_bsr,
-                        B=b_rbm,
-                        presmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
-                        postsmoother=("block_gauss_seidel", {"sweep": "symmetric"}),
+                    grp.ml, grp.m_precond = _build_sa_amg_preconditioner(
+                        pyamg, k_bsr, grp.b_rbm_active
                     )
-                    grp.m_precond = grp.ml.aspreconditioner(cycle="V")
                     grp_rebuilt = True
                     iter_amg_rebuilt = True
-                    u_sol, info, cg_count = _run_pcg(
-                        k_bsr, rhs, grp.m_precond, np.zeros_like(x0), ch_rtol
+                    u_sol, info, retry_cg = _run_pcg(
+                        k_csr, rhs, grp.m_precond, np.zeros_like(x0), ch_rtol
                     )
-                    rel_res = float(np.linalg.norm(k_bsr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
+                    cg_count += retry_cg
+                    rel_res = float(np.linalg.norm(k_csr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
+                    needs_retry = (
+                        info != 0
+                        or not np.all(np.isfinite(u_sol))
+                        or not math.isfinite(rel_res)
+                        or rel_res > retry_tol
+                    )
+
+                # Tier-2 fail-safe: flexible GMRES + W-cycle (runs even on iter 0 / rebuilt AMG)
+                if needs_retry:
+                    u_sol, info, fg_iters = _run_fgmres_w_cycle(k_csr, rhs, grp.ml, ch_rtol)
+                    cg_count += fg_iters
+                    fgmres_fallbacks += 1
+                    rel_res = float(np.linalg.norm(k_csr @ u_sol - rhs)) / max(rhs_norm, 1e-30)
 
                 if not np.all(np.isfinite(u_sol)) or not math.isfinite(rel_res) or rel_res > 1e-2:
                     raise RuntimeError(
-                        f"SA-AMG PCG failed on iteration {it}, channel {ch.name!r} "
+                        f"SA-AMG PCG/FGMRES failed on iteration {it}, channel {ch.name!r} "
                         f"(info={info}, rel_res={rel_res:.3e}). Check BCs and supports."
                     )
 
@@ -1662,6 +1902,7 @@ def solve_topology_optimization(
                 break
 
         max_change = float(np.max(np.abs(rho_new - rho)))
+        prev_max_change = max_change
         rho = rho_new
 
         vol_cur = float(np.mean(xi_clamped[void_active_mask]))
@@ -1705,10 +1946,37 @@ def solve_topology_optimization(
                 converged = True
                 break
 
-    # Final physical density evaluation at final beta -> mirror cleanly back to full domain
-    final_beta = float(beta_schedule[beta_idx])
-    xi_final, _, _ = _eval_physical_density(rho, final_beta)
-    xi_final_clamped = np.clip(xi_final, 0.0, 1.0)
+        if max_wall_s is not None and (time.perf_counter() - t_start) >= float(max_wall_s):
+            stopped_early_wall_budget = True
+            elapsed_now = time.perf_counter() - t_start
+            warnings_list.append(
+                f"Stopped early at wall-clock budget ({elapsed_now:.1f} s >= {max_wall_s:.1f} s) "
+                f"after {it + 1}/{spec.max_iterations} iterations; projecting final crisp field "
+                f"(beta={float(beta_schedule[-1]):g})."
+            )
+            break
+
+    # Final physical density evaluation -> mirror cleanly back to full domain
+    if stopped_early_wall_budget and beta_idx < n_beta - 1:
+        crisp_beta = float(beta_schedule[-1])
+        xi_crisp, _, _ = _eval_physical_density(rho, crisp_beta)
+        xi_crisp_clamped = np.clip(xi_crisp, 0.0, 1.0)
+        if float(np.max(xi_crisp_clamped)) >= float(spec.iso_level) + 0.05:
+            xi_final_clamped = xi_crisp_clamped
+        else:
+            xi_fb, _, _ = _eval_physical_density(rho, float(beta_schedule[beta_idx]))
+            xi_final_clamped = np.clip(xi_fb, 0.0, 1.0)
+    else:
+        final_beta = float(beta_schedule[beta_idx])
+        xi_final, _, _ = _eval_physical_density(rho, final_beta)
+        xi_final_clamped = np.clip(xi_final, 0.0, 1.0)
+
+    if fgmres_fallbacks > 0:
+        warnings_list.append(
+            f"Tier-2 FGMRES (W-cycle) fallback invoked {fgmres_fallbacks} time(s) to recover "
+            "high-contrast linear solves."
+        )
+
     xi_final_act = xi_final_clamped[void_active_mask]
     achieved_vf = float(np.mean(xi_final_act))
     grayness_mnd = float(4.0 * np.mean(xi_final_act * (1.0 - xi_final_act)))
@@ -1749,6 +2017,11 @@ def solve_topology_optimization(
         keep_in_satisfaction=round(keep_in_sat, 6),
         elapsed_solve_s=round(elapsed_solve, 3),
         elapsed_total_s=round(elapsed_solve, 3),
+        active_fem_dofs=active_fem_dof_count,
+        passive_solid_fraction=round(solid_vf, 6),
+        free_design_fraction=round(free_vf, 6),
+        stopped_early_wall_budget=stopped_early_wall_budget,
+        fgmres_fallbacks=fgmres_fallbacks,
     )
 
     return SolverOutput(
@@ -1763,7 +2036,7 @@ def solve_topology_optimization(
         metrics=metrics,
         history=history,
         warnings=warnings_list,
-        fem_dof_count=sub_grid.dof_count,
+        fem_dof_count=active_fem_dof_count,
         symmetry_axes_reduced=sym_axes_reduced,
     )
 

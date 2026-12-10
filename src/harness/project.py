@@ -548,11 +548,14 @@ def append_decision(
     project_dir: Path,
     card: DecisionCard | dict[str, Any],
     *,
-    actor: str = "harness",
+    actor: str | None = None,
     record_ledger: bool = True,
 ) -> DecisionCard:
     """Append a ``DecisionCard`` to ``decisions.jsonl`` serialized via ``fcntl.flock``."""
     validated = card if isinstance(card, DecisionCard) else DecisionCard.model_validate(card)
+    resolved_actor = (
+        actor if actor is not None else ("user" if validated.author == "human" else "harness")
+    )
     decisions_path = project_dir / ProjectFiles.DECISIONS
     append_jsonl_flocked(decisions_path, validated.model_dump_json())
 
@@ -563,11 +566,15 @@ def append_decision(
             LedgerEntry(
                 event_type="decision_logged",
                 project_id=state.project_id,
-                actor=actor,
+                actor=resolved_actor,
                 iteration=validated.iteration,
                 status="ok",
                 summary=f"[{validated.id}] {validated.title}",
-                details={"decision_id": validated.id, "category": validated.category},
+                details={
+                    "decision_id": validated.id,
+                    "category": validated.category,
+                    "author": validated.author,
+                },
             ),
         )
     return validated

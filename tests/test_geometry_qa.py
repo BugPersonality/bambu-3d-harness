@@ -283,8 +283,9 @@ def test_p2s_build_volume_and_cutter_exclusion_zone(tmp_path: Path) -> None:
     assert qa_wide.intersects_cutter_zone is False
     assert any(f.code == "EXCEEDS_SAFE_AMS_ENVELOPE" for f in qa_wide.findings)
 
-    # 5C: Explicitly placed inside front-left 18x28 mm cutter exclusion zone (x=4..16, y=4..20)
-    cutter_hit = bd.Pos(10.0, 12.0, 0.0) * bd.Box(
+    # 5C: Explicitly placed inside canonical front-left 18x28 mm cutter exclusion zone
+    #     ([-128, -110] x [-128, -100] mm -> x=-124..-112, y=-124..-108)
+    cutter_hit = bd.Pos(-118.0, -116.0, 0.0) * bd.Box(
         12.0, 16.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
     )
     stl_cut = _export_stl(cutter_hit, tmp_path / "cutter_zone.stl")

@@ -38,6 +38,7 @@ from harness.topopt.spec import (
 
 TOPOPT_SPEC_JSON = "topopt_spec.json"
 TOPOPT_BC_PREVIEW_PNG = "bc_preview.png"
+TOPOPT_RESULT_PREVIEW_PNG = "topopt_preview.png"
 TOPOPT_DENSITY_NPZ = "density_field.npz"
 TOPOPT_ORGANIC_STL = "topopt_organic.stl"
 TOPOPT_REPORT_JSON = "topopt_report.json"
@@ -53,6 +54,8 @@ def run_topopt_job(
     keep_in_mesh_paths: Sequence[Path] = (),
     keep_out_mesh_paths: Sequence[Path] = (),
     non_design_step_path: Path | None = None,
+    max_wall_s: float | None = None,
+    center_xy: bool = False,
 ) -> TopOptReport:
     """Execute ``preview`` or ``solve`` topology optimization and persist canonical artifacts."""
     t_total_start = time.perf_counter()
@@ -108,7 +111,7 @@ def run_topopt_job(
             estimated_solve_s=est_s,
             metrics=None,
             history=[],
-            warnings=[],
+            warnings=list(grid.warnings),
             artifacts=artifacts,
             sha256=digests,
         )
@@ -116,13 +119,18 @@ def run_topopt_job(
         atomic_write_text(report_path, report.model_dump_json(indent=2) + "\n")
         return report
 
-    # 3. Full solve mode: SIMP + Langelaar + SA-AMG + postprocess
+    # 3. Full solve mode: SIMP + Langelaar + SA-AMG + postprocess + post-solve preview
     import numpy as np
 
     from harness.topopt.postprocess import load_mesh_or_step_trimesh, postprocess_topopt_result
+    from harness.topopt.preview import render_topopt_result_preview
     from harness.topopt.solver import solve_topology_optimization
 
-    solver_out = solve_topology_optimization(spec, profile=cal_profile)
+    solver_out = solve_topology_optimization(
+        spec,
+        profile=cal_profile,
+        max_wall_s=max_wall_s,
+    )
 
     # Save compressed density_field.npz atomically
     npz_buf = io.BytesIO()
@@ -146,7 +154,7 @@ def run_topopt_job(
     keep_in_loaded = [load_mesh_or_step_trimesh(p) for p in keep_in_mesh_paths]
     keep_out_loaded = [load_mesh_or_step_trimesh(p) for p in keep_out_mesh_paths]
 
-    # Extract watertight mesh & optional full iteration artifacts
+    # Extract watertight mask-aware mesh & optional full iteration artifacts
     post_res = postprocess_topopt_result(
         solver_out.xi,
         spec,
@@ -155,9 +163,12 @@ def run_topopt_job(
         keep_in_meshes=keep_in_loaded,
         keep_out_meshes=keep_out_loaded,
         seat_on_bed=True,
+        center_xy=center_xy,
         export_iteration_artifacts=export_iteration_artifacts,
         profile=cal_profile,
         non_design_step_path=non_design_step_path,
+        void_mask=solver_out.passive_void_mask,
+        solid_mask=solver_out.passive_solid_mask,
     )
     artifacts[TOPOPT_ORGANIC_STL] = TOPOPT_ORGANIC_STL
     digests[TOPOPT_ORGANIC_STL] = post_res.organic_stl_sha256
@@ -179,17 +190,50 @@ def run_topopt_job(
             artifacts[nd_step_file.name] = nd_step_file.name
             digests[nd_step_file.name] = sha256_file(nd_step_file)
 
-    elapsed_total = round(time.perf_counter() - t_total_start, 3)
-    final_metrics = solver_out.metrics.model_copy(
+    all_warnings: list[str] = list(solver_out.warnings)
+    for w_msg in post_res.warnings:
+        if w_msg not in all_warnings:
+            all_warnings.append(w_msg)
+
+    prelim_metrics = solver_out.metrics.model_copy(
         update={
-            "elapsed_total_s": elapsed_total,
             "triangle_count": post_res.triangle_count,
             "is_watertight": post_res.is_watertight,
             "is_manifold": post_res.is_manifold,
             "bbox_mm": post_res.bbox_mm,
             "z_min_mm": post_res.z_min_mm,
+            "overhang_area_pct": post_res.overhang_area_pct,
+            "max_overhang_deg": post_res.max_overhang_deg,
+            "component_count": post_res.component_count,
+            "dropped_island_count": post_res.dropped_island_count,
+            "bc_connected": post_res.bc_connected,
         }
     )
+
+    # Render 4-view shaded post-solve diagnostic sheet (topopt_preview.png + renders/ mirror)
+    result_preview_path = out_dir / TOPOPT_RESULT_PREVIEW_PNG
+    render_topopt_result_preview(
+        post_res.mesh,
+        spec,
+        grid,
+        result_preview_path,
+        metrics=prelim_metrics,
+        warnings_list=all_warnings,
+    )
+    result_preview_bytes = result_preview_path.read_bytes()
+    renders_result_preview_path = renders_dir / TOPOPT_RESULT_PREVIEW_PNG
+    atomic_write_bytes(renders_result_preview_path, result_preview_bytes)
+    artifacts[TOPOPT_RESULT_PREVIEW_PNG] = TOPOPT_RESULT_PREVIEW_PNG
+    artifacts[f"{IterationFiles.RENDERS_DIR}/{TOPOPT_RESULT_PREVIEW_PNG}"] = (
+        f"{IterationFiles.RENDERS_DIR}/{TOPOPT_RESULT_PREVIEW_PNG}"
+    )
+    digests[TOPOPT_RESULT_PREVIEW_PNG] = sha256_file(result_preview_path)
+    digests[f"{IterationFiles.RENDERS_DIR}/{TOPOPT_RESULT_PREVIEW_PNG}"] = sha256_file(
+        renders_result_preview_path
+    )
+
+    elapsed_total = round(time.perf_counter() - t_total_start, 3)
+    final_metrics = prelim_metrics.model_copy(update={"elapsed_total_s": elapsed_total})
 
     report = TopOptReport(
         mode="solve",
@@ -206,7 +250,7 @@ def run_topopt_job(
         estimated_solve_s=est_s,
         metrics=final_metrics,
         history=solver_out.history,
-        warnings=list(solver_out.warnings),
+        warnings=all_warnings,
         artifacts=artifacts,
         sha256=digests,
     )
@@ -241,6 +285,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Mesh/STEP file to boolean-subtract from the organic TopOpt solid (repeatable).",
     )
     parser.add_argument("--non-design-step", type=Path, default=None)
+    parser.add_argument(
+        "--max-wall-s",
+        type=float,
+        default=None,
+        help="Soft wall-clock solve budget (seconds) for graceful early-stop & crisp projection.",
+    )
+    parser.add_argument(
+        "--center-xy",
+        action="store_true",
+        default=False,
+        help=(
+            "Center standalone exported model.* / preview.glb in XY "
+            "(topopt_organic.stl stays in domain coords)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -257,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             non_design_step_path=(
                 args.non_design_step.resolve() if args.non_design_step is not None else None
             ),
+            max_wall_s=args.max_wall_s,
+            center_xy=bool(args.center_xy),
         )
     except TopOptDependencyError as exc:
         print(f"TopOptDependencyError: {exc}", file=sys.stderr)
@@ -282,6 +343,7 @@ __all__ = [
     "TOPOPT_DENSITY_NPZ",
     "TOPOPT_ORGANIC_STL",
     "TOPOPT_REPORT_JSON",
+    "TOPOPT_RESULT_PREVIEW_PNG",
     "TOPOPT_SPEC_JSON",
     "main",
     "run_topopt_job",

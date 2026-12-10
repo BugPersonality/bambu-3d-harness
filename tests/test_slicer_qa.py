@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 import zipfile
 from pathlib import Path
 
@@ -13,9 +14,22 @@ import build123d as bd
 import pytest
 
 from harness.cad_lib import export_iteration_artifacts
+from harness.cad_lib.profiles import default_calibration_profile
+from harness.config import (
+    EXTRUDER_CLEARANCE_DIST_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_RADIUS_MM,
+    resolve_repo_root,
+)
 from harness.contracts import Severity
+from harness.io_atomic import sha256_file
 from harness.validators.slicer_qa import (
+    _inspect_3mf_xy_bounds,
+    _prepare_bambu_p2s_profile_args,
+    _resolve_bambu_profile_chain,
+    _translate_3mf_to_plate_frame,
     detect_bambu_studio_cli,
+    extract_plate_objects_from_3mf,
     inject_model_into_template,
     parse_sliced_3mf,
     run_slicer_qa,
@@ -24,8 +38,15 @@ from harness.validators.slicer_qa import (
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "slicer"
 
 
+def test_p2s_extruder_clearance_config_defaults() -> None:
+    """Verify real Bambu Lab P2S 0.4 nozzle print-by-object clearance defaults in config.py."""
+    assert EXTRUDER_CLEARANCE_RADIUS_MM == 72.0
+    assert EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM == 32.5
+    assert EXTRUDER_CLEARANCE_DIST_TO_ROD_MM == 36.5
+
+
 def test_parse_sliced_3mf_normal_pla() -> None:
-    """Suite 7A: Clean single-color P2S PLA fixture parses as PASS with SHA-256."""
+    """Suite 7A: Clean single-color P2S PLA fixture parses as PASS with 0 color swaps."""
     fixture = FIXTURES_DIR / "normal_pla_p2s.gcode.3mf"
     report = parse_sliced_3mf(fixture)
 
@@ -44,8 +65,9 @@ def test_parse_sliced_3mf_normal_pla() -> None:
     assert len(report.filament_usage) == 1
     assert report.filament_usage[0].slot == 1
     assert report.filament_usage[0].color_hex == "#F4D03F"
-    assert report.toolchanges == ["M620 S0A"]
-    assert report.toolchange_count == 1
+    # Initial load M620 S0A is NOT a color swap
+    assert report.toolchanges == []
+    assert report.toolchange_count == 0
 
 
 def test_parse_sliced_3mf_high_flush_35_pct_warns() -> None:
@@ -61,8 +83,9 @@ def test_parse_sliced_3mf_high_flush_35_pct_warns() -> None:
     assert report.flush_warning is True
     assert len(report.filament_usage) == 3
     assert any(w.code == "AMS_FLUSH_HIGH" and w.severity is Severity.WARN for w in report.warnings)
-    assert report.toolchanges == ["M620 S0A", "M620 S1A", "M620 S2A", "M620 S0A", "M620 S1A"]
-    assert report.toolchange_count == 5
+    # Initial load S0A skipped; 4 real transitions S0A->S1A->S2A->S0A->S1A
+    assert report.toolchanges == ["M620 S1A", "M620 S2A", "M620 S0A", "M620 S1A"]
+    assert report.toolchange_count == 4
 
 
 def test_parse_sliced_3mf_floating_region_warning_hard_fails() -> None:
@@ -80,7 +103,7 @@ def test_parse_sliced_3mf_floating_region_warning_hard_fails() -> None:
 
 
 def test_parse_sliced_3mf_multicolor_m620_swaps_and_comment_filtering() -> None:
-    """Suite 7D: Multi-color M620 S0A..S2A extraction ignores comments and M620 S255 unloads."""
+    """Suite 7D: Multi-color M620 swaps count transitions only and ignore comments/S255."""
     fixture = FIXTURES_DIR / "multicolor_m620_swaps.gcode.3mf"
     report = parse_sliced_3mf(fixture)
 
@@ -89,8 +112,9 @@ def test_parse_sliced_3mf_multicolor_m620_swaps_and_comment_filtering() -> None:
     assert report.layer_count == 120
     assert report.flush_ratio == pytest.approx(2.4 / 32.0, abs=1e-3)
     assert report.flush_warning is False
-    assert report.toolchanges == ["M620 S0A", "M620 S1A", "M620 S2A"]
-    assert report.toolchange_count == 3
+    # S0A (initial load) -> S1A (swap 1) -> S2A (swap 2)
+    assert report.toolchanges == ["M620 S1A", "M620 S2A"]
+    assert report.toolchange_count == 2
     assert [f.slot for f in report.filament_usage] == [1, 2, 3]
     assert [f.color_hex for f in report.filament_usage] == ["#F4D03F", "#F8F9FA", "#DC2626"]
 
@@ -111,7 +135,7 @@ def test_run_slicer_qa_honest_unavailable_when_binary_absent(tmp_path: Path) -> 
 
 
 def test_template_injection_and_cli_pipeline_with_mock_cli(tmp_path: Path) -> None:
-    """Verify template 3MF injection (.3mf and .stl) and end-to-end CLI invocation."""
+    """Verify template 3MF injection (.3mf and .stl), cwd/--outputdir isolation, and mock CLI."""
     box = bd.Box(24.0, 18.0, 12.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
     res = export_iteration_artifacts(box, tmp_path / "iter", material="pla_basic")
 
@@ -136,17 +160,22 @@ def test_template_injection_and_cli_pipeline_with_mock_cli(tmp_path: Path) -> No
         model_xml = zf.read("3D/3dmodel.model").decode("utf-8")
         assert "<vertices>" in model_xml and "<triangles>" in model_xml
 
-    # Mock executable BambuStudio CLI copying our multicolor fixture to --export-3mf target
+    # Mock executable BambuStudio CLI recording cwd & --outputdir and writing result.json in cwd
     fixture_src = FIXTURES_DIR / "multicolor_m620_swaps.gcode.3mf"
+    probe_log = tmp_path / "cli_probe.txt"
     mock_cli = tmp_path / "mock_bambu_cli.sh"
     mock_cli.write_text(
         "#!/bin/sh\n"
         "OUT=''\n"
+        "OUTDIR=''\n"
         "while [ $# -gt 0 ]; do\n"
         "  if [ \"$1\" = '--export-3mf' ]; then shift; OUT=\"$1\"; fi\n"
+        "  if [ \"$1\" = '--outputdir' ]; then shift; OUTDIR=\"$1\"; fi\n"
         "  shift\n"
         "done\n"
-        f"cp \"{fixture_src}\" \"$OUT\"\n",
+        f"printf '%s\\n%s\\n' \"$(pwd)\" \"$OUTDIR\" > \"{probe_log}\"\n"
+        "printf '{\"return_code\": 0, \"error_string\": \"Success.\"}' > result.json\n"
+        f"cp \"{fixture_src}\" \"$OUTDIR/$OUT\"\n",
         encoding="utf-8",
     )
     os.chmod(mock_cli, os.stat(mock_cli).st_mode | stat.S_IXUSR)
@@ -162,9 +191,638 @@ def test_template_injection_and_cli_pipeline_with_mock_cli(tmp_path: Path) -> No
     assert out_plate.is_file()
     assert report.ok is True
     assert report.status == "pass"
-    assert report.toolchange_count == 3
+    assert report.toolchange_count == 2
     assert report.model_sha256 == res.threemf_sha256
     assert report.plate_sha256 is not None and len(report.plate_sha256) == 64
+
+    # Verify cwd and --outputdir matched the isolated temp dir and NO result.json leaked
+    logged_cwd, logged_outdir = probe_log.read_text(encoding="utf-8").splitlines()
+    assert Path(logged_cwd).resolve() == Path(logged_outdir).resolve()
+    assert Path(logged_cwd).resolve() != resolve_repo_root().resolve()
+    assert not (resolve_repo_root() / "result.json").exists()
+
+
+def test_cli_failure_result_json_parsing_collision_and_outside_volume(tmp_path: Path) -> None:
+    """Subprocess non-zero exit parses tmp_root/result.json into structured SlicerWarnings."""
+    box = bd.Box(20.0, 20.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res = export_iteration_artifacts(box, tmp_path / "iter", material="pla_basic")
+
+    # 1. Print-by-object toolhead collision: return_code=-63, POSIX exit=193
+    cli_collision = tmp_path / "mock_collision.sh"
+    cli_collision.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF' > result.json\n"
+        "{\n"
+        '  "return_code": -63,\n'
+        '  "return_code_string": "CLI_SLICING_BY_OBJECT_COLLISION",\n'
+        '  "error_string": "Object conflicts were detected when using print-by-object mode."\n'
+        "}\n"
+        "EOF\n"
+        "exit 193\n",
+        encoding="utf-8",
+    )
+    os.chmod(cli_collision, os.stat(cli_collision).st_mode | stat.S_IXUSR)
+
+    rep_col = run_slicer_qa(
+        res.threemf_path,
+        out_plate_path=tmp_path / "col.gcode.3mf",
+        template_path=tmp_path / "missing_tpl.3mf",
+        cli_path=cli_collision,
+        print_sequence="by object",
+    )
+    assert rep_col.ok is False
+    assert rep_col.status == "fail"
+    assert any(
+        w.code == "CLI_SLICING_BY_OBJECT_COLLISION" and w.is_hard_fail for w in rep_col.warnings
+    )
+    assert "Object conflicts were detected" in rep_col.message
+    assert not (resolve_repo_root() / "result.json").exists()
+
+    # 2. Outside print volume: return_code=-50, POSIX exit=206
+    cli_oob = tmp_path / "mock_oob.sh"
+    cli_oob.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF' > result.json\n"
+        "{\n"
+        '  "return_code": -50,\n'
+        '  "error_string": "One of the plate is empty or has no object fully inside it."\n'
+        "}\n"
+        "EOF\n"
+        "exit 206\n",
+        encoding="utf-8",
+    )
+    os.chmod(cli_oob, os.stat(cli_oob).st_mode | stat.S_IXUSR)
+
+    rep_oob = run_slicer_qa(
+        res.threemf_path,
+        out_plate_path=tmp_path / "oob.gcode.3mf",
+        template_path=tmp_path / "missing_tpl.3mf",
+        cli_path=cli_oob,
+    )
+    assert rep_oob.ok is False
+    assert rep_oob.status == "fail"
+    assert any(w.code == "CLI_OUTSIDE_PRINT_VOLUME" and w.is_hard_fail for w in rep_oob.warnings)
+    assert "no object fully inside" in rep_oob.message
+    assert not (resolve_repo_root() / "result.json").exists()
+
+
+def test_bambu_profile_flattener_resolves_inherits_include_and_ssot_overrides(
+    tmp_path: Path,
+) -> None:
+    """Recursive inherits+include flattener preserves from='system' and distinct slot names."""
+    profiles_root = tmp_path / "BBL"
+    for sub in ("machine", "process", "filament"):
+        (profiles_root / sub).mkdir(parents=True)
+
+    (profiles_root / "machine" / "base_machine.json").write_text(
+        json.dumps(
+            {
+                "type": "machine",
+                "name": "base_machine",
+                "from": "system",
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+                "machine_start_gcode": "; base start",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "machine" / "p2s_start_tpl.json").write_text(
+        json.dumps(
+            {
+                "name": "p2s_start_tpl",
+                "instantiation": "false",
+                "machine_start_gcode": "; p2s start",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "machine" / "Bambu Lab P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "machine",
+                "name": "Bambu Lab P2S 0.4 nozzle",
+                "inherits": "base_machine",
+                "include": ["p2s_start_tpl"],
+                "from": "system",
+                "instantiation": "true",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "process" / "base_proc.json").write_text(
+        json.dumps(
+            {
+                "type": "process",
+                "name": "base_proc",
+                "from": "system",
+                "wall_loops": "2",
+                "sparse_infill_pattern": "grid",
+                "xy_hole_compensation": "0.1",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "process" / "0.20mm Standard @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "process",
+                "name": "0.20mm Standard @BBL P2S",
+                "inherits": "base_proc",
+                "from": "system",
+                "layer_height": "0.2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "base_pla.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "base_pla",
+                "from": "system",
+                "filament_density": ["1.26"],
+                "filament_type": ["PLA"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PLA Basic @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PLA Basic @BBL P2S",
+                "inherits": "base_pla",
+                "from": "system",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PETG-CF @BBL P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PETG-CF @BBL P2S 0.4 nozzle",
+                "from": "system",
+                "filament_density": ["1.27"],
+                "filament_type": ["PETG-CF"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    flat_machine = _resolve_bambu_profile_chain(
+        profiles_root, "machine", "Bambu Lab P2S 0.4 nozzle.json"
+    )
+    assert flat_machine["printable_area"] == ["0x0", "256x0", "256x256", "0x256"]
+    assert flat_machine["machine_start_gcode"] == "; p2s start"
+    assert flat_machine["from"] == "system"
+    assert "inherits" not in flat_machine
+    assert "include" not in flat_machine
+
+    cal = default_calibration_profile()
+    out_dir = tmp_path / "flat_out"
+    cli_args = _prepare_bambu_p2s_profile_args(
+        profiles_root,
+        out_dir,
+        model_3mf=None,
+        profile=cal,
+        print_sequence="by object",
+    )
+    assert cli_args[0] == "--load-settings"
+    assert cli_args[2] == "--load-filaments"
+
+    m_path, p_path = [Path(p) for p in cli_args[1].split(";")]
+    m_cfg = json.loads(m_path.read_text(encoding="utf-8"))
+    p_cfg = json.loads(p_path.read_text(encoding="utf-8"))
+    assert m_cfg["from"] == "system"
+    assert m_cfg["curr_bed_type"] == "Textured PEI Plate"
+    assert m_cfg["extruder_clearance_radius"] == "72"
+    assert m_cfg["extruder_clearance_height_to_rod"] == "32.5"
+    assert m_cfg["extruder_clearance_dist_to_rod"] == "36.5"
+
+    assert p_cfg["from"] == "system"
+    assert p_cfg["xy_hole_compensation"] == "0"
+    assert p_cfg["sparse_infill_pattern"] == "gyroid"
+    assert p_cfg["curr_bed_type"] == "Textured PEI Plate"
+    assert p_cfg["wall_loops"] == "3"
+    assert p_cfg["print_sequence"] == "by object"
+
+    fil_paths = [Path(p) for p in cli_args[3].split(";")]
+    assert len(fil_paths) == 4
+    fil_names = [json.loads(fp.read_text(encoding="utf-8"))["name"] for fp in fil_paths]
+    # All slot names MUST be distinct (prevents Bambu Studio CLI rc=156)
+    assert len(set(fil_names)) == 4
+    for fp in fil_paths:
+        assert json.loads(fp.read_text(encoding="utf-8"))["from"] == "system"
+
+
+def test_centered_3mf_auto_translation_without_mutating_canonical_model(tmp_path: Path) -> None:
+    """Centered [-62..+62, -80..+80] 3MF shifts to [66..190, 48..208] without mutating source."""
+    box = bd.Box(124.0, 160.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res = export_iteration_artifacts(box, tmp_path / "centered", material="pla_basic")
+    orig_sha = sha256_file(res.threemf_path)
+
+    bounds_before = _inspect_3mf_xy_bounds(res.threemf_path)
+    assert bounds_before is not None
+    assert bounds_before == pytest.approx((-62.0, 62.0, -80.0, 80.0), abs=0.05)
+
+    shifted_path, was_shifted = _translate_3mf_to_plate_frame(
+        res.threemf_path, tmp_path / "working.3mf"
+    )
+    assert was_shifted is True
+    assert shifted_path == tmp_path / "working.3mf"
+    assert sha256_file(res.threemf_path) == orig_sha  # Canonical model.3mf never mutated!
+
+    bounds_after = _inspect_3mf_xy_bounds(shifted_path)
+    assert bounds_after is not None
+    assert bounds_after == pytest.approx((66.0, 190.0, 48.0, 208.0), abs=0.05)
+
+    # Idempotent: running again on already-positive plate coords does NOT double-shift
+    again_path, shifted_again = _translate_3mf_to_plate_frame(
+        shifted_path, tmp_path / "working2.3mf"
+    )
+    assert shifted_again is False
+    assert again_path == shifted_path
+
+    # Oversized 300 mm model is NOT silently shifted into bounds
+    big = bd.Box(300.0, 40.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res_big = export_iteration_artifacts(big, tmp_path / "big", material="pla_basic")
+    big_out, big_shifted = _translate_3mf_to_plate_frame(
+        res_big.threemf_path, tmp_path / "big_work.3mf"
+    )
+    assert big_shifted is False
+    assert big_out == res_big.threemf_path
+
+    # Production OPC 3MF (3D/Objects/object_1.model via p:path + <components>) also works cleanly
+    opc_3mf = tmp_path / "opc_centered.3mf"
+    with zipfile.ZipFile(opc_3mf, "w") as zf:
+        zf.writestr(
+            "3D/Objects/object_1.model",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'unit="millimeter"><resources><object id="1" type="model"><mesh><vertices>'
+            '<vertex x="-20" y="-30" z="0"/><vertex x="20" y="30" z="10"/>'
+            "</vertices><triangles/></mesh></object></resources><build/></model>",
+        )
+        zf.writestr(
+            "3D/3dmodel.model",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" '
+            'unit="millimeter"><resources><object id="2" type="model"><components>'
+            '<component p:path="/3D/Objects/object_1.model" objectid="1"/>'
+            "</components></object></resources>"
+            '<build><item objectid="2"/></build></model>',
+        )
+    assert _inspect_3mf_xy_bounds(opc_3mf) == pytest.approx((-20.0, 20.0, -30.0, 30.0))
+    opc_shifted, opc_did_shift = _translate_3mf_to_plate_frame(
+        opc_3mf, tmp_path / "opc_shifted.3mf"
+    )
+    assert opc_did_shift is True
+    assert _inspect_3mf_xy_bounds(opc_shifted) == pytest.approx((108.0, 148.0, 98.0, 158.0))
+
+
+def test_strip_partial_project_settings_when_load_settings_used(tmp_path: Path) -> None:
+    """Defense-in-depth: strip partial Metadata/project_settings.config when using --load-settings.
+
+    Prevents Bambu Studio 02.09.02.62 SIGSEGV inside Slic3r::CLI::run on partial/legacy
+    project_settings.config while still extracting filament hints and preserving model_settings.
+    """
+    # 1. Direct helper: strips project_settings even when mesh is already in positive plate coords
+    partial_ps = json.dumps(
+        {
+            "printer_model": "Bambu Lab P2S",
+            "filament_type": ["PLA", "PLA"],
+            "filament_colour": ["#112233", "#AABBCC"],
+            # Deliberately omits printer_settings_id, print_settings_id, printable_height,
+            # and filament_extruder_variant (the exact Bambu Studio 02.09 SIGSEGV trigger).
+        }
+    )
+    model_settings = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<config><object id="1"><metadata key="name" value="part_0"/>'
+        '<metadata key="extruder" value="2"/></object></config>'
+    )
+    pos_3mf = tmp_path / "positive_partial.3mf"
+    with zipfile.ZipFile(pos_3mf, "w") as zf:
+        zf.writestr(
+            "3D/3dmodel.model",
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<model xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+            'unit="millimeter"><resources><object id="1" type="model"><mesh><vertices>'
+            '<vertex x="100" y="100" z="0"/><vertex x="150" y="150" z="10"/>'
+            "</vertices><triangles/></mesh></object></resources>"
+            '<build><item objectid="1"/></build></model>',
+        )
+        zf.writestr("Metadata/model_settings.config", model_settings)
+        zf.writestr("Metadata/project_settings.config", partial_ps)
+
+    orig_sha = sha256_file(pos_3mf)
+    cleaned_path, was_shifted = _translate_3mf_to_plate_frame(
+        pos_3mf, tmp_path / "cleaned.3mf", strip_project_settings=True
+    )
+    assert was_shifted is False
+    assert cleaned_path == tmp_path / "cleaned.3mf"
+    assert sha256_file(pos_3mf) == orig_sha  # Canonical model.3mf never mutated
+    with zipfile.ZipFile(cleaned_path, "r") as zf:
+        lower_names = {n.lower() for n in zf.namelist()}
+        assert "metadata/project_settings.config" not in lower_names
+        assert "metadata/model_settings.config" in lower_names
+        assert "3d/3dmodel.model" in lower_names
+
+    # 2. Full run_slicer_qa with synthetic bundled BBL profiles + mock CLI (zero live CLI calls):
+    #    - reads filament hints (#112233, #AABBCC) BEFORE stripping
+    #    - passes stripped working.3mf (no Metadata/project_settings.config) to CLI
+    fake_app = tmp_path / "FakeBambu.app" / "Contents"
+    profiles_root = fake_app / "Resources" / "profiles" / "BBL"
+    for sub in ("machine", "process", "filament"):
+        (profiles_root / sub).mkdir(parents=True)
+    (profiles_root / "machine" / "Bambu Lab P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "machine",
+                "name": "Bambu Lab P2S 0.4 nozzle",
+                "from": "system",
+                "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "process" / "0.20mm Standard @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "process",
+                "name": "0.20mm Standard @BBL P2S",
+                "from": "system",
+                "layer_height": "0.2",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PLA Basic @BBL P2S.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PLA Basic @BBL P2S",
+                "from": "system",
+                "filament_type": ["PLA"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (profiles_root / "filament" / "Bambu PETG-CF @BBL P2S 0.4 nozzle.json").write_text(
+        json.dumps(
+            {
+                "type": "filament",
+                "name": "Bambu PETG-CF @BBL P2S 0.4 nozzle",
+                "from": "system",
+                "filament_type": ["PETG-CF"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_3mf = tmp_path / "cli_received.3mf"
+    captured_fils = tmp_path / "cli_filaments.json"
+    fixture_src = FIXTURES_DIR / "normal_pla_p2s.gcode.3mf"
+    mock_cli = fake_app / "MacOS" / "BambuStudio"
+    mock_cli.parent.mkdir(parents=True)
+    mock_cli.write_text(
+        "#!/bin/sh\n"
+        "OUT=''\n"
+        "OUTDIR=''\n"
+        "FILS=''\n"
+        "LAST=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    --export-3mf) shift; OUT=\"$1\" ;;\n"
+        "    --outputdir) shift; OUTDIR=\"$1\" ;;\n"
+        "    --load-filaments) shift; FILS=\"$1\" ;;\n"
+        "    *) LAST=\"$1\" ;;\n"
+        "  esac\n"
+        "  shift\n"
+        "done\n"
+        f"cp \"$LAST\" \"{captured_3mf}\"\n"
+        f"\"{sys.executable}\" -c 'import json, pathlib, sys; "
+        f"paths=[p for p in sys.argv[1].split(\";\") if p]; "
+        f"cols=[json.loads(pathlib.Path(p).read_text())[\"filament_colour\"][0] for p in paths]; "
+        f"pathlib.Path(sys.argv[2]).write_text(json.dumps(cols))' \"$FILS\" \"{captured_fils}\"\n"
+        f"cp \"{fixture_src}\" \"$OUTDIR/$OUT\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(mock_cli, os.stat(mock_cli).st_mode | stat.S_IXUSR)
+
+    report = run_slicer_qa(
+        pos_3mf,
+        out_plate_path=tmp_path / "out.gcode.3mf",
+        template_path=tmp_path / "nonexistent_tpl.3mf",
+        cli_path=mock_cli,
+    )
+    assert report.ok is True
+    assert captured_3mf.is_file()
+    with zipfile.ZipFile(captured_3mf, "r") as zf:
+        cli_members = {n.lower() for n in zf.namelist()}
+        assert "metadata/project_settings.config" not in cli_members
+        assert "metadata/model_settings.config" in cli_members
+    # Hints from the original partial project_settings.config were preserved in --load-filaments!
+    loaded_colors = json.loads(captured_fils.read_text(encoding="utf-8"))
+    assert loaded_colors[:2] == ["#112233", "#AABBCC"]
+    assert sha256_file(pos_3mf) == orig_sha
+
+
+def test_bambu_0209_parser_fixes_flush_toolchanges_objects_regex_and_no_false_pass(
+    tmp_path: Path,
+) -> None:
+    """Verify all 5 real Bambu Studio 02.09.02.62 parser and validation fixes."""
+    cal = default_calibration_profile()
+
+    # 1. Real 02.09.02.62 2-color archive:
+    #    - slice_info omits flush_g -> integrated from FLUSH_START..FLUSH_END + Prime tower
+    #    - 4245.6 mm flush + 728.0 mm prime tower on 59.85 g total -> 25.2% -> AMS_FLUSH_HIGH!
+    #    - plate_1.json IDs (63, 64, 1000=wipe_tower) differ from slice_info identify_id (8, 12)
+    #    - M620 S0A (initial load) -> S1A -> S0A -> 2 transitions
+    #    - Version without 'generated by ' and comma-separated weights in G-code
+    two_color_3mf = tmp_path / "bambu_0209_2color.gcode.3mf"
+    slice_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<config>"
+        '<header><header_item key="X-BBL-Client-Version" value="02.09.02.62"/></header>'
+        "<plate>"
+        '<metadata key="prediction" value="7792"/>'
+        '<metadata key="weight" value="59.85"/>'
+        '<metadata key="label_object_enabled" value="true"/>'
+        '<object identify_id="8" name="gothic_nameplate_ams_2color" skipped="false"/>'
+        '<object identify_id="12" name="heavy_duty_hook_1_black" skipped="false"/>'
+        '<filament id="1" type="PLA" color="#282D35" used_m="10.94" used_g="33.14"/>'
+        '<filament id="2" type="PLA" color="#F3F5F8" used_m="8.81" used_g="26.71"/>'
+        "</plate></config>"
+    )
+    plate_json = {
+        "bbox_objects": [
+            {
+                "id": 63,
+                "name": "gothic_nameplate_ams_2color",
+                "bbox": [50.25, 55.98, 205.75, 92.02],
+                "area": 5603.33,
+            },
+            {
+                "id": 64,
+                "name": "heavy_duty_hook_1_black",
+                "bbox": [23.8, 159.8, 85.2, 188.2],
+                "area": 942.21,
+            },
+            {
+                "id": 1000,
+                "name": "wipe_tower",
+                "bbox": [11.78, 216.8, 39.21, 243.58],
+                "area": 0.0,
+            },
+        ]
+    }
+    proj_cfg = {
+        "printer_model": "Bambu Lab P2S",
+        "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+        "curr_bed_type": "Textured PEI Plate",
+        "xy_hole_compensation": "0",
+        "sparse_infill_pattern": "gyroid",
+    }
+    gcode_text = "\n".join(
+        [
+            "; BambuStudio 02.09.02.62",
+            "; model printing time: 2h 9m 32s; total estimated time: 2h 9m 52s",
+            "; total layer number: 80",
+            "; total filament weight [g] : 33.14,26.71",
+            "M83",
+            "M620 S0A",
+            "M620 S0A",  # duplicate load in P2S start gcode -> NOT a swap
+            "; FEATURE: Prime tower",
+            "G1 X20 Y220 E364.0",
+            "M620 S1A",  # swap #1
+            "; FLUSH_START",
+            "G1 E2122.8 F500",
+            "G1 E-2.0 F1800",  # negative retract must not subtract
+            "; FLUSH_END",
+            "G1 X30 Y220 E364.0",  # still in Prime tower after FLUSH_END
+            "; FEATURE: Outer wall",
+            "G1 X50 Y50 E120.0",
+            "M620 S0A",  # swap #2
+            "; FLUSH_START",
+            "G1 E2122.8 F500",
+            "; FLUSH_END",
+            "M620 S255",
+        ]
+    )
+    with zipfile.ZipFile(two_color_3mf, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", slice_xml)
+        zf.writestr("Metadata/plate_1.json", json.dumps(plate_json))
+        zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg))
+        zf.writestr("Metadata/plate_1.gcode", gcode_text)
+
+    rep_2c = parse_sliced_3mf(two_color_3mf, profile=cal)
+    assert rep_2c.ok is True
+    assert rep_2c.status == "warn"
+    assert rep_2c.slicer_version == "02.09.02.62"
+    assert rep_2c.total_weight_g == pytest.approx(59.85)
+    # 4245.6 mm flush + 728.0 mm prime tower ~= 15.075 g -> 25.2% > 25%
+    assert rep_2c.total_flush_g == pytest.approx(15.075, abs=0.05)
+    assert rep_2c.flush_ratio == pytest.approx(0.2519, abs=0.002)
+    assert rep_2c.flush_warning is True
+    assert any(w.code == "AMS_FLUSH_HIGH" for w in rep_2c.warnings)
+    assert rep_2c.toolchanges == ["M620 S1A", "M620 S0A"]
+    assert rep_2c.toolchange_count == 2
+
+    # _merge_plate_objects joined by name fallback preserving identify_id & omitting wipe_tower
+    assert len(rep_2c.plate_objects) == 2
+    assert [o.identify_id for o in rep_2c.plate_objects] == [8, 12]
+    assert rep_2c.plate_objects[0].bbox_mm == (50.25, 55.98, 205.75, 92.02)
+    assert rep_2c.plate_objects[0].area_mm2 == pytest.approx(5603.33)
+    assert rep_2c.plate_objects[1].bbox_mm == (23.8, 159.8, 85.2, 188.2)
+    assert all(o.name != "wipe_tower" for o in rep_2c.plate_objects)
+
+    lbl, extracted_objs = extract_plate_objects_from_3mf(two_color_3mf)
+    assert lbl is True and len(extracted_objs) == 2
+    assert extracted_objs[0].bbox_mm == (50.25, 55.98, 205.75, 92.02)
+
+    # 2. G-code-only fallback (no slice_info): comma-separated weight + version + M82 + VFLUSH
+    gcode_only_3mf = tmp_path / "gcode_only_0209.gcode.3mf"
+    gcode_only = "\n".join(
+        [
+            "; BambuStudio 02.09.02.62",
+            "; model printing time: 2h 9m 32s; total estimated time: 2h 9m 52s",
+            "; total layer number: 80",
+            "; total filament weight [g] : 33.14,26.71",
+            "M82",
+            "G92 E0",
+            "M620 S0A",
+            "; VFLUSH_START",
+            ";VG1 E41.5 F523",
+            ";VG1 E58.5 F523",
+            "; VFLUSH_END",
+            "; FEATURE: Prime tower",
+            "G1 X10 Y10 E50.0",
+            "G1 X20 Y10 E100.0",
+        ]
+    )
+    with zipfile.ZipFile(gcode_only_3mf, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", gcode_only)
+
+    rep_gc = parse_sliced_3mf(gcode_only_3mf, profile=cal)
+    assert rep_gc.ok is True
+    assert rep_gc.status == "pass"
+    assert rep_gc.slicer_version == "02.09.02.62"
+    assert rep_gc.estimated_time_s == 7792
+    assert rep_gc.total_weight_g == pytest.approx(59.85)
+    assert rep_gc.toolchange_count == 0
+    # 100 mm VFLUSH + 100 mm absolute Prime tower = 200 mm @ 1.24 g/cm^3 ~= 0.5965 g
+    assert rep_gc.total_flush_g == pytest.approx(0.5965, abs=0.01)
+
+    # 3. No silent false-PASS: 200x200 Cool Plate 0.0 g fallback MUST hard-fail!
+    fallback_bad_3mf = tmp_path / "fallback_200x200_0g.gcode.3mf"
+    with zipfile.ZipFile(fallback_bad_3mf, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            "<config><plate>"
+            '<metadata key="prediction" value="3943"/>'
+            '<metadata key="weight" value=""/>'
+            '<filament id="1" type="PLA" used_m="15.10" used_g="0.00"/>'
+            "</plate></config>",
+        )
+        zf.writestr(
+            "Metadata/project_settings.config",
+            json.dumps(
+                {
+                    "printable_area": ["0x0", "200x0", "200x200", "0x200"],
+                    "curr_bed_type": "Cool Plate",
+                    "xy_hole_compensation": "0",
+                    "sparse_infill_pattern": "cubic",
+                }
+            ),
+        )
+        zf.writestr(
+            "Metadata/plate_1.gcode",
+            "; BambuStudio 02.09.02.62\n; total layer number: 80\n",
+        )
+
+    rep_bad = parse_sliced_3mf(fallback_bad_3mf, profile=cal)
+    assert rep_bad.ok is False
+    assert rep_bad.status == "fail"
+    bad_codes = {w.code for w in rep_bad.warnings}
+    assert "PRINTABLE_AREA_MISMATCH" in bad_codes
+    assert "SLICE_ZERO_WEIGHT" in bad_codes
+    assert "BED_TYPE_MISMATCH" in bad_codes
+
+    # 4. Zero layers MUST hard-fail!
+    zero_layers_3mf = tmp_path / "zero_layers.gcode.3mf"
+    with zipfile.ZipFile(zero_layers_3mf, "w") as zf:
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<config><plate><metadata key="weight" value="10.0"/>'
+            '<filament id="1" type="PLA" used_m="3.3" used_g="10.0"/></plate></config>',
+        )
+        zf.writestr("Metadata/plate_1.gcode", "; BambuStudio 02.09.02.62\nG28\n")
+    rep_zl = parse_sliced_3mf(zero_layers_3mf, profile=cal)
+    assert rep_zl.ok is False and rep_zl.status == "fail"
+    assert any(w.code == "SLICE_ZERO_LAYERS" and w.is_hard_fail for w in rep_zl.warnings)
 
 
 def test_xml_xxe_malformed_and_zip_slip_safety(tmp_path: Path) -> None:
@@ -176,7 +834,7 @@ def test_xml_xxe_malformed_and_zip_slip_safety(tmp_path: Path) -> None:
             "Metadata/slice_info.config",
             '<?xml version="1.0"?>'
             '<!DOCTYPE config [<!ENTITY bomb "expanded">]>'
-            "<config><plate><metadata key=\"prediction\" value=\"10\"/></plate></config>",
+            '<config><plate><metadata key="prediction" value="10"/></plate></config>',
         )
     rep_xxe = parse_sliced_3mf(xxe_3mf)
     assert rep_xxe.ok is False
@@ -211,7 +869,6 @@ def test_bambu_structured_template_strips_stale_opc_rels_and_slice_artifacts(
     tmp_path: Path,
 ) -> None:
     """Warning 4: Template injection cleans stale 3D/Objects rels, plate G-code, and old IDs."""
-    # Construct a realistic Bambu-structured template with production objects, rels, & stale slice
     tpl_path = tmp_path / "bambu_p2s_template.3mf"
     with zipfile.ZipFile(tpl_path, "w") as zf:
         zf.writestr("[Content_Types].xml", "<Types/>")
@@ -330,3 +987,162 @@ def test_parse_sliced_3mf_project_settings_and_mixed_materials_interlocks(tmp_pa
         and w.severity is Severity.CRITICAL
         for w in rep_mixed.warnings
     )
+
+
+@pytest.mark.live_bambu
+@pytest.mark.skipif(
+    detect_bambu_studio_cli() is None,
+    reason="BambuStudio.app CLI not installed on this host",
+)
+def test_live_bambu_studio_cli_end_to_end_p2s_slicing(tmp_path: Path) -> None:
+    """Live macOS BambuStudio CLI verification: auto-profiles, shift, by-object, zero leak."""
+    cal = default_calibration_profile()
+    repo_result_json = resolve_repo_root() / "result.json"
+    assert not repo_result_json.exists()
+
+    # 1. Centered negative-XY single-color part (NO p2s_base_template.3mf!)
+    box = bd.Box(80.0, 60.0, 14.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    exp_single = export_iteration_artifacts(box, tmp_path / "single", material="pla_basic")
+    orig_sha = exp_single.threemf_sha256
+
+    rep_single = run_slicer_qa(
+        exp_single.threemf_path,
+        out_plate_path=tmp_path / "single" / "plate.gcode.3mf",
+        template_path=tmp_path / "nonexistent_template.3mf",
+        profile=cal,
+    )
+    assert rep_single.ok is True
+    assert rep_single.status == "pass"
+    assert rep_single.layer_count == 70
+    assert rep_single.total_weight_g > 10.0
+    assert rep_single.toolchange_count == 0
+    assert len(rep_single.plate_objects) == 1
+    assert rep_single.plate_objects[0].bbox_mm == pytest.approx((88.0, 98.0, 168.0, 158.0), abs=0.5)
+    assert sha256_file(exp_single.threemf_path) == orig_sha
+    assert not repo_result_json.exists()
+
+    # 2. Close 2-object print-by-object -> structured CLI_SLICING_BY_OBJECT_COLLISION (-63)
+    b1 = bd.Box(40.0, 40.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((-28.0, 0.0, 0.0))
+    )
+    b2 = bd.Box(40.0, 40.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((28.0, 0.0, 0.0))
+    )
+    exp_col = export_iteration_artifacts(
+        bd.Compound([b1, b2]),
+        tmp_path / "close_by_obj",
+        material="pla_basic",
+        part_slots=[1, 2],
+    )
+    rep_col = run_slicer_qa(
+        exp_col.threemf_path,
+        out_plate_path=tmp_path / "close_by_obj" / "plate.gcode.3mf",
+        template_path=tmp_path / "nonexistent_template.3mf",
+        profile=cal,
+        print_sequence="by object",
+    )
+    assert rep_col.ok is False
+    assert rep_col.status == "fail"
+    assert any(
+        w.code == "CLI_SLICING_BY_OBJECT_COLLISION" and w.is_hard_fail for w in rep_col.warnings
+    )
+    assert not repo_result_json.exists()
+
+    # 3. Wide 2-object print-by-object (slots 1 & 2) -> PASS with 1 color swap & populated bboxes
+    b3 = bd.Box(30.0, 30.0, 14.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((-72.0, 0.0, 0.0))
+    )
+    b4 = bd.Box(30.0, 30.0, 14.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((72.0, 0.0, 0.0))
+    )
+    exp_wide = export_iteration_artifacts(
+        bd.Compound([b3, b4]),
+        tmp_path / "wide_by_obj",
+        material="pla_basic",
+        part_slots=[1, 2],
+    )
+    rep_wide = run_slicer_qa(
+        exp_wide.threemf_path,
+        out_plate_path=tmp_path / "wide_by_obj" / "plate.gcode.3mf",
+        template_path=tmp_path / "nonexistent_template.3mf",
+        profile=cal,
+        print_sequence="by object",
+    )
+    assert rep_wide.ok is True
+    assert rep_wide.status == "pass"
+    assert rep_wide.toolchange_count == 1
+    assert [f.slot for f in rep_wide.filament_usage] == [1, 2]
+    assert len(rep_wide.plate_objects) == 2
+    assert all(o.bbox_mm is not None and o.area_mm2 is not None for o in rep_wide.plate_objects)
+    assert not repo_result_json.exists()
+
+    # 4. Small 2-color by-layer -> high AMS flush triggers AMS_FLUSH_HIGH via real VFLUSH/prime
+    s1 = bd.Box(14.0, 14.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((-14.0, 0.0, 0.0))
+    )
+    s2 = bd.Box(14.0, 14.0, 8.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).locate(
+        bd.Location((14.0, 0.0, 0.0))
+    )
+    exp_2c = export_iteration_artifacts(
+        bd.Compound([s1, s2]),
+        tmp_path / "high_flush_live",
+        material="pla_basic",
+        part_slots=[1, 2],
+    )
+    rep_2c = run_slicer_qa(
+        exp_2c.threemf_path,
+        out_plate_path=tmp_path / "high_flush_live" / "plate.gcode.3mf",
+        template_path=tmp_path / "nonexistent_template.3mf",
+        profile=cal,
+        print_sequence="by layer",
+    )
+    assert rep_2c.ok is True
+    assert rep_2c.status == "warn"
+    assert rep_2c.total_flush_g > 5.0
+    assert rep_2c.flush_warning is True
+    assert any(w.code == "AMS_FLUSH_HIGH" for w in rep_2c.warnings)
+    assert not repo_result_json.exists()
+
+    # 5. Oversized 300 mm model -> structured CLI_OUTSIDE_PRINT_VOLUME (exit 206)
+    big = bd.Box(300.0, 40.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    exp_big = export_iteration_artifacts(big, tmp_path / "oversized", material="pla_basic")
+    rep_big = run_slicer_qa(
+        exp_big.threemf_path,
+        out_plate_path=tmp_path / "oversized" / "plate.gcode.3mf",
+        template_path=tmp_path / "nonexistent_template.3mf",
+        profile=cal,
+    )
+    assert rep_big.ok is False
+    assert rep_big.status == "fail"
+    assert any(w.code == "CLI_OUTSIDE_PRINT_VOLUME" and w.is_hard_fail for w in rep_big.warnings)
+    assert not repo_result_json.exists()
+
+
+def test_unmarked_live_bambu_name_stays_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+) -> None:
+    """Substring 'live_bambu' in a test name or ambient env var must NOT disable CLI isolation."""
+    from tests.conftest import apply_bambu_cli_isolation
+
+    assert os.environ.get("HARNESS_BAMBU_STUDIO_CLI", "").endswith("NoBambuStudioCLI")
+    assert os.environ.get("HARNESS_BAMBU_STUDIO_APP", "").endswith("NoBambuStudio.app")
+    assert detect_bambu_studio_cli() is None
+
+    # Even if an ambient HARNESS_BAMBU_STUDIO_CLI env var is already set, unmarked tests isolate
+    monkeypatch.setenv(
+        "HARNESS_BAMBU_STUDIO_CLI",
+        "/Applications/BambuStudio.app/Contents/MacOS/BambuStudio",
+    )
+    isolated = apply_bambu_cli_isolation(monkeypatch, request, tmp_path)
+    assert isolated is True
+    assert os.environ["HARNESS_BAMBU_STUDIO_CLI"] == str(tmp_path / "NoBambuStudioCLI")
+    assert os.environ["HARNESS_BAMBU_STUDIO_APP"] == str(tmp_path / "NoBambuStudio.app")
+
+
+@pytest.mark.live_bambu
+def test_marked_live_bambu_skips_cli_isolation() -> None:
+    """Explicit @pytest.mark.live_bambu disables the autouse NoBambuStudioCLI isolation."""
+    assert not os.environ.get("HARNESS_BAMBU_STUDIO_CLI", "").endswith("NoBambuStudioCLI")
+    assert not os.environ.get("HARNESS_BAMBU_STUDIO_APP", "").endswith("NoBambuStudio.app")

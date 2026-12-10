@@ -106,6 +106,17 @@ or set <code>HARNESS_STUDIO_HTML</code>.</p>
 """
 
 
+def format_compact_json_block(tag: str, data: dict[str, Any], *, max_bytes: int = 8192) -> str:
+    """Format a compact JSON suffix for ``TextContent`` so models see critical fields even when
+    clients strip ``CallToolResult.structuredContent``."""
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    encoded = raw.encode("utf-8")
+    if len(encoded) > max_bytes:
+        truncated = encoded[: max(64, max_bytes - 32)].decode("utf-8", errors="ignore")
+        return f"{tag}: {truncated}...[truncated]"
+    return f"{tag}: {raw}"
+
+
 def tool_result(
     text: str,
     structured: dict[str, Any],
@@ -599,6 +610,7 @@ __all__ = [
     "capture_source_fingerprint",
     "check_server_staleness",
     "error_result",
+    "format_compact_json_block",
     "read_studio_html_bundle",
     "register_studio_resource",
     "resolve_active_or_explicit_iteration",

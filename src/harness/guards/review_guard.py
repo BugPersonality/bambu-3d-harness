@@ -65,11 +65,19 @@ class ReviewGuardError(ValueError):
         super().__init__("Critic review rejected (fail-closed): " + "; ".join(reasons))
 
 
+def _strip_outer_quotes(raw: str) -> str:
+    """Strip accidental stray outer single/double quotes from MCP-serialized keys/hex values."""
+    cleaned = raw.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    return cleaned.strip("\"'").strip()
+
+
 def _resolve_render_file(iter_dir: Path, render_key: str) -> Path | None:
     """Resolve a render PNG entry strictly under ``<iter_dir>/renders/``."""
     renders_dir = (iter_dir / IterationFiles.RENDERS_DIR).resolve()
-    # Accept either "sheet1_iso.png" or "renders/sheet1_iso.png"
-    trimmed = render_key
+    # Accept either "sheet1_iso.png" or "renders/sheet1_iso.png" (stripping stray outer quotes)
+    trimmed = _strip_outer_quotes(render_key)
     prefix = f"{IterationFiles.RENDERS_DIR}/"
     if trimmed.startswith(prefix):
         trimmed = trimmed[len(prefix) :]
@@ -139,16 +147,18 @@ def verify_review_evidence(
         reasons.append("review.evidence.render_sha256 must list at least one diagnostic PNG")
     else:
         for render_name, claimed_sha in sorted(review.evidence.render_sha256.items()):
-            render_path = _resolve_render_file(iter_dir, render_name)
+            clean_name = _strip_outer_quotes(render_name)
+            clean_sha = _strip_outer_quotes(claimed_sha)
+            render_path = _resolve_render_file(iter_dir, clean_name)
             if render_path is None or not render_path.is_file():
-                reasons.append(f"Diagnostic render PNG missing on disk: {render_name!r}")
+                reasons.append(f"Diagnostic render PNG missing on disk: {clean_name!r}")
                 continue
-            png_err = verify_png_file_proof(render_path, claimed_sha)
+            png_err = verify_png_file_proof(render_path, clean_sha)
             if png_err is not None:
                 reasons.append(png_err)
 
     if required_renders:
-        provided_names = {Path(k).name for k in review.evidence.render_sha256}
+        provided_names = {Path(_strip_outer_quotes(k)).name for k in review.evidence.render_sha256}
         for req in required_renders:
             req_name = Path(req).name
             if req_name not in provided_names:

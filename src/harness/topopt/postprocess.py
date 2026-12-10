@@ -22,7 +22,7 @@ from __future__ import annotations
 import contextlib
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,9 @@ from harness.mesh.export import (
 from harness.mesh.io import load_mesh_cad_mm
 from harness.mesh.slicing import build_manifold_with_repair, cross_section_to_shapely
 from harness.topopt.spec import (
+    BuildDirection,
+    FixedRegion,
+    LoadCase,
     MeshRegion,
     RegionSpec,
     TopOptDependencyError,
@@ -81,6 +84,57 @@ class PostprocessResult:
     z_min_mm: float
     repairs_applied: list[str]
     mesh_export: MeshExportResult | None = None
+    overhang_area_pct: float = 0.0
+    max_overhang_deg: float = 0.0
+    component_count: int = 1
+    dropped_island_count: int = 0
+    bc_connected: bool | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def compute_mesh_overhang_metrics(
+    mesh: trimesh.Trimesh,
+    *,
+    build_direction: BuildDirection = "+Z",
+    safe_angle_deg: float = 45.0,
+    bed_band_mm: float = 0.25,
+) -> tuple[float, float]:
+    """Return ``(overhang_area_pct, max_overhang_deg)`` excluding bed-contact faces.
+
+    Uses the same outward-normal convention as Tier 1 Geometry QA:
+    ``theta = degrees(arcsin(clamp(-(n . build_up), 0, 1)))``.
+    """
+    if len(mesh.faces) == 0:
+        return (0.0, 0.0)
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    centroids = np.asarray(mesh.triangles_center, dtype=np.float64)
+
+    valid_area = areas > 1e-8
+    total_area = float(np.sum(areas[valid_area]))
+    if total_area <= 0.0:
+        return (0.0, 0.0)
+
+    build_axis = {"X": 0, "Y": 1, "Z": 2}[build_direction[1]]
+    build_sign = 1.0 if build_direction.startswith("+") else -1.0
+    n_build = build_sign * normals[:, build_axis]
+
+    bounds = np.asarray(mesh.bounds, dtype=np.float64)
+    if build_sign > 0.0:
+        above_bed = centroids[:, build_axis] > (float(bounds[0, build_axis]) + float(bed_band_mm))
+    else:
+        above_bed = centroids[:, build_axis] < (float(bounds[1, build_axis]) - float(bed_band_mm))
+
+    downward = valid_area & above_bed & (n_build < -1e-6)
+    if not np.any(downward):
+        return (0.0, 0.0)
+
+    angles_deg = np.degrees(np.arcsin(np.clip(-n_build[downward], 0.0, 1.0)))
+    over_mask = angles_deg > float(safe_angle_deg)
+    over_area = float(np.sum(areas[downward][over_mask]))
+    overhang_pct = round(min(100.0, 100.0 * over_area / total_area), 3)
+    max_deg = round(float(np.max(angles_deg)), 2)
+    return (overhang_pct, max_deg)
 
 
 def load_mesh_or_step_trimesh(
@@ -248,6 +302,59 @@ def _points_in_region_mask(pts: np.ndarray, region: RegionSpec, tol: float) -> n
     return (np.abs(dz) <= h2) & (dx * dx + dy * dy <= r_lim * r_lim)
 
 
+def _upsample_bool_mask(mask: np.ndarray, up_factor: int) -> np.ndarray:
+    """Exact nearest-neighbor integer upsampling matching ``ndi.zoom(..., grid_mode=True)``."""
+    arr = np.asarray(mask, dtype=bool)
+    if up_factor <= 1:
+        return arr.copy()
+    return np.repeat(
+        np.repeat(np.repeat(arr, up_factor, axis=0), up_factor, axis=1),
+        up_factor,
+        axis=2,
+    )
+
+
+def _component_touches_region(
+    comp: trimesh.Trimesh,
+    region: RegionSpec,
+    tol: float,
+) -> bool:
+    """Return True if a mesh component intersects or lies within ``tol`` of ``region``."""
+    if len(comp.vertices) == 0 or len(comp.faces) == 0:
+        return False
+    lo, hi = region.bounds_mm()
+    bmin, bmax = comp.bounds[0], comp.bounds[1]
+    if (
+        float(bmax[0]) < lo[0] - tol
+        or float(bmin[0]) > hi[0] + tol
+        or float(bmax[1]) < lo[1] - tol
+        or float(bmin[1]) > hi[1] + tol
+        or float(bmax[2]) < lo[2] - tol
+        or float(bmin[2]) > hi[2] + tol
+    ):
+        return False
+    verts = np.asarray(comp.vertices, dtype=np.float64)
+    if bool(np.any(_points_in_region_mask(verts, region, tol))):
+        return True
+    centers = np.asarray(comp.triangles_center, dtype=np.float64)
+    return bool(len(centers) > 0 and np.any(_points_in_region_mask(centers, region, tol)))
+
+
+def _unpack_bc_regions(
+    items: Sequence[FixedRegion | LoadCase | RegionSpec] | None,
+    default_prefix: str,
+) -> list[tuple[str, RegionSpec]]:
+    if not items:
+        return []
+    out: list[tuple[str, RegionSpec]] = []
+    for idx, item in enumerate(items):
+        if isinstance(item, (FixedRegion, LoadCase)):
+            out.append((item.name, item.region))
+        else:
+            out.append((f"{default_prefix}_{idx}", item))
+    return out
+
+
 def extract_isosurface_mesh(
     xi: np.ndarray,
     grid: VoxelGrid,
@@ -257,25 +364,50 @@ def extract_isosurface_mesh(
     upsample_factor: int = DEFAULT_UPSAMPLE_FACTOR,
     gaussian_sigma: float = DEFAULT_FIELD_GAUSSIAN_SIGMA,
     reproject_overhang: bool = True,
+    void_mask: np.ndarray | None = None,
+    solid_mask: np.ndarray | None = None,
+    fixed_regions: Sequence[FixedRegion | RegionSpec] | None = None,
+    load_cases: Sequence[LoadCase | RegionSpec] | None = None,
+    base_trim_mm: float = 0.0,
+    diagnostics: dict[str, Any] | None = None,
 ) -> trimesh.Trimesh:
     """Extract watertight outward-wound Z-up mm isosurface from conditioned density field ``xi``.
 
-    Conditioning pipeline eliminates binary marching-cubes ``89.9°`` horizontal step facets and
-    ``k = -1`` bed-band Z-lift:
+    Conditioning pipeline eliminates binary marching-cubes ``89.9°`` horizontal step facets,
+    ``passive_void`` bleed, thin ``passive_solid`` erosion, and ``k = -1`` bed-band Z-lift:
     1. ``upsample_factor``-x linear zoom (``grid_mode=True`` preserves exact voxel bounds).
-    2. Light edge-replicated Gaussian smoothing (``mode="nearest"`` preserves solid walls/base).
-    3. Langelaar overhang re-projection on the upsampled grid (when ``grid.overhang_filter``).
-    4. Build-axis edge-replication padding (2 layers) + outer 1-layer zero cap so marching cubes
-       extends vertically through both build-axis faces without lifting gray base voxels.
-    5. Exact planar manifold trimming at ``[origin_b, origin_b + L_b]``.
+    2. Mask-aware Gaussian smoothing: clamps upsampled ``void_mask`` to ``0.0`` before and after
+       smoothing and protects ``solid_mask >= 0.85`` against erosion.
+    3. Langelaar overhang re-projection on the upsampled grid with ``void_mask=void_up``.
+    4. Build-axis edge-replication padding (2 layers) + outer 1-layer zero cap before
+       marching cubes.
+    5. BC-anchored connected component retention (keeps components attached to ``fixed_regions`` or
+       ``load_cases``, drops unattached floating islands, warns on disconnected load islands).
+    6. Exact planar manifold trimming at ``[origin_b, origin_b + L_b]`` + optional ``base_trim_mm``.
     """
     mcubes = _import_mcubes()
     field = np.asarray(xi, dtype=np.float64)
-    if field.shape != (grid.nx, grid.ny, grid.nz):
-        raise ValueError(
-            f"Density field shape {field.shape} does not match grid {(grid.nx, grid.ny, grid.nz)}"
-        )
+    expected_shape = (grid.nx, grid.ny, grid.nz)
+    if field.shape != expected_shape:
+        raise ValueError(f"Density field shape {field.shape} does not match grid {expected_shape}")
+
     up_factor = max(1, int(upsample_factor))
+    void_up: np.ndarray | None = None
+    if void_mask is not None:
+        vm = np.asarray(void_mask, dtype=bool)
+        if vm.shape != expected_shape:
+            raise ValueError(f"void_mask shape {vm.shape} does not match grid {expected_shape}")
+        if np.any(vm):
+            void_up = _upsample_bool_mask(vm, up_factor)
+
+    solid_up: np.ndarray | None = None
+    if solid_mask is not None:
+        sm = np.asarray(solid_mask, dtype=bool)
+        if sm.shape != expected_shape:
+            raise ValueError(f"solid_mask shape {sm.shape} does not match grid {expected_shape}")
+        if np.any(sm):
+            solid_up = _upsample_bool_mask(sm, up_factor)
+
     conditioned = np.clip(field, 0.0, 1.0)
     if up_factor > 1:
         conditioned = np.clip(
@@ -283,23 +415,43 @@ def extract_isosurface_mesh(
             0.0,
             1.0,
         )
+    xi_up_raw = conditioned.copy()
+
+    # Clamp keep-out void to 0.0 and protect keep-in solid >= 0.85 BEFORE smoothing
+    if void_up is not None:
+        conditioned[void_up] = 0.0
+    if solid_up is not None:
+        conditioned[solid_up] = np.maximum(conditioned[solid_up], 0.85)
+
     if gaussian_sigma > 0.0:
         conditioned = ndi.gaussian_filter(
             conditioned,
             sigma=float(gaussian_sigma),
             mode="nearest",
         )
+        # Re-clamp strictly AFTER Gaussian blur so density never bleeds into void or erodes solid
+        if solid_up is not None:
+            conditioned[solid_up] = np.maximum(
+                conditioned[solid_up], np.maximum(0.85, xi_up_raw[solid_up])
+            )
+        if void_up is not None:
+            conditioned[void_up] = 0.0
+
     if reproject_overhang and grid.overhang_filter:
         from harness.topopt.solver import langelaar_overhang_forward
 
         conditioned, _ = langelaar_overhang_forward(
             conditioned,
             build_direction=grid.build_direction,
+            void_mask=void_up,
         )
+        if void_up is not None:
+            conditioned[void_up] = 0.0
 
     # Edge-replicate along build axis so gray k=0 / k=nk-1 voxels extend straight through
     # domain boundary planes before crisp planar trimming (eliminates bed-band Z-lift).
     build_axis = {"X": 0, "Y": 1, "Z": 2}[grid.build_direction[1]]
+    build_sign = 1.0 if grid.build_direction.startswith("+") else -1.0
     rep_pad = 2
     edge_pad_width = tuple((rep_pad, rep_pad) if ax == build_axis else (0, 0) for ax in range(3))
     replicated = np.pad(conditioned, pad_width=edge_pad_width, mode="edge")
@@ -339,32 +491,97 @@ def extract_isosurface_mesh(
     with contextlib.suppress(ImportError, ModuleNotFoundError):
         trimesh.repair.fix_normals(tm)
 
-    # Prune tiny disconnected floating dust speckles
-    if prune_dust_ratio > 0.0:
-        try:
-            components = tm.split(only_watertight=False)
-        except Exception:
-            components = [tm]
-        if len(components) > 1:
+    # Connected component filtering: BC-anchored when BCs are provided, else dust pruning
+    try:
+        components = list(tm.split(only_watertight=False))
+    except Exception:
+        components = [tm]
+
+    fixed_list = _unpack_bc_regions(fixed_regions, "fixed")
+    load_list = _unpack_bc_regions(load_cases, "load")
+    comp_warnings: list[str] = []
+    bc_connected: bool | None = None
+    kept: list[trimesh.Trimesh] = components
+    dropped_island_count = 0
+
+    if fixed_list or load_list:
+        bc_tol = max(0.75 * max(grid.dx_mm, grid.dy_mm, grid.dz_mm), 0.75)
+        fixed_comp_ids: set[int] = set()
+        for idx, comp in enumerate(components):
+            if any(_component_touches_region(comp, reg, bc_tol) for _, reg in fixed_list):
+                fixed_comp_ids.add(idx)
+
+        load_comp_map: dict[str, set[int]] = {}
+        all_load_comp_ids: set[int] = set()
+        for lc_name, reg in load_list:
+            hits = {
+                idx
+                for idx, comp in enumerate(components)
+                if _component_touches_region(comp, reg, bc_tol)
+            }
+            load_comp_map[lc_name] = hits
+            all_load_comp_ids |= hits
+
+        bc_connected = True
+        if fixed_list and not fixed_comp_ids:
+            bc_connected = False
+            comp_warnings.append(
+                "No extracted solid component touches any fixed_region support."
+            )
+        for lc_name, hits in load_comp_map.items():
+            if not hits:
+                bc_connected = False
+                comp_warnings.append(
+                    f"LoadCase {lc_name!r} does not touch any extracted solid component."
+                )
+            elif fixed_list and not (hits & fixed_comp_ids):
+                bc_connected = False
+                comp_warnings.append(
+                    f"LoadCase {lc_name!r} sits on a solid component disconnected from all "
+                    "fixed supports (floating load island)."
+                )
+
+        anchored_ids = fixed_comp_ids | all_load_comp_ids
+        if anchored_ids:
+            kept = [components[idx] for idx in sorted(anchored_ids)]
+        else:
             vols = [abs(float(c.volume)) for c in components]
-            total_vol = sum(vols)
-            max_idx = int(np.argmax(vols))
-            kept = [
-                comp
-                for idx, (comp, vol) in enumerate(zip(components, vols, strict=True))
-                if idx == max_idx or (total_vol > 0.0 and vol >= prune_dust_ratio * total_vol)
-            ]
-            if kept:
-                if len(kept) == 1:
-                    tm = kept[0]
-                else:
-                    merged = trimesh.util.concatenate(kept)
-                    assert isinstance(merged, trimesh.Trimesh)
-                    tm = merged
-                if float(tm.volume) < 0.0:
-                    tm.invert()
+            kept = [components[int(np.argmax(vols))]] if components else [tm]
+        dropped_island_count = max(0, len(components) - len(kept))
+        if dropped_island_count > 0:
+            comp_warnings.append(
+                f"Pruned {dropped_island_count} disconnected floating island(s) not attached "
+                "to any support or load region."
+            )
+    elif prune_dust_ratio > 0.0 and len(components) > 1:
+        vols = [abs(float(c.volume)) for c in components]
+        total_vol = sum(vols)
+        max_idx = int(np.argmax(vols))
+        kept = [
+            comp
+            for idx, (comp, vol) in enumerate(zip(components, vols, strict=True))
+            if idx == max_idx or (total_vol > 0.0 and vol >= prune_dust_ratio * total_vol)
+        ]
+        dropped_island_count = max(0, len(components) - len(kept))
+
+    if kept and len(kept) != len(components):
+        if len(kept) == 1:
+            tm = kept[0]
+        else:
+            merged_tm = trimesh.util.concatenate(kept)
+            assert isinstance(merged_tm, trimesh.Trimesh)
+            tm = merged_tm
+        if float(tm.volume) < 0.0:
+            tm.invert()
+
+    if diagnostics is not None:
+        diagnostics["component_count"] = max(1, len(kept))
+        diagnostics["dropped_island_count"] = dropped_island_count
+        diagnostics["bc_connected"] = bc_connected
+        diagnostics["warnings"] = comp_warnings
 
     # Crisp planar trimming at exact build-axis domain bounds [origin_b, origin_b + L_b]
+    # plus optional base_trim_mm bottom-lip cleanup (shifted flush back to build base).
     _rep_tm, mf, _is_wt, is_mf, _reps = build_manifold_with_repair(tm)
     if mf is not None and is_mf:
         b_min = float(origin[build_axis])
@@ -384,6 +601,27 @@ def extract_isosurface_mesh(
             trimmed_hi = mf.trim_by_plane(n_hi, -b_max)
             if trimmed_hi.status() == manifold3d.Error.NoError and not trimmed_hi.is_empty():
                 mf = trimmed_hi
+                bb = mf.bounding_box()
+
+        trim_val = float(base_trim_mm)
+        if trim_val > 1e-6:
+            span_b = float(bb[build_axis + 3]) - float(bb[build_axis])
+            if span_b > trim_val + 0.5:
+                shift = [0.0, 0.0, 0.0]
+                if build_sign > 0.0:
+                    cut_plane = float(bb[build_axis]) + trim_val
+                    trimmed_base = mf.trim_by_plane(n_lo, cut_plane)
+                    shift[build_axis] = -trim_val
+                else:
+                    cut_plane = float(bb[build_axis + 3]) - trim_val
+                    trimmed_base = mf.trim_by_plane(n_hi, -cut_plane)
+                    shift[build_axis] = trim_val
+                if (
+                    trimmed_base.status() == manifold3d.Error.NoError
+                    and not trimmed_base.is_empty()
+                ):
+                    mf = trimmed_base.translate((shift[0], shift[1], shift[2]))
+
         tm = manifold_to_trimesh(mf)
         if float(tm.volume) < 0.0:
             tm.invert()
@@ -397,10 +635,10 @@ def taubin_smooth_pinned(
     spec: TopOptSpec,
     grid: VoxelGrid,
     iterations: int | None = None,
-    lamb: float = 0.4,
-    nu: float = -0.42,
+    lamb: float = 0.45,
+    nu: float = -0.47,
 ) -> trimesh.Trimesh:
-    """Apply gentle volume-preserving Taubin smoothing pinning bottom, top, and passive regions."""
+    """Apply volume-preserving Taubin smoothing masked away from bed, keep-in, keep-out, and BCs."""
     n_iters = spec.taubin_iterations if iterations is None else int(iterations)
     if n_iters <= 0:
         return mesh.copy()
@@ -408,6 +646,7 @@ def taubin_smooth_pinned(
     orig_verts = np.asarray(mesh.vertices, dtype=np.float64)
     build_axis = {"X": 0, "Y": 1, "Z": 2}[spec.build_direction[1]]
     build_pitch = (grid.dx_mm, grid.dy_mm, grid.dz_mm)[build_axis]
+    min_pitch = min(grid.dx_mm, grid.dy_mm, grid.dz_mm)
     bed_tol = 0.15 * build_pitch
     min_coord = float(orig_verts[:, build_axis].min())
     max_coord = float(orig_verts[:, build_axis].max())
@@ -417,15 +656,25 @@ def taubin_smooth_pinned(
     )
 
     if spec.passive_solid:
-        region_tol = 0.25 * min(grid.dx_mm, grid.dy_mm, grid.dz_mm)
+        solid_tol = max(0.25 * min_pitch, 0.75)
         for ps in spec.passive_solid:
-            pinned |= _points_in_region_mask(orig_verts, ps.region, region_tol)
+            pinned |= _points_in_region_mask(orig_verts, ps.region, solid_tol)
 
-    # Also pin vertices touching fixed_regions so mounting faces stay crisp and flat
+    # Mask away from passive_void keep-out boundaries so smoothing never encroaches into cavities
+    if spec.passive_void:
+        void_tol = max(0.50 * min_pitch, 1.0)
+        for pv in spec.passive_void:
+            pinned |= _points_in_region_mask(orig_verts, pv.region, void_tol)
+
+    # Pin vertices touching fixed_regions and load_cases so mounting/load faces stay crisp
     if spec.fixed_regions:
-        fix_tol = 0.20 * min(grid.dx_mm, grid.dy_mm, grid.dz_mm)
+        fix_tol = max(0.20 * min_pitch, 0.5)
         for fr in spec.fixed_regions:
             pinned |= _points_in_region_mask(orig_verts, fr.region, fix_tol)
+    if spec.load_cases:
+        load_tol = max(0.20 * min_pitch, 0.5)
+        for lc in spec.load_cases:
+            pinned |= _points_in_region_mask(orig_verts, lc.region, load_tol)
 
     # Try full iterations, falling back cleanly if smoothing causes self-intersection
     candidates = [n_iters]
@@ -509,6 +758,45 @@ def boolean_merge_with_interfaces(
     return result
 
 
+def _rasterize_spec_masks_if_needed(
+    spec: TopOptSpec,
+    grid: VoxelGrid,
+    void_mask: np.ndarray | None,
+    solid_mask: np.ndarray | None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Lazily rasterize passive_void / passive_solid masks when caller omitted them."""
+    need_void = void_mask is None and bool(spec.passive_void)
+    need_solid = solid_mask is None and bool(spec.passive_solid)
+    if not need_void and not need_solid:
+        return void_mask, solid_mask
+
+    from harness.topopt.solver import _grid_voxel_centers, _match_voxels_for_region
+
+    centers = _grid_voxel_centers(grid)
+    shape = (grid.nx, grid.ny, grid.nz)
+    n_elem = grid.nx * grid.ny * grid.nz
+
+    resolved_void = void_mask
+    if need_void:
+        vm_flat = np.zeros(n_elem, dtype=bool)
+        for pv in spec.passive_void:
+            vm_flat |= _match_voxels_for_region(
+                centers, pv.region, grid, domain_mm=spec.domain_mm
+            )
+        resolved_void = vm_flat.reshape(shape)
+
+    resolved_solid = solid_mask
+    if need_solid:
+        sm_flat = np.zeros(n_elem, dtype=bool)
+        for ps in spec.passive_solid:
+            sm_flat |= _match_voxels_for_region(
+                centers, ps.region, grid, domain_mm=spec.domain_mm
+            )
+        resolved_solid = sm_flat.reshape(shape)
+
+    return resolved_void, resolved_solid
+
+
 def postprocess_topopt_result(
     xi: np.ndarray,
     spec: TopOptSpec,
@@ -518,16 +806,41 @@ def postprocess_topopt_result(
     keep_in_meshes: Sequence[trimesh.Trimesh | manifold3d.Manifold] = (),
     keep_out_meshes: Sequence[trimesh.Trimesh | manifold3d.Manifold] = (),
     seat_on_bed: bool = True,
+    center_xy: bool = False,
     export_iteration_artifacts: bool = False,
     profile: CalibrationProfile | None = None,
     non_design_step_path: Path | str | None = None,
     non_design_step_bytes: bytes | None = None,
+    void_mask: np.ndarray | None = None,
+    solid_mask: np.ndarray | None = None,
+    base_trim_mm: float | None = None,
 ) -> PostprocessResult:
-    """Convert density field ``xi`` to watertight ``topopt_organic.stl`` (and optional 3MF/GLB)."""
+    """Convert density field ``xi`` to watertight ``topopt_organic.stl`` (and optional 3MF/GLB).
+
+    ``topopt_organic.stl`` is always preserved in ``spec.origin_mm`` domain coordinates so
+    downstream CAD hybrids align 1:1. Standalone ``model.*`` / ``preview.glb`` exports honor
+    ``center_xy``.
+    """
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_iso = extract_isosurface_mesh(xi, grid, iso_level=spec.iso_level)
+    resolved_void, resolved_solid = _rasterize_spec_masks_if_needed(
+        spec, grid, void_mask, solid_mask
+    )
+    eff_base_trim = float(spec.base_trim_mm if base_trim_mm is None else base_trim_mm)
+    iso_diag: dict[str, Any] = {}
+
+    raw_iso = extract_isosurface_mesh(
+        xi,
+        grid,
+        iso_level=spec.iso_level,
+        void_mask=resolved_void,
+        solid_mask=resolved_solid,
+        fixed_regions=spec.fixed_regions,
+        load_cases=spec.load_cases,
+        base_trim_mm=eff_base_trim,
+        diagnostics=iso_diag,
+    )
     smoothed = taubin_smooth_pinned(raw_iso, spec=spec, grid=grid)
 
     _repaired_tm, organic_mf, is_wt, is_mf, repairs = build_manifold_with_repair(smoothed)
@@ -553,7 +866,7 @@ def postprocess_topopt_result(
     if float(final_tm.volume) < 0.0:
         final_tm.invert()
 
-    # Write binary topopt_organic.stl (Z-up mm, Z_min = 0.0)
+    # Write binary topopt_organic.stl strictly in spec.origin_mm XY frame (Z_min = 0.0 when seated)
     organic_stl_path = target_dir / TOPOPT_ORGANIC_STL
     stl_bytes = final_tm.export(file_type="stl")
     if isinstance(stl_bytes, str):
@@ -568,6 +881,7 @@ def postprocess_topopt_result(
             material=spec.material_id,
             part_names=["topopt_organic"],
             seat_on_bed=seat_on_bed,
+            center_xy=center_xy,
             source_format="topopt_mesh",
             profile=profile,
             non_design_step_path=non_design_step_path,
@@ -594,9 +908,19 @@ def postprocess_topopt_result(
     )
     z_min_mm = round(float(bounds[0, 2]), 4)
 
+    overhang_pct, max_overhang_deg = compute_mesh_overhang_metrics(
+        final_tm,
+        build_direction=spec.build_direction,
+        safe_angle_deg=grid.overhang_safe_deg,
+    )
     is_mf_valid = bool(
         merged_mf.status() == manifold3d.Error.NoError and not merged_mf.is_empty()
     )
+    decomposed_count = max(1, len(merged_mf.decompose())) if is_mf_valid else int(
+        iso_diag.get("component_count", 1)
+    )
+    post_warnings: list[str] = list(iso_diag.get("warnings", []))
+
     return PostprocessResult(
         organic_stl_path=organic_stl_path,
         organic_stl_sha256=sha256_file(organic_stl_path),
@@ -609,6 +933,12 @@ def postprocess_topopt_result(
         z_min_mm=z_min_mm,
         repairs_applied=repairs,
         mesh_export=mesh_export_res,
+        overhang_area_pct=overhang_pct,
+        max_overhang_deg=max_overhang_deg,
+        component_count=decomposed_count,
+        dropped_island_count=int(iso_diag.get("dropped_island_count", 0)),
+        bc_connected=iso_diag.get("bc_connected"),
+        warnings=post_warnings,
     )
 
 
@@ -618,6 +948,7 @@ __all__ = [
     "TOPOPT_ORGANIC_STL",
     "PostprocessResult",
     "boolean_merge_with_interfaces",
+    "compute_mesh_overhang_metrics",
     "extract_isosurface_mesh",
     "load_mesh_or_step_trimesh",
     "mask_points_in_mesh_region",

@@ -16,10 +16,12 @@ import manifold3d
 import numpy as np
 import shapely
 import trimesh
-from shapely.geometry import Point, Polygon, box
+from shapely.geometry import MultiPoint, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 
+from harness import config as _harness_config
 from harness.cad_lib.profiles import (
+    default_calibration_profile,
     get_bridge_limit_mm,
     get_min_wall_mm,
     get_overhang_thresholds,
@@ -47,14 +49,18 @@ from harness.contracts import (
 )
 from harness.io_atomic import sha256_file
 from harness.mesh.slicing import (
+    MIN_PERSISTENT_THIN_Z_SPAN_MM,
     MIN_STANDALONE_THIN_AREA_MM2,
     cross_section_to_shapely,
+    filter_persistent_thin_regions,
     iter_polygons,
     morphological_thin_regions,
 )
 
 OVERHANG_HIGH_RISK_MIN_AREA_MM2: float = 5.0
 OVERHANG_WARN_MIN_AREA_MM2: float = 25.0
+PLATE_BOUNDS_TOL_MM: float = 0.2
+DEFAULT_P2S_EXTRUDER_CLEARANCE_RADIUS_MM: float = 72.0
 
 
 @dataclass(frozen=True)
@@ -81,7 +87,7 @@ class CutterZoneCheckResult:
 
 @dataclass(frozen=True)
 class EnvelopeCheckResult:
-    """Bounding box, build-volume, safe AMS envelope, and cutter keep-out checks."""
+    """Bounding box, build-volume, safe AMS envelope, centered plate bounds, and cutter checks."""
 
     bbox_mm: Vec3
     bbox_min_mm: Vec3
@@ -91,6 +97,8 @@ class EnvelopeCheckResult:
     exceeds_safe_ams_envelope: bool
     intersects_cutter_zone: bool
     recommended_plate_offset_xy_mm: tuple[float, float] | None = None
+    plate_centering_ok: bool = True
+    recenter_shift_xy_mm: tuple[float, float] | None = None
     findings: list[QAFinding] = field(default_factory=list)
 
 
@@ -198,7 +206,7 @@ def build_slice_heights(
     z_min: float,
     z_max: float,
     slice_step_mm: float = 0.4,
-    max_slices: int = 120,
+    max_slices: int = 250,
 ) -> list[float]:
     """Generate deterministic Z-slice elevations including critical horizontal-face transitions."""
     height = z_max - z_min
@@ -370,13 +378,17 @@ def check_cutter_zone_intersection(
 ) -> CutterZoneCheckResult:
     """Check whether XY projection encroaches on the front-left filament cutter keep-out zone.
 
-    By default (``plate_coordinates=False``), CAD parts are centered on the build plate
-    at ``(build_x / 2, build_y / 2)`` matching Bambu Studio auto-placement. When centered
-    placement clips the cutter zone, also tests whether a valid bed-contained XY translation
-    exists inside ``[0, build_x] x [0, build_y]`` avoiding ``[0, cut_x] x [0, cut_y]`` and
-    returns the smallest recommended XY shift relative to centered placement.
+    Evaluates the mesh in **canonical centered plate coordinates**
+    ``[-build_x/2, +build_x/2] x [-build_y/2, +build_y/2]`` against the front-left
+    cutter exclusion corner ``[-build_x/2, -build_x/2 + cut_x] x [-build_y/2, -build_y/2 + cut_y]``
+    (e.g. ``[-128, -110] x [-128, -100]`` on P2S), with NO silent per-part auto-recentering.
 
-    Pass ``plate_coordinates=True`` to evaluate explicit plate coordinates strictly (never
+    When ``plate_coordinates=False`` (default) and the footprint clips the cutter zone,
+    also tests whether a valid bed-contained XY shift exists inside
+    ``[-build_x/2, +build_x/2] x [-build_y/2, +build_y/2]`` avoiding the cutter corner and
+    returns the smallest recommended XY shift.
+
+    Pass ``plate_coordinates=True`` to evaluate explicit placement strictly (never
     downgraded to shiftable).
     """
     build_x, build_y = build_volume_xy
@@ -389,17 +401,19 @@ def check_cutter_zone_intersection(
     xmin, ymin = float(bbox_min[0]), float(bbox_min[1])
     xmax, ymax = float(bbox_max[0]), float(bbox_max[1])
 
+    # Fixed transform mapping canonical centered [-bx/2, +bx/2] x [-by/2, +by/2]
+    # onto plate-corner frame [0, bx] x [0, by] where cutter zone is [0, cut_x] x [0, cut_y].
+    dx_plate = build_x / 2.0
+    dy_plate = build_y / 2.0
+
     if plate_coordinates is True:
-        hits = _footprint_hits_cutter_at_translation(verts_xy, faces, 0.0, 0.0, cut_x, cut_y)
+        hits = _footprint_hits_cutter_at_translation(
+            verts_xy, faces, dx_plate, dy_plate, cut_x, cut_y
+        )
         return CutterZoneCheckResult(intersects=hits, shiftable=False)
 
-    cx = 0.5 * (xmin + xmax)
-    cy = 0.5 * (ymin + ymax)
-    dx_center = (build_x / 2.0) - cx
-    dy_center = (build_y / 2.0) - cy
-
     if not _footprint_hits_cutter_at_translation(
-        verts_xy, faces, dx_center, dy_center, cut_x, cut_y
+        verts_xy, faces, dx_plate, dy_plate, cut_x, cut_y
     ):
         return CutterZoneCheckResult(intersects=False)
 
@@ -408,37 +422,48 @@ def check_cutter_zone_intersection(
     if width > build_x + 1e-4 or depth > build_y + 1e-4:
         return CutterZoneCheckResult(intersects=True, shiftable=False)
 
-    px_min_center = xmin + dx_center
-    py_min_center = ymin + dy_center
-    max_shift_x = max(0.0, build_x - (xmax + dx_center))
-    max_shift_y = max(0.0, build_y - (ymax + dy_center))
+    px_min = xmin + dx_plate
+    px_max = xmax + dx_plate
+    py_min = ymin + dy_plate
+    py_max = ymax + dy_plate
+    max_shift_x = max(0.0, build_x - px_max)
+    max_shift_y = max(0.0, build_y - py_max)
+
+    def _fits_on_plate(sx: float, sy: float) -> bool:
+        return (
+            px_min + sx >= -1e-4
+            and px_max + sx <= build_x + 1e-4
+            and py_min + sy >= -1e-4
+            and py_max + sy <= build_y + 1e-4
+        )
 
     valid_shifts: list[tuple[float, float]] = []
 
-    need_x = max(0.0, cut_x - px_min_center)
+    need_x = max(0.0, cut_x - px_min)
     if need_x <= max_shift_x + 1e-4:
         sx = min(need_x, max_shift_x)
-        if not _footprint_hits_cutter_at_translation(
-            verts_xy, faces, dx_center + sx, dy_center, cut_x, cut_y
+        if _fits_on_plate(sx, 0.0) and not _footprint_hits_cutter_at_translation(
+            verts_xy, faces, dx_plate + sx, dy_plate, cut_x, cut_y
         ):
             valid_shifts.append((sx, 0.0))
 
-    need_y = max(0.0, cut_y - py_min_center)
+    need_y = max(0.0, cut_y - py_min)
     if need_y <= max_shift_y + 1e-4:
         sy = min(need_y, max_shift_y)
-        if not _footprint_hits_cutter_at_translation(
-            verts_xy, faces, dx_center, dy_center + sy, cut_x, cut_y
+        if _fits_on_plate(0.0, sy) and not _footprint_hits_cutter_at_translation(
+            verts_xy, faces, dx_plate, dy_plate + sy, cut_x, cut_y
         ):
             valid_shifts.append((0.0, sy))
 
     if (
         not valid_shifts
         and (max_shift_x > 1e-4 or max_shift_y > 1e-4)
+        and _fits_on_plate(max_shift_x, max_shift_y)
         and not _footprint_hits_cutter_at_translation(
             verts_xy,
             faces,
-            dx_center + max_shift_x,
-            dy_center + max_shift_y,
+            dx_plate + max_shift_x,
+            dy_plate + max_shift_y,
             cut_x,
             cut_y,
         )
@@ -446,13 +471,15 @@ def check_cutter_zone_intersection(
         lo, hi = 0.0, 1.0
         for _ in range(10):
             mid = 0.5 * (lo + hi)
-            if _footprint_hits_cutter_at_translation(
-                verts_xy,
-                faces,
-                dx_center + mid * max_shift_x,
-                dy_center + mid * max_shift_y,
-                cut_x,
-                cut_y,
+            if not _fits_on_plate(mid * max_shift_x, mid * max_shift_y) or (
+                _footprint_hits_cutter_at_translation(
+                    verts_xy,
+                    faces,
+                    dx_plate + mid * max_shift_x,
+                    dy_plate + mid * max_shift_y,
+                    cut_x,
+                    cut_y,
+                )
             ):
                 lo = mid
             else:
@@ -526,6 +553,57 @@ def analyze_envelope_and_cutter(
             )
         )
 
+    half_x = bx / 2.0
+    half_y = by / 2.0
+    over_neg_x = max(0.0, (-half_x) - float(bmin[0]))
+    over_pos_x = max(0.0, float(bmax[0]) - half_x)
+    over_neg_y = max(0.0, (-half_y) - float(bmin[1]))
+    over_pos_y = max(0.0, float(bmax[1]) - half_y)
+    off_center_exceeds_plate = any(
+        ov > PLATE_BOUNDS_TOL_MM for ov in (over_neg_x, over_pos_x, over_neg_y, over_pos_y)
+    )
+    plate_centering_ok = not exceeds_build_volume and not off_center_exceeds_plate
+    recenter_shift_xy: tuple[float, float] | None = None
+    if off_center_exceeds_plate and not exceeds_build_volume:
+        shift_x = _normalize_zero(-0.5 * (float(bmin[0]) + float(bmax[0])), 2)
+        shift_y = _normalize_zero(-0.5 * (float(bmin[1]) + float(bmax[1])), 2)
+        recenter_shift_xy = (shift_x, shift_y)
+        overhang_parts: list[str] = []
+        if over_pos_x > PLATE_BOUNDS_TOL_MM:
+            overhang_parts.append(f"+{over_pos_x:.1f} mm +X")
+        if over_neg_x > PLATE_BOUNDS_TOL_MM:
+            overhang_parts.append(f"+{over_neg_x:.1f} mm -X")
+        if over_pos_y > PLATE_BOUNDS_TOL_MM:
+            overhang_parts.append(f"+{over_pos_y:.1f} mm +Y")
+        if over_neg_y > PLATE_BOUNDS_TOL_MM:
+            overhang_parts.append(f"+{over_neg_y:.1f} mm -Y")
+        overhang_desc = ", ".join(overhang_parts)
+        max_overhang = max(over_neg_x, over_pos_x, over_neg_y, over_pos_y)
+        findings.append(
+            QAFinding(
+                code="OFF_CENTER_EXCEEDS_PLATE",
+                severity=Severity.FAIL,
+                message=(
+                    f"Part XY coordinates X=[{float(bmin[0]):.1f}, {float(bmax[0]):.1f}], "
+                    f"Y=[{float(bmin[1]):.1f}, {float(bmax[1]):.1f}] mm protrude beyond "
+                    f"canonical centered {profile.printer_model} plate "
+                    f"[-{half_x:g}, +{half_x:g}] x [-{half_y:g}, +{half_y:g}] mm "
+                    f"({overhang_desc})."
+                ),
+                location_cad_mm=(
+                    round(0.5 * (float(bmin[0]) + float(bmax[0])), 3),
+                    round(0.5 * (float(bmin[1]) + float(bmax[1])), 3),
+                    round(max(0.0, z_min_mm), 3),
+                ),
+                metric_value=round(max_overhang, 3),
+                threshold_value=round(max(half_x, half_y), 3),
+                suggestion=(
+                    f"Center geometry on XY (0, 0) by translating "
+                    f"({shift_x:+.1f}, {shift_y:+.1f}, 0.0) mm (or export with center_xy=True)."
+                ),
+            )
+        )
+
     exceeds_safe_ams_envelope = bool(
         bext[0] > sx + 1e-4 or bext[1] > sy + 1e-4 or bext[2] > sz + 1e-4
     )
@@ -557,6 +635,13 @@ def analyze_envelope_and_cutter(
         else CutterZoneCheckResult(intersects=False)
     )
     intersects_cutter_zone = bool(cutter_res.intersects)
+    cutter_x_lo, cutter_x_hi = -half_x, -half_x + cx
+    cutter_y_lo, cutter_y_hi = -half_y, -half_y + cy
+    cutter_center_cad = (
+        round(-half_x + cx / 2.0, 3),
+        round(-half_y + cy / 2.0, 3),
+        round(max(0.0, z_min_mm), 3),
+    )
     if cutter_res.intersects:
         if cutter_res.shiftable and cutter_res.recommended_offset_xy_mm is not None:
             ox, oy = cutter_res.recommended_offset_xy_mm
@@ -565,12 +650,13 @@ def analyze_envelope_and_cutter(
                     code="CUTTER_EXCLUSION_ZONE",
                     severity=Severity.WARN,
                     message=(
-                        f"Centered XY footprint encroaches on the {profile.printer_model} "
+                        f"XY footprint encroaches on the {profile.printer_model} "
                         f"front-left filament-cutter exclusion zone "
-                        f"(x <= {cx:.0f} mm, y <= {cy:.0f} mm), but fits inside the "
+                        f"(X in [{cutter_x_lo:g}, {cutter_x_hi:g}], "
+                        f"Y in [{cutter_y_lo:g}, {cutter_y_hi:g}] mm), but fits inside the "
                         f"{bx:.0f} x {by:.0f} mm plate with XY offset ({ox:+.1f}, {oy:+.1f}) mm."
                     ),
-                    location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
+                    location_cad_mm=cutter_center_cad,
                     suggestion=(
                         f"Shift placement by ({ox:+.1f}, {oy:+.1f}) mm on the build plate "
                         f"to clear the front-left {cx:.0f} x {cy:.0f} mm cutter zone."
@@ -584,9 +670,11 @@ def analyze_envelope_and_cutter(
                     severity=Severity.FAIL,
                     message=(
                         f"Part XY footprint encroaches on the {profile.printer_model} front-left "
-                        f"filament-cutter exclusion zone (x <= {cx:.0f} mm, y <= {cy:.0f} mm)."
+                        f"filament-cutter exclusion zone "
+                        f"(X in [{cutter_x_lo:g}, {cutter_x_hi:g}], "
+                        f"Y in [{cutter_y_lo:g}, {cutter_y_hi:g}] mm)."
                     ),
-                    location_cad_mm=(cx / 2.0, cy / 2.0, max(0.0, z_min_mm)),
+                    location_cad_mm=cutter_center_cad,
                     suggestion=(
                         "Shift placement away from the front-left corner or reduce XY footprint."
                     ),
@@ -623,6 +711,8 @@ def analyze_envelope_and_cutter(
         exceeds_safe_ams_envelope=exceeds_safe_ams_envelope,
         intersects_cutter_zone=intersects_cutter_zone,
         recommended_plate_offset_xy_mm=cutter_res.recommended_offset_xy_mm,
+        plate_centering_ok=plate_centering_ok,
+        recenter_shift_xy_mm=recenter_shift_xy,
         findings=findings,
     )
 
@@ -946,13 +1036,10 @@ def analyze_z_slices(
             geom = cross_section_to_shapely(cs)
             slices.append((z, geom))
 
-    hard_fail_count = 0
-    warn_count = 0
-    below_target_count = 0
-    fail_geoms: list[BaseGeometry] = []
-    warn_geoms: list[BaseGeometry] = []
-    target_geoms: list[BaseGeometry] = []
-    raw_thin_pts: list[Vec3] = []
+    raw_fail: list[tuple[float, Polygon]] = []
+    raw_warn: list[tuple[float, Polygon]] = []
+    raw_target: list[tuple[float, Polygon]] = []
+    slice_geom_by_z: dict[float, BaseGeometry] = {}
     floating_islands: list[FloatingIsland] = []
     max_bridge_span_mm = 0.0
     max_cantilever_mm = 0.0
@@ -974,26 +1061,13 @@ def analyze_z_slices(
     prev_geom: BaseGeometry | None = None
     for z, geom in slices:
         if not geom.is_empty:
-            fail_polys = morphological_thin_regions(geom, wall_hard_fail_mm)
-            if fail_polys:
-                hard_fail_count += len(fail_polys)
-                fail_geoms.append(geom)
-                for p in fail_polys:
-                    pt = p.representative_point()
-                    raw_thin_pts.append((float(pt.x), float(pt.y), float(z)))
-
-            warn_polys = morphological_thin_regions(geom, wall_warn_mm)
-            if warn_polys:
-                warn_count += len(warn_polys)
-                warn_geoms.append(geom)
-                for p in warn_polys:
-                    pt = p.representative_point()
-                    raw_thin_pts.append((float(pt.x), float(pt.y), float(z)))
-
-            target_polys = morphological_thin_regions(geom, wall_target_mm)
-            if target_polys:
-                below_target_count += len(target_polys)
-                target_geoms.append(geom)
+            slice_geom_by_z[z] = geom
+            for p in morphological_thin_regions(geom, wall_hard_fail_mm):
+                raw_fail.append((z, p))
+            for p in morphological_thin_regions(geom, wall_warn_mm):
+                raw_warn.append((z, p))
+            for p in morphological_thin_regions(geom, wall_target_mm):
+                raw_target.append((z, p))
 
         if prev_geom is not None and prev_z is not None and not geom.is_empty:
             if z > z_min_mm + bed_band_z_mm:
@@ -1029,6 +1103,48 @@ def analyze_z_slices(
 
         prev_z = z
         prev_geom = geom
+
+    # Vertical-persistence filter: reject single-slice < 1.5 mm^2 grazing chamfer/crest slivers
+    height_span = max(0.0, z_max_mm - z_min_mm)
+    eff_step = max(slice_step_mm, height_span / 230.0) if height_span > 0.0 else slice_step_mm
+    max_z_gap = max(1.5, 2.2 * eff_step)
+    eff_min_z_span = (
+        min(MIN_PERSISTENT_THIN_Z_SPAN_MM, max(0.15, height_span * 0.5))
+        if height_span > 0.0
+        else MIN_PERSISTENT_THIN_Z_SPAN_MM
+    )
+
+    kept_fail = filter_persistent_thin_regions(
+        raw_fail, min_z_span_mm=eff_min_z_span, max_z_gap_mm=max_z_gap
+    )
+    kept_warn = filter_persistent_thin_regions(
+        raw_warn, min_z_span_mm=eff_min_z_span, max_z_gap_mm=max_z_gap
+    )
+    kept_target = filter_persistent_thin_regions(
+        raw_target, min_z_span_mm=eff_min_z_span, max_z_gap_mm=max_z_gap
+    )
+
+    def _ordered_candidate_geoms(kept: list[tuple[float, Polygon]]) -> list[BaseGeometry]:
+        if not kept:
+            return []
+        unique_zs = sorted({z for z, _ in kept})
+        # Prefer interior slices of persistent runs first so transition slivers do not bias width
+        mid = len(unique_zs) // 2
+        reordered = unique_zs[mid:] + list(reversed(unique_zs[:mid]))
+        return [slice_geom_by_z[z] for z in reordered if z in slice_geom_by_z]
+
+    hard_fail_count = len(kept_fail)
+    warn_count = len(kept_warn)
+    below_target_count = len(kept_target)
+    fail_geoms = _ordered_candidate_geoms(kept_fail)
+    warn_geoms = _ordered_candidate_geoms(kept_warn)
+    target_geoms = _ordered_candidate_geoms(kept_target)
+
+    raw_thin_pts: list[Vec3] = []
+    for kept_group in (kept_fail, kept_warn, kept_target):
+        for z, p in kept_group:
+            pt = p.representative_point()
+            raw_thin_pts.append((float(pt.x), float(pt.y), float(z)))
 
     min_detected_mm = estimate_min_wall_mm(
         slices,
@@ -1226,6 +1342,56 @@ def _evaluate_solid_stability(
     return solid_summary, footprint_geom, hull_geom, com_rounded
 
 
+def _resolve_extruder_clearance_radius_mm() -> float:
+    for attr in (
+        "P2S_EXTRUDER_CLEARANCE_RADIUS_MM",
+        "EXTRUDER_CLEARANCE_RADIUS_MM",
+        "extruder_clearance_radius_mm",
+    ):
+        val = getattr(_harness_config, attr, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0.0:
+            return float(val)
+    return DEFAULT_P2S_EXTRUDER_CLEARANCE_RADIUS_MM
+
+
+def _solid_supported_from_below(
+    solid_idx: int,
+    solid_m: manifold3d.Manifold,
+    solid_bb: tuple[float, float, float, float, float, float],
+    all_solids: list[tuple[manifold3d.Manifold, tuple[float, float, float, float, float, float]]],
+) -> bool:
+    """Return True if another disconnected solid physically supports ``solid_m`` from below."""
+    xmin, ymin, zmin, xmax, ymax, zmax = solid_bb
+    height = max(0.0, zmax - zmin)
+    foot_z = zmin + min(0.10, max(0.02, height * 0.2))
+    bottom_geom: BaseGeometry | None = None
+    for other_idx, (other_m, other_bb) in enumerate(all_solids):
+        if other_idx == solid_idx:
+            continue
+        o_xmin, o_ymin, o_zmin, o_xmax, o_ymax, o_zmax = other_bb
+        if o_zmax < zmin - 0.25 or o_zmin >= zmin - 0.02:
+            continue
+        if o_xmax < xmin - 0.15 or o_xmin > xmax + 0.15:
+            continue
+        if o_ymax < ymin - 0.15 or o_ymin > ymax + 0.15:
+            continue
+        if bottom_geom is None:
+            try:
+                bottom_geom = cross_section_to_shapely(solid_m.slice(foot_z))
+            except Exception:
+                bottom_geom = box(xmin, ymin, xmax, ymax)
+        if bottom_geom.is_empty:
+            continue
+        probe_z = min(o_zmax - 0.02, max(o_zmin + 0.02, zmin - 0.05))
+        try:
+            other_geom = cross_section_to_shapely(other_m.slice(probe_z))
+        except Exception:
+            other_geom = box(o_xmin, o_ymin, o_xmax, o_ymax)
+        if not other_geom.is_empty and bottom_geom.intersects(other_geom.buffer(0.15)):
+            return True
+    return False
+
+
 def analyze_stability(
     mesh: trimesh.Trimesh,
     manifold: manifold3d.Manifold | None,
@@ -1233,13 +1399,16 @@ def analyze_stability(
     z_min_mm: float,
     height_mm: float,
     bed_band_z_mm: float = BED_FOOTPRINT_Z_MAX_MM,
+    profile: CalibrationProfile | None = None,
 ) -> StabilityCheckResult:
     """Compute bed contact footprint, convex support hull, CoM stability, and brim advisory.
 
     On multi-body plates (``len(manifold.decompose()) > 1``), evaluates each disconnected
     solid independently so tall or tipping parts cannot hide behind wide neighboring solids,
-    populating ``StabilitySummary.per_solid`` and aggregating worst-case warnings/failures.
+    populating ``StabilitySummary.per_solid`` and emitting explicit ``FLOATING_SOLID`` and
+    multi-solid ``PRINT_BY_OBJECT_CLEARANCE`` advisories.
     """
+    cal = profile or default_calibration_profile()
     decomposed: list[manifold3d.Manifold] = []
     if manifold is not None:
         try:
@@ -1280,6 +1449,21 @@ def analyze_stability(
         )
 
         findings: list[QAFinding] = []
+        if z_min_mm > bed_band_z_mm:
+            findings.append(
+                QAFinding(
+                    code="FLOATING_SOLID",
+                    severity=Severity.FAIL,
+                    message=(
+                        f"Solid #0 starts in mid-air at Z_min={z_min_mm:.2f} mm "
+                        f"(> {bed_band_z_mm:.2f} mm bed band) with no support from below."
+                    ),
+                    location_cad_mm=(com_rounded[0], com_rounded[1], round(z_min_mm, 3)),
+                    metric_value=round(z_min_mm, 3),
+                    threshold_value=bed_band_z_mm,
+                    suggestion="Seat geometry on the build plate (Z_min = 0.0 mm).",
+                )
+            )
         if not single_summary.com_inside_support_hull:
             findings.append(
                 QAFinding(
@@ -1325,14 +1509,25 @@ def analyze_stability(
     # Multi-solid plate: evaluate each connected body independently
     per_solid_summaries: list[SolidStabilitySummary] = []
     solid_coms: list[Vec3] = []
+    solid_bboxes: list[tuple[float, float, float, float, float, float]] = []
+    solid_xy_hulls: list[BaseGeometry] = []
     non_empty_footprints: list[BaseGeometry] = []
     non_empty_hulls: list[BaseGeometry] = []
 
     for s_idx, solid_m in enumerate(decomposed):
         solid_mesh = _manifold_solid_to_trimesh(solid_m)
-        bb = solid_m.bounding_box()
-        s_z_min = float(bb[2])
-        s_height = max(0.0, float(bb[5]) - s_z_min)
+        bb_raw = solid_m.bounding_box()
+        bb_tuple = (
+            float(bb_raw[0]),
+            float(bb_raw[1]),
+            float(bb_raw[2]),
+            float(bb_raw[3]),
+            float(bb_raw[4]),
+            float(bb_raw[5]),
+        )
+        solid_bboxes.append(bb_tuple)
+        s_z_min = bb_tuple[2]
+        s_height = max(0.0, bb_tuple[5] - s_z_min)
         s_sum, s_foot, s_hull, s_com = _evaluate_solid_stability(
             s_idx,
             solid_mesh,
@@ -1347,6 +1542,12 @@ def analyze_stability(
             non_empty_footprints.append(s_foot)
         if not s_hull.is_empty:
             non_empty_hulls.append(s_hull)
+        verts_xy = np.asarray(solid_mesh.vertices[:, :2], dtype=np.float64)
+        if len(verts_xy) >= 3:
+            xy_hull = MultiPoint(verts_xy).convex_hull
+        else:
+            xy_hull = box(bb_tuple[0], bb_tuple[1], bb_tuple[3], bb_tuple[4])
+        solid_xy_hulls.append(xy_hull)
 
     footprint_geom = (
         shapely.unary_union(non_empty_footprints) if non_empty_footprints else Polygon()
@@ -1383,6 +1584,34 @@ def analyze_stability(
     )
 
     findings = []
+
+    # Explicit per-solid floating check for disconnected solids with z_min > bed_band_z_mm
+    solids_with_bb = list(zip(decomposed, solid_bboxes, strict=True))
+    for s_idx, (solid_m, s_bb) in enumerate(solids_with_bb):
+        s_z_min = s_bb[2]
+        if s_z_min > bed_band_z_mm and not _solid_supported_from_below(
+            s_idx, solid_m, s_bb, solids_with_bb
+        ):
+            s_com = solid_coms[s_idx]
+            findings.append(
+                QAFinding(
+                    code="FLOATING_SOLID",
+                    severity=Severity.FAIL,
+                    message=(
+                        f"Disconnected solid #{s_idx} starts in mid-air at "
+                        f"Z_min={s_z_min:.2f} mm (> {bed_band_z_mm:.2f} mm) "
+                        f"at ({s_com[0]:.1f}, {s_com[1]:.1f}, {s_z_min:.2f}) mm "
+                        "with no support from below."
+                    ),
+                    location_cad_mm=(s_com[0], s_com[1], round(s_z_min, 3)),
+                    metric_value=round(s_z_min, 3),
+                    threshold_value=bed_band_z_mm,
+                    suggestion=(
+                        "Seat the disconnected solid onto Z=0.0 mm or merge it into the main body."
+                    ),
+                )
+            )
+
     for tip_solid, tip_com in tipping_solids:
         findings.append(
             QAFinding(
@@ -1434,6 +1663,66 @@ def analyze_stability(
             )
         )
 
+    # Multi-solid Print-by-Object clearance advisory against P2S 72 mm toolhead radius
+    clearance_radius_mm = _resolve_extruder_clearance_radius_mm()
+    min_pair_dist = float("inf")
+    closest_pair = (0, 1)
+    for i in range(len(solid_xy_hulls)):
+        for j in range(i + 1, len(solid_xy_hulls)):
+            dist = float(solid_xy_hulls[i].distance(solid_xy_hulls[j]))
+            if dist < min_pair_dist:
+                min_pair_dist = dist
+                closest_pair = (i, j)
+    if math.isfinite(min_pair_dist):
+        bx, by, _ = cal.build_volume_mm
+        plate_area_mm2 = max(1.0, bx * by)
+        union_xy_area = float(shapely.unary_union(solid_xy_hulls).area)
+        util_pct = round(100.0 * union_xy_area / plate_area_mm2, 1)
+        ci, cj = closest_pair
+        mid_loc: Vec3 = (
+            round(0.5 * (solid_coms[ci][0] + solid_coms[cj][0]), 3),
+            round(0.5 * (solid_coms[ci][1] + solid_coms[cj][1]), 3),
+            round(max(0.0, z_min_mm), 3),
+        )
+        if min_pair_dist < clearance_radius_mm:
+            findings.append(
+                QAFinding(
+                    code="PRINT_BY_OBJECT_CLEARANCE",
+                    severity=Severity.WARN,
+                    message=(
+                        f"Multi-solid plate ({len(decomposed)} solids, {util_pct:.1f}% of "
+                        f"{bx:g}x{by:g} mm bed): minimum pairwise XY clearance is "
+                        f"{min_pair_dist:.1f} mm (solids #{ci}/#{cj}) < "
+                        f"{clearance_radius_mm:.1f} mm {cal.printer_model} toolhead radius. "
+                        "Print-by-Object will collide (-63); use 'by layer' or separate objects."
+                    ),
+                    location_cad_mm=mid_loc,
+                    metric_value=round(min_pair_dist, 2),
+                    threshold_value=clearance_radius_mm,
+                    suggestion=(
+                        "Slice with print_sequence='by layer', group close same-color objects, "
+                        f"or space distinct objects >= {clearance_radius_mm:.0f} mm in XY for "
+                        "Print by Object."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                QAFinding(
+                    code="PRINT_BY_OBJECT_CLEARANCE",
+                    severity=Severity.INFO,
+                    message=(
+                        f"Multi-solid plate ({len(decomposed)} solids, {util_pct:.1f}% of "
+                        f"{bx:g}x{by:g} mm bed): minimum pairwise XY clearance is "
+                        f"{min_pair_dist:.1f} mm >= {clearance_radius_mm:.1f} mm "
+                        f"{cal.printer_model} toolhead radius (Print-by-Object XY spacing OK)."
+                    ),
+                    location_cad_mm=mid_loc,
+                    metric_value=round(min_pair_dist, 2),
+                    threshold_value=clearance_radius_mm,
+                )
+            )
+
     return StabilityCheckResult(
         footprint_geom=footprint_geom,
         hull_geom=hull_geom,
@@ -1443,8 +1732,10 @@ def analyze_stability(
 
 
 __all__ = [
+    "DEFAULT_P2S_EXTRUDER_CLEARANCE_RADIUS_MM",
     "OVERHANG_HIGH_RISK_MIN_AREA_MM2",
     "OVERHANG_WARN_MIN_AREA_MM2",
+    "PLATE_BOUNDS_TOL_MM",
     "BRepStepCheckResult",
     "CutterZoneCheckResult",
     "EnvelopeCheckResult",

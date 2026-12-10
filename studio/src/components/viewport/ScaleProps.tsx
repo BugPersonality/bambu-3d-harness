@@ -1,9 +1,14 @@
 import { Html } from "@react-three/drei";
-import type { ScalePropId, Vec3 } from "../../types/studio";
+import type { CalibrationProfile, ScalePropId, Vec3 } from "../../types/studio";
+import { computeScalePropPlacement } from "./scalePropLayout";
+
+export { computeScalePropPlacement, type ScalePropPlacement } from "./scalePropLayout";
 
 interface ScalePropsProps {
   propId: ScalePropId;
+  modelMinCadMm?: Vec3 | null;
   modelMaxCadMm: Vec3 | null;
+  calibration?: Partial<CalibrationProfile> | null;
   showLabels?: boolean;
   htmlPortal?: React.RefObject<HTMLElement | null>;
 }
@@ -16,14 +21,15 @@ interface ScalePropsProps {
  */
 export function ScaleProps({
   propId,
+  modelMinCadMm = null,
   modelMaxCadMm,
+  calibration = null,
   showLabels = true,
   htmlPortal,
 }: ScalePropsProps) {
   if (propId === "none") return null;
 
-  const anchorX = Math.min(72, (modelMaxCadMm ? modelMaxCadMm[0] : 30) + 16);
-  const anchorZ = -18;
+  const placement = computeScalePropPlacement(propId, modelMinCadMm, modelMaxCadMm, calibration);
   const portalProp = htmlPortal as React.RefObject<HTMLElement> | undefined;
 
   if (propId === "coin_eur1") {
@@ -31,7 +37,11 @@ export function ScaleProps({
     const innerRadius = 16.2 / 2;
     const height = 2.33;
     return (
-      <group position={[anchorX + outerRadius, 0, anchorZ]} name="scale_prop_eur1_coin">
+      <group
+        position={placement.positionThree}
+        rotation={[0, placement.rotationY, 0]}
+        name="scale_prop_eur1_coin"
+      >
         {/* Outer brass ring */}
         <mesh position={[0, height / 2, 0]} castShadow receiveShadow>
           <cylinderGeometry args={[outerRadius, outerRadius, height, 48]} />
@@ -63,7 +73,11 @@ export function ScaleProps({
     const d = 53.98;
     const h = 0.76;
     return (
-      <group position={[Math.min(70, anchorX + d / 2), 0, anchorZ]} name="scale_prop_credit_card">
+      <group
+        position={placement.positionThree}
+        rotation={[0, placement.rotationY, 0]}
+        name="scale_prop_credit_card"
+      >
         {/* Card body oriented along Z so it fits cleanly beside parts on 256 mm plate */}
         <mesh position={[0, h / 2, 0]} castShadow receiveShadow>
           <boxGeometry args={[d, h, w]} />
@@ -96,7 +110,11 @@ export function ScaleProps({
   const nubH = 1.7;
   const copperH = 13.0;
   return (
-    <group position={[anchorX + radius + 4, 0, anchorZ]} name="scale_prop_aa_battery">
+    <group
+      position={placement.positionThree}
+      rotation={[0, placement.rotationY, 0]}
+      name="scale_prop_aa_battery"
+    >
       {/* Main matte dark battery sleeve */}
       <mesh position={[0, (bodyH - copperH) / 2, 0]} castShadow receiveShadow>
         <cylinderGeometry args={[radius, radius, bodyH - copperH, 40]} />

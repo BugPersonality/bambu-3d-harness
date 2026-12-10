@@ -7,7 +7,8 @@ import { useStudio } from "../state/StudioContext";
  * rendered over the primary 3D inspect viewport.
  */
 export function ViewportHud() {
-  const { payload, model, modelError, activeFilamentSpec, viewport } = useStudio();
+  const { payload, model, modelError, activeFilamentSpec, outOfBounds, plateBounds, viewport } =
+    useStudio();
   const { viewMode, hoveredFace, selectedFace, showOverhang } = viewport;
 
   if (viewMode !== "inspect") return null;
@@ -36,6 +37,16 @@ export function ViewportHud() {
               <span>{model.brepFaces.length} B-Rep faces</span>
             </>
           )}
+        </div>
+      )}
+
+      {outOfBounds && (
+        <div
+          data-testid="off-plate-warning-pill"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-red-600/95 border border-red-300/80 px-2.5 py-1 text-[11px] font-mono font-semibold text-white shadow-lg backdrop-blur"
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-white" />
+          <span>{plateBounds.summaryLabel ?? "OFF PLATE — exceeds P2S build volume"}</span>
         </div>
       )}
 

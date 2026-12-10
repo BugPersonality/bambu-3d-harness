@@ -126,6 +126,7 @@ _ANY_REF_PATH_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|[\s(`\"'/])referenc
 _HARDCODED_SKILL_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"\.agents/skills/[a-z0-9-]+/SKILL\.md"
 )
+_ROLE_UV_RUN_RE: Final[re.Pattern[str]] = re.compile(r"\buv\s+run\b", re.IGNORECASE)
 _ENV_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\$\{([^}]+)\}")
 _ALLOWED_PLUGIN_PLACEHOLDERS: Final[frozenset[str]] = frozenset({"PLUGIN_ROOT", "PLUGIN_DATA"})
 
@@ -447,7 +448,9 @@ def _check_prose_non_contradiction(
     if not text:
         return
 
-    nonzero_hole_re = re.compile(r"xy_hole_compensation_mm\s*(?:=|==)\s*(?!0(?:\.0)?\b)[0-9.]+")
+    nonzero_hole_re = re.compile(
+        r"xy_hole_compensation_mm\s*(?:=|==)\s*(?!0(?:\.0+)?(?![0-9]|\.[0-9]))[0-9]+(?:\.[0-9]+)?"
+    )
     if nonzero_hole_re.search(text):
         errors.append(f"{label} contradicts xy_hole_compensation_mm = 0.0")
 
@@ -718,9 +721,7 @@ def _validate_calibration_consistency(
             )
 
     dfam_text = skill_texts.get("dfam-bambu-p2s", "")
-    cad_text = skill_texts.get("parametric-cad-build123d", "")
     organic_text = skill_texts.get("organic-and-hybrid-3d", "")
-    retro_text = skill_texts.get("print-postmortem-retro", "")
 
     # 2. Single-owner safety guardrails & SSOT pointer presence
     for label, txt in (("AGENTS.md", agents_text), ("dfam-bambu-p2s/SKILL.md", dfam_text)):
@@ -739,12 +740,12 @@ def _validate_calibration_consistency(
                 f"({_format_num(cal.ams_pla_max_dry_temp_c)} °C)"
             )
 
-    zero_hole_re = re.compile(r"xy_hole_compensation_mm\s*(?:=|==)\s*0(?:\.0)?\b")
+    zero_hole_re = re.compile(
+        r"xy_hole_compensation_mm\s*(?:=|==)\s*0(?:\.0+)?(?![0-9]|\.[0-9])"
+    )
     for label, txt in (
         ("AGENTS.md", agents_text),
         ("dfam-bambu-p2s/SKILL.md", dfam_text),
-        ("parametric-cad-build123d/SKILL.md", cad_text),
-        ("print-postmortem-retro/SKILL.md", retro_text),
     ):
         if txt and not zero_hole_re.search(txt):
             errors.append(f"{label} must explicitly state xy_hole_compensation_mm = 0.0")
@@ -971,6 +972,11 @@ def _validate_roles(root: Path, errors: list[str]) -> None:
             errors.append(
                 f".agents/roles/{role.name}.toml claude_tools must include least-privilege "
                 f"{_MCP_TOOL_PREFIX}* entries"
+            )
+        if role.antigravity_command_policy == "off" and _ROLE_UV_RUN_RE.search(role.instructions):
+            errors.append(
+                f".agents/roles/{role.name}.toml has antigravity_command_policy = 'off' "
+                "and must not instruct itself to run 'uv run' CLI commands"
             )
 
     critic = role_map.get("critic-reviewer")

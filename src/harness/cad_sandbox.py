@@ -53,6 +53,7 @@ ALLOWED_CAD_IMPORT_ROOTS: Final[frozenset[str]] = frozenset(
         "re",
         "scipy",
         "shapely",
+        "shared",
         "statistics",
         "string",
         "svgpathtools",
@@ -349,6 +350,69 @@ def resolve_cad_source_input(
     return None, None
 
 
+def validate_project_shared_dir(proj_dir: Path) -> tuple[Path | None, str | None]:
+    """Validate optional ``proj_dir / 'shared'`` helper directory via strict AST inspection.
+
+    Returns:
+    - ``(None, None)`` when ``proj_dir / 'shared'`` does not exist.
+    - ``(shared_real, None)`` when ``shared/`` is contained inside ``proj_dir`` and EVERY
+      ``.py`` module inside passes :func:`validate_cad_script_ast`.
+    - ``(None, error_message)`` fail-closed on symlink escape, non-directory, unreadable file,
+      or any AST sandbox violation.
+    """
+    shared_candidate = proj_dir / "shared"
+    if not shared_candidate.exists() and not shared_candidate.is_symlink():
+        return None, None
+
+    proj_real = Path(os.path.realpath(proj_dir))
+    if shared_candidate.is_symlink():
+        return None, (
+            "CAD sandbox rejected project 'shared' directory: symlinks are forbidden (fail-closed)."
+        )
+    if not shared_candidate.is_dir():
+        return None, "CAD sandbox rejected project 'shared': expected a directory."
+
+    shared_real = Path(os.path.realpath(shared_candidate))
+    if not shared_real.is_relative_to(proj_real):
+        return None, (
+            "CAD sandbox rejected project 'shared' directory outside project root (fail-closed)."
+        )
+
+    for root_str, dirnames, filenames in os.walk(shared_real, followlinks=False):
+        root_p = Path(root_str)
+        for dname in list(dirnames):
+            dp = root_p / dname
+            if dp.is_symlink():
+                return None, (
+                    f"CAD sandbox rejected symlinked directory inside shared/: {dp.name!r}"
+                )
+            if dname == "__pycache__":
+                dirnames.remove(dname)
+        for fname in sorted(filenames):
+            fp = root_p / fname
+            if fp.is_symlink():
+                return None, (
+                    f"CAD sandbox rejected symlinked file inside shared/: {fp.name!r}"
+                )
+            if fp.suffix.lower() != ".py":
+                continue
+            fp_real = Path(os.path.realpath(fp))
+            if not fp_real.is_relative_to(shared_real):
+                return None, (
+                    f"CAD sandbox rejected shared helper escaping shared/: {fp.name!r}"
+                )
+            try:
+                source = fp_real.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                return None, f"CAD sandbox failed to read shared helper {fp.name!r}: {exc}"
+            ast_err = validate_cad_script_ast(source)
+            if ast_err is not None:
+                rel = fp_real.relative_to(shared_real)
+                return None, f"CAD sandbox rejected shared/{rel}: {ast_err}"
+
+    return shared_real, None
+
+
 def get_harness_package_src_dir() -> Path:
     """Return the import root containing the installed ``harness`` package."""
     package_file = harness.__file__
@@ -380,22 +444,31 @@ def run_cad_subprocess(
     material: str,
     part_materials: list[str] | None = None,
     part_slots: list[int] | None = None,
+    center_xy: bool = True,
+    part_colors_hex: list[str] | None = None,
     timeout_s: int = 120,
 ) -> CadSubprocessResult:
     """Execute ``model_py`` inside the isolated ``harness.cad_subprocess_worker`` process."""
     clamped_timeout = max(5, min(int(timeout_s), 300))
+
+    shared_dir, shared_err = validate_project_shared_dir(proj_dir)
+    if shared_err is not None:
+        return CadSubprocessResult(
+            ok=False,
+            returncode=1,
+            stderr=shared_err,
+            exec_error=shared_err,
+        )
+
     env = dict(os.environ)
 
     src_dir = get_harness_package_src_dir()
-    pythonpath_parts = [str(src_dir)]
+    base_pythonpath_parts = [str(src_dir)]
     repo_lib_parent = src_dir.parent
     if (repo_lib_parent / "library").is_dir():
-        pythonpath_parts.append(str(repo_lib_parent))
+        base_pythonpath_parts.append(str(repo_lib_parent))
     existing_py = env.get("PYTHONPATH", "")
-    if existing_py:
-        pythonpath_parts.append(existing_py)
 
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["HARNESS_REPO_ROOT"] = str(repo_root)
     env["HARNESS_PROJECT_DIR"] = str(proj_dir)
@@ -404,9 +477,23 @@ def run_cad_subprocess(
     env["HARNESS_MATERIAL"] = material
     env["HARNESS_PART_MATERIALS"] = json.dumps(part_materials)
     env["HARNESS_PART_SLOTS"] = json.dumps(part_slots)
+    env["HARNESS_CENTER_XY"] = "1" if center_xy else "0"
+    env["HARNESS_PART_COLORS_HEX"] = json.dumps(part_colors_hex)
 
     try:
         with tempfile.TemporaryDirectory(prefix="harness-cad-tmp-") as cad_tmp:
+            pythonpath_parts = list(base_pythonpath_parts)
+            if shared_dir is not None:
+                # Expose ONLY `from shared.<mod> import ...` via an isolated shim dir so
+                # files like `shared/json.py` or `shared/math.py` cannot shadow stdlib modules.
+                pkg_shim_root = Path(cad_tmp) / "_shared_pkg"
+                pkg_shim_root.mkdir(parents=True, exist_ok=True)
+                (pkg_shim_root / "shared").symlink_to(shared_dir, target_is_directory=True)
+                pythonpath_parts.append(str(pkg_shim_root))
+            if existing_py:
+                pythonpath_parts.append(existing_py)
+            env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+
             env["HARNESS_CAD_TMPDIR"] = cad_tmp
             env["TMPDIR"] = cad_tmp
             env["TEMP"] = cad_tmp
@@ -464,4 +551,5 @@ __all__ = [
     "resolve_cad_source_input",
     "run_cad_subprocess",
     "validate_cad_script_ast",
+    "validate_project_shared_dir",
 ]

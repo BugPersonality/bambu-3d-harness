@@ -64,6 +64,12 @@ CUTTER_EXCLUSION_ZONE_MM: Final[tuple[float, float]] = (
     CUTTER_EXCLUSION_Y_MM,
 )
 
+# Print-by-object toolhead clearance envelope from Bambu Lab P2S 0.4 nozzle profile (mm)
+EXTRUDER_CLEARANCE_RADIUS_MM: Final[float] = 72.0
+EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM: Final[float] = 32.5
+EXTRUDER_CLEARANCE_DIST_TO_ROD_MM: Final[float] = 36.5
+EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM: Final[float] = 141.5
+
 # ---------------------------------------------------------------------------
 # Tier 1 FDM geometry QA thresholds (0.4 mm hardened nozzle)
 # ---------------------------------------------------------------------------
@@ -148,6 +154,7 @@ GLB_BBOX_TOLERANCE_MM: Final[float] = 0.5
 # ---------------------------------------------------------------------------
 CIRCUIT_BREAKER_MAX_ATTEMPTS: Final[int] = 3
 CIRCUIT_BREAKER_MONOTONIC_WORSEN_LIMIT: Final[int] = 2
+CIRCUIT_BREAKER_PROJECT_FAILURE_CAP: Final[int] = 6
 
 KEYCHAIN_SERVICE_NAME: Final[str] = "com.3d-harness.bambu-p2s"
 P2S_MQTT_PORT: Final[int] = 8883

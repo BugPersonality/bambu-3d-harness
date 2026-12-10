@@ -1,9 +1,9 @@
-import { useCallback, useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import { Canvas } from "@react-three/fiber";
 import { ContactShadows, GizmoHelper, OrbitControls } from "@react-three/drei";
-import type { Vec3 } from "../../types/studio";
-import { applySectionToPlane } from "../../lib/coords";
+import type { RenderPackView, ScalePropId, Vec3 } from "../../types/studio";
+import { applySectionToPlane, cadToThreeMm } from "../../lib/coords";
 import { useStudio } from "../../state/StudioContext";
 import { BuildPlateP2S } from "./BuildPlateP2S";
 import { ScaleProps } from "./ScaleProps";
@@ -111,7 +111,81 @@ export function StudioViewport() {
     [dispatch]
   );
 
-  const effectiveShowPlate = renderPackMode ? false : showPlate;
+  const renderPackQuery = useMemo(() => {
+    if (!renderPackMode || typeof window === "undefined") {
+      return { showPlate: false, scaleProp: "none" as ScalePropId };
+    }
+    const params = new URLSearchParams(window.location.search);
+    const sp = (params.get("showPlate") ?? "").trim().toLowerCase();
+    const wantPlate = sp === "1" || sp === "true" || sp === "yes";
+    const rawProp = (params.get("scaleProp") ?? "").trim();
+    const validProp: ScalePropId =
+      rawProp === "coin_eur1" || rawProp === "credit_card" || rawProp === "aa_battery"
+        ? rawProp
+        : "none";
+    return { showPlate: wantPlate, scaleProp: validProp };
+  }, [renderPackMode]);
+
+  const handleRenderPackViewChange = useCallback(
+    (view: RenderPackView) => {
+      applyRenderPackView(view);
+      if ((view as string) === "iso_rear_left") {
+        const centerThree = model ? cadToThreeMm(model.centerCadMm) : ([0, 10, 0] as Vec3);
+        const bboxCad = model?.bboxSizeCadMm ?? ([50, 50, 30] as Vec3);
+        const dir = new THREE.Vector3(-0.72, 0.62, -0.72).normalize();
+        const worldUp = new THREE.Vector3(0, 1, 0);
+        const camRight = new THREE.Vector3().crossVectors(worldUp, dir).normalize();
+        const camUp = new THREE.Vector3().crossVectors(dir, camRight).normalize();
+        const hx = Math.max(0.5, Math.abs(bboxCad[0]) * 0.5);
+        const hy = Math.max(0.5, Math.abs(bboxCad[2]) * 0.5);
+        const hz = Math.max(0.5, Math.abs(bboxCad[1]) * 0.5);
+        const tanHalfV = Math.tan((38 * Math.PI) / 360);
+        const aspect =
+          typeof window !== "undefined" && window.innerHeight > 0
+            ? window.innerWidth / window.innerHeight
+            : 772 / 406;
+        const tanHalfH = tanHalfV * aspect;
+        const fillRatio = 0.84;
+        let fitDist = 12;
+        const corner = new THREE.Vector3();
+        for (const sx of [-1, 1]) {
+          for (const sy of [-1, 1]) {
+            for (const sz of [-1, 1]) {
+              corner.set(sx * hx, sy * hy, sz * hz);
+              const u = Math.abs(corner.dot(camRight));
+              const v = Math.abs(corner.dot(camUp));
+              const d = corner.dot(dir);
+              fitDist = Math.max(
+                fitDist,
+                d + u / (fillRatio * tanHalfH),
+                d + v / (fillRatio * tanHalfV)
+              );
+            }
+          }
+        }
+        dispatch({
+          type: "SEND_CAMERA_COMMAND",
+          positionThree: [
+            centerThree[0] + dir.x * fitDist,
+            centerThree[1] + dir.y * fitDist,
+            centerThree[2] + dir.z * fitDist,
+          ],
+          targetThree: centerThree,
+          instant: true,
+        });
+      }
+    },
+    [applyRenderPackView, dispatch, model]
+  );
+
+  const effectiveShowPlate = renderPackMode
+    ? renderPackQuery.showPlate && !showOverhang
+    : showPlate;
+  const effectiveScaleProp: ScalePropId = renderPackMode
+    ? showOverhang
+      ? "none"
+      : renderPackQuery.scaleProp
+    : scaleProp;
   const effectiveShowEdges = renderPackMode ? true : showEdges;
   const bgColor = darkViewport ? "#0F1117" : "#F4F5F7";
 
@@ -160,12 +234,14 @@ export function StudioViewport() {
           />
         )}
 
-        {!renderPackMode && (
+        {effectiveScaleProp !== "none" && (
           <ScaleProps
-            propId={scaleProp}
+            propId={effectiveScaleProp}
+            modelMinCadMm={model?.bboxMinCadMm ?? null}
             modelMaxCadMm={model?.bboxMaxCadMm ?? null}
-            showLabels
-            htmlPortal={htmlPortalRef}
+            calibration={payload?.calibration ?? null}
+            showLabels={!renderPackMode}
+            htmlPortal={renderPackMode ? undefined : htmlPortalRef}
           />
         )}
 
@@ -223,7 +299,7 @@ export function StudioViewport() {
           renderPackMode={renderPackMode}
           initialRenderPackView={queryConfig.view}
           controlsRef={controlsRef}
-          onRenderPackViewChange={renderPackMode ? applyRenderPackView : undefined}
+          onRenderPackViewChange={renderPackMode ? handleRenderPackViewChange : undefined}
           onCaptureReady={handleCaptureReady}
         />
       </Canvas>

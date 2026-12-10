@@ -38,6 +38,9 @@ import {
   type ViewportAction,
   type ViewportState,
 } from "./useViewportState";
+import { evaluatePlateBounds, type PlateBoundsAssessment } from "./plateBounds";
+
+export { evaluatePlateBounds, type PlateBoundsAssessment } from "./plateBounds";
 
 export interface StartAmsDryingInput {
   temp_c: number;
@@ -79,6 +82,7 @@ export interface StudioContextValue {
   filamentPresets: FilamentPresetSpec[];
   activeFilamentSpec: FilamentPresetSpec;
   outOfBounds: boolean;
+  plateBounds: PlateBoundsAssessment;
   cutterWarning: boolean;
 
   // Viewport state & dispatcher
@@ -222,13 +226,11 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   );
 
   const buildVol = resolveBuildVolumeMm(payload?.calibration);
-  const outOfBounds = Boolean(
-    payload?.qa_geometry?.exceeds_build_volume ||
-      (model &&
-        (model.bboxSizeCadMm[0] > buildVol[0] ||
-          model.bboxSizeCadMm[1] > buildVol[1] ||
-          model.bboxSizeCadMm[2] > buildVol[2]))
+  const plateBounds = useMemo(
+    () => evaluatePlateBounds(model, buildVol, payload?.qa_geometry),
+    [model, buildVol[0], buildVol[1], buildVol[2], payload?.qa_geometry]
   );
+  const outOfBounds = plateBounds.outOfBounds;
   const cutterWarning = Boolean(payload?.qa_geometry?.intersects_cutter_zone);
 
   const focusTarget = useCallback(
@@ -601,6 +603,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       filamentPresets,
       activeFilamentSpec,
       outOfBounds,
+      plateBounds,
       cutterWarning,
       viewport,
       dispatch,
@@ -643,6 +646,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       filamentPresets,
       activeFilamentSpec,
       outOfBounds,
+      plateBounds,
       cutterWarning,
       viewport,
       dispatch,

@@ -171,6 +171,7 @@ def run_geometry_qa(
         manifold,
         z_min_mm=env_res.z_min_mm,
         height_mm=float(env_res.bbox_mm[2]),
+        profile=cal,
     )
     findings.extend(stab_res.findings)
 
@@ -200,6 +201,7 @@ def run_geometry_qa(
             bbox_mm=env_res.bbox_mm,
             status=status,
             is_manifold=is_manifold,
+            profile=cal,
         )
         footprint_image_str = str(out_img)
 

@@ -380,6 +380,23 @@ def apply_bottom_chamfer(
     return part
 
 
+def safe_edge_radius(edge: bd.Edge) -> float | None:
+    """Safely return the radius (mm) of a circular ``build123d.Edge``, or ``None``.
+
+    Avoids the ``build123d`` gotcha where ``hasattr(edge, "radius")`` raises
+    ``ValueError: Shape could not be reduced to a circle`` on non-circular edges.
+    """
+    geom_type = getattr(edge, "geom_type", None)
+    geom_name = getattr(geom_type, "name", str(geom_type))
+    if geom_type != bd.GeomType.CIRCLE and geom_name != "CIRCLE":
+        return None
+    try:
+        r = float(edge.radius)
+    except (AttributeError, ValueError, RuntimeError, TypeError):
+        return None
+    return r if math.isfinite(r) and r > 0.0 else None
+
+
 __all__ = [
     "SnapFitResult",
     "alignment_pin",
@@ -389,4 +406,5 @@ __all__ = [
     "cantilever_snap_fit",
     "dovetail_slot",
     "dovetail_tenon",
+    "safe_edge_radius",
 ]

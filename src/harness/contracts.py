@@ -738,6 +738,7 @@ class DecisionCard(HarnessModel):
 
     id: str = Field(min_length=1)
     created_at: datetime = Field(default_factory=utc_now)
+    author: Literal["human", "agent"] = "agent"
     iteration: VersionTag | None = None
     category: Literal[
         "geometry",
@@ -809,7 +810,10 @@ class EscalationPacket(HarnessModel):
     milestone: str = Field(min_length=1)
     triggered_at: datetime = Field(default_factory=utc_now)
     reason: Literal[
-        "max_attempts_exceeded", "oscillation_detected", "monotonic_degradation"
+        "max_attempts_exceeded",
+        "oscillation_detected",
+        "monotonic_degradation",
+        "project_failure_cap_exceeded",
     ]
     attempts_count: int = Field(ge=1)
     best_iteration: VersionTag | None = None

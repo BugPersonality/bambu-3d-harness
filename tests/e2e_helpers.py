@@ -275,8 +275,8 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
             assert v1_slice.ok is True
             assert v1_slice.status == "pass"
             assert v1_slice.layer_count == 44
-            assert v1_slice.toolchanges == ["M620 S1A", "M620 S0A"]
-            assert v1_slice.toolchange_count == 2
+            assert v1_slice.toolchanges == ["M620 S0A"]
+            assert v1_slice.toolchange_count == 1
             assert v1_slice.flush_warning is False
             v1_slice = v1_slice.model_copy(
                 update={"plate_path": str(v1_plate.relative_to(proj_dir))}

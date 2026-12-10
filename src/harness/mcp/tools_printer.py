@@ -33,6 +33,7 @@ from harness.contracts import (
 )
 from harness.guards.print_guard import (
     PrintGuardError,
+    verify_app_pause_print,
     verify_pause_print,
     verify_resume_print,
     verify_skip_objects,
@@ -332,7 +333,7 @@ def handle_stage_ams_dry(
     target_material: str,
     temp_c: float,
     duration_h: float,
-    ams_id: int = 0,
+    ams_id: int | None = None,
     project_id: str | None = None,
     rotate_tray: bool = False,
     has_external_24v_adapter: bool = False,
@@ -347,12 +348,19 @@ def handle_stage_ams_dry(
         except (AssetSecurityError, FileNotFoundError) as exc:
             return error_result(str(exc), error_code="project_not_found")
 
+    telemetry = None
+    try:
+        telemetry = server.adapter.get_telemetry()
+    except Exception:
+        telemetry = None
+
     try:
         ticket = guard_stage_ams_dry(
             target_material=target_material,
             temp_c=temp_c,
             duration_h=duration_h,
             ams_id=ams_id,
+            telemetry=telemetry,
             project_id=resolved_pid,
             rotate_tray=rotate_tray,
             has_external_24v_adapter=has_external_24v_adapter,
@@ -383,7 +391,7 @@ def handle_stage_ams_dry(
                     f"{_fmt_num(duration_h)} h ({target_material})"
                 ),
                 details={
-                    "ams_id": ams_id,
+                    "ams_id": ticket.ams_id,
                     "temp_c": temp_c,
                     "duration_h": duration_h,
                     "requires_pla_removal": ticket.requires_pla_removal,
@@ -498,9 +506,13 @@ def handle_pause_print(
     reason: str = "",
     evidence_frames: list[str] | None = None,
     evidence_kind: str | None = None,
-    human_requested: bool = False,
 ) -> types.CallToolResult:
-    """Pause the currently running Bambu P2S print job with fail-closed evidence verification."""
+    """Pause the currently running Bambu P2S print job with fail-closed evidence verification.
+
+    Model-visible autonomous pause strictly requires verified fault/anomaly preconditions
+    (>= 2 distinct image frames or live critical HMS/thermal telemetry). Manual human pause
+    is exposed exclusively via ``app_pause_print`` under UI session token / Touch ID auth.
+    """
     proj_dir: Path | None = None
     if project_id is not None:
         if not project_id.strip():
@@ -518,13 +530,6 @@ def handle_pause_print(
                 details={"paused": False},
             )
 
-    if not isinstance(human_requested, bool):
-        return error_result(
-            f"Invalid human_requested {human_requested!r}; expected boolean.",
-            error_code="invalid_human_requested",
-            details={"paused": False},
-        )
-
     snap = server.adapter.get_telemetry()
     wd = (
         server.get_watchdog(project_id=proj_dir.name)
@@ -539,7 +544,6 @@ def handle_pause_print(
         reason=reason,
         evidence_frames=evidence_frames,
         evidence_kind=evidence_kind,
-        human_requested=human_requested,
         allowed_root=allowed_root,
         watchdog_status=wd_status,
     )
@@ -600,7 +604,7 @@ def handle_pause_print(
             LedgerEntry(
                 event_type="print_paused",
                 project_id=proj_dir.name,
-                actor="user" if human_requested else "mcp",
+                actor="mcp",
                 status="ok" if paused else "warn",
                 artifact_sha256=verified_digests[0] if verified_digests else None,
                 summary=(
@@ -612,7 +616,6 @@ def handle_pause_print(
                     "printer_state": after_snap.state.value,
                     "reason": reason,
                     "evidence_kind": evidence_kind,
-                    "human_requested": human_requested,
                     "evidence_digests": verified_digests,
                 },
             ),
@@ -626,6 +629,105 @@ def handle_pause_print(
             "verified_evidence_count": len(verified_digests),
             "telemetry": after_snap.model_dump(mode="json"),
         },
+    )
+
+
+def handle_app_pause_print(
+    server: HarnessFastMCP,
+    project_id: str | None = None,
+    reason: str = "Paused by user in 3D Studio",
+) -> types.CallToolResult:
+    """Human-only manual print pause gate (app-only; requires UI session token or Touch ID)."""
+    proj_dir: Path | None = None
+    if project_id is not None:
+        if not project_id.strip():
+            return error_result(
+                f"Invalid empty project_id {project_id!r}; omit it or pass a valid project.",
+                error_code="project_not_found",
+                details={"paused": False},
+            )
+        try:
+            proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
+        except (AssetSecurityError, FileNotFoundError) as exc:
+            return error_result(
+                str(exc),
+                error_code="project_not_found",
+                details={"paused": False},
+            )
+
+    snap = server.adapter.get_telemetry()
+    gate = verify_app_pause_print(snap, reason=reason)
+    if not gate.allowed:
+        err_code = "printer_offline" if not snap.online else "printer_not_running"
+        if proj_dir is not None:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="print_paused",
+                    project_id=proj_dir.name,
+                    actor="user",
+                    status="blocked",
+                    summary=f"Blocked app_pause_print ({err_code})",
+                    details={"error": err_code, "reason": reason, "reasons": gate.reasons},
+                ),
+            )
+        return error_result(
+            "; ".join(gate.reasons) or "app_pause_print blocked by safety gate",
+            error_code=err_code,
+            details={"paused": False, "state": snap.state.value, "reasons": gate.reasons},
+        )
+
+    try:
+        paused = server.adapter.pause_print()
+        after_snap = server.adapter.get_telemetry()
+    except (RuntimeError, OSError, OverflowError, ValueError) as exc:
+        if proj_dir is not None:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="print_paused",
+                    project_id=proj_dir.name,
+                    actor="user",
+                    status="fail",
+                    summary="Printer adapter failed pausing print (app_pause_print)",
+                    details={"error": str(exc)},
+                ),
+            )
+        return error_result(
+            f"Failed to pause print: {exc}",
+            error_code="printer_adapter_error",
+            details={"paused": False},
+        )
+
+    clean_reason = reason.strip() if isinstance(reason, str) else ""
+    if proj_dir is not None:
+        append_ledger(
+            proj_dir,
+            LedgerEntry(
+                event_type="print_paused",
+                project_id=proj_dir.name,
+                actor="user",
+                status="ok" if paused else "warn",
+                summary=(
+                    f"Paused active print ({clean_reason or 'human UI request'})"
+                    if paused
+                    else "Pause requested (printer did not transition to PAUSE)"
+                ),
+                details={
+                    "printer_state": after_snap.state.value,
+                    "reason": clean_reason,
+                },
+            ),
+        )
+    return tool_result(
+        f"app_pause_print -> paused={paused}, printer state={after_snap.state.value}.",
+        {
+            "ok": True,
+            "paused": paused,
+            "state": after_snap.state.value,
+            "telemetry": after_snap.model_dump(mode="json"),
+        },
+        enforce_model_cap=False,
     )
 
 
@@ -815,11 +917,13 @@ def handle_app_start_ams_drying(
     human_pla_removed_confirmed: bool = False,
     has_external_24v_adapter: bool = False,
     rotate_tray: bool = False,
-    ams_id: int = 0,
+    ams_id: int | None = None,
     project_id: str | None = None,
 ) -> types.CallToolResult:
     """Human-only AMS 2 Pro active drying command with >48 C PLA-melt & 24V interlocks."""
-    if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
+    if ams_id is not None and (
+        isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0
+    ):
         return error_result(
             f"Invalid ams_id {ams_id!r}; expected non-negative integer >= 0.",
             error_code="invalid_ams_id",
@@ -848,6 +952,17 @@ def handle_app_start_ams_drying(
     caller_24v = has_external_24v_adapter is True
     cal_profile = load_calibration_profile(repo_root=server.repo_root)
 
+    if ams_id is not None:
+        resolved_ams_id = ams_id
+    else:
+        try:
+            tel_snap = server.adapter.get_telemetry()
+            resolved_ams_id = (
+                tel_snap.primary_ams_id if tel_snap.primary_ams_id is not None else 0
+            )
+        except Exception:
+            resolved_ams_id = 0
+
     try:
         gate = server.adapter.start_ams_drying(
             temp_c,
@@ -872,7 +987,7 @@ def handle_app_start_ams_drying(
                         f"Printer adapter failed starting AMS dry "
                         f"{_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h"
                     ),
-                    details={"ams_id": ams_id, "error": str(exc)},
+                    details={"ams_id": resolved_ams_id, "error": str(exc)},
                 ),
             )
         return error_result(
@@ -886,7 +1001,7 @@ def handle_app_start_ams_drying(
             server,
             proj_dir,
             pla_confirmed=pla_confirmed,
-            ams_id=ams_id,
+            ams_id=resolved_ams_id,
             temp_c=temp_c,
             duration_h=duration_h,
             summary=f"Blocked AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
@@ -900,7 +1015,7 @@ def handle_app_start_ams_drying(
         proj_dir,
         "started",
         pla_confirmed=pla_confirmed,
-        ams_id=ams_id,
+        ams_id=resolved_ams_id,
         temp_c=temp_c,
         duration_h=duration_h,
     )
@@ -914,7 +1029,7 @@ def handle_app_start_ams_drying(
                 status="ok",
                 summary=f"Started AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
                 details={
-                    "ams_id": ams_id,
+                    "ams_id": resolved_ams_id,
                     "temp_c": temp_c,
                     "duration_h": duration_h,
                     "rotate_tray": rotate_flag,
@@ -1502,7 +1617,7 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         target_material: str,
         temp_c: float,
         duration_h: float,
-        ams_id: int = 0,
+        ams_id: int | None = None,
         project_id: str | None = None,
         rotate_tray: bool = False,
         has_external_24v_adapter: bool = False,
@@ -1550,9 +1665,9 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         name="pause_print",
         title="Pause Active Print (Fail-Closed Evidence Gate)",
         description=(
-            "Pause a RUNNING Bambu P2S print job (reversible). Requires >= 2 distinct existing "
-            "image evidence frames (visual), verified live critical HMS/thermal telemetry, or "
-            "human_requested=True."
+            "Pause a RUNNING Bambu P2S print job (reversible). Strictly requires >= 2 distinct "
+            "existing image evidence frames (visual) or verified live critical HMS/thermal "
+            "telemetry. Manual human pause is exposed exclusively via app_pause_print."
         ),
     )
     def tool_pause_print(
@@ -1578,9 +1693,6 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
                 )
             ),
         ] = None,
-        human_requested: Annotated[
-            bool, Field(description="True only when the human explicitly requested a pause.")
-        ] = False,
     ) -> types.CallToolResult:
         return handle_pause_print(
             server,
@@ -1588,7 +1700,25 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
             reason=reason,
             evidence_frames=evidence_frames,
             evidence_kind=evidence_kind,
-            human_requested=human_requested,
+        )
+
+    @server.tool(
+        name="app_pause_print",
+        title="Pause Active Print (App-Only)",
+        description=(
+            "Human-only manual print pause gate for an active RUNNING or PREPARE Bambu P2S "
+            "print job (requires UI session token or Touch ID confirmation)."
+        ),
+        meta=APP_ONLY_META,
+    )
+    def tool_app_pause_print(
+        project_id: str | None = None,
+        reason: str = "Paused by user in 3D Studio",
+    ) -> types.CallToolResult:
+        return handle_app_pause_print(
+            server,
+            project_id=project_id,
+            reason=reason,
         )
 
     @server.tool(
@@ -1627,7 +1757,7 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         human_pla_removed_confirmed: bool = False,
         has_external_24v_adapter: bool = False,
         rotate_tray: bool = False,
-        ams_id: int = 0,
+        ams_id: int | None = None,
         project_id: str | None = None,
     ) -> types.CallToolResult:
         return handle_app_start_ams_drying(
@@ -1760,11 +1890,24 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
             dismiss=dismiss,
         )
 
+    server.register_app_tool_handler("app_start_print", tool_app_start_print)
+    server.register_app_tool_handler("app_start_ams_drying", tool_app_start_ams_drying)
+    server.register_app_tool_handler("app_capture_bed_snapshot", tool_app_capture_bed_snapshot)
+    server.register_app_tool_handler("app_pause_print", tool_app_pause_print)
+    server.register_app_tool_handler("app_resume_print", tool_app_resume_print)
+    server.register_app_tool_handler("app_stop_print", tool_app_stop_print)
+    server.register_app_tool_handler("app_skip_objects", tool_app_skip_objects)
+    server.register_app_tool_handler("app_set_chamber_light", tool_app_set_chamber_light)
+    server.register_app_tool_handler(
+        "app_acknowledge_watchdog_alert", tool_app_acknowledge_watchdog_alert
+    )
+
 
 __all__ = [
     "PauseEvidenceKind",
     "handle_app_acknowledge_watchdog_alert",
     "handle_app_capture_bed_snapshot",
+    "handle_app_pause_print",
     "handle_app_resume_print",
     "handle_app_set_chamber_light",
     "handle_app_skip_objects",

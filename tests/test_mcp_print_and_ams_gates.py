@@ -158,9 +158,9 @@ async def test_app_start_print_blocks_tampered_sha256_and_allows_verified(
             assert "print_blocked" in events
             assert "print_started" in events
 
-            # Pause active print (explicit human request allowed while RUNNING)
+            # Pause active print via human-only app_pause_print (UI session token verified)
             pause_res = await session.call_tool(
-                "pause_print", {"project_id": pid, "human_requested": True}
+                "app_pause_print", {"project_id": pid, "reason": "Human pause via 3D Studio"}
             )
             assert not pause_res.isError
             assert pause_res.structuredContent is not None

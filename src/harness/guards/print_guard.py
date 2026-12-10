@@ -64,6 +64,7 @@ from harness.printer.telemetry import (
     CLUMPING_HMS_CODES,
     FAULT_STAGE_CODES,
     USER_CANCEL_PRINT_ERROR_CODE,
+    normalize_plate_type,
 )
 from harness.project import (
     append_ledger,
@@ -96,22 +97,7 @@ class PrintGuardError(ValueError):
 
 
 def _normalize_plate_type(raw: str | None) -> str:
-    if not raw:
-        return ""
-    cleaned = re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
-    cleaned = re.sub(r"_plate$", "", cleaned)
-    aliases = {
-        "textured_pei": "textured_pei",
-        "pei_textured": "textured_pei",
-        "smooth_pei": "smooth_pei",
-        "high_temp": "smooth_pei",
-        "high_temp_pei": "smooth_pei",
-        "cool": "cool_plate",
-        "cool_plate": "cool_plate",
-        "supertack": "cool_plate",
-        "engineering": "engineering_plate",
-    }
-    return aliases.get(cleaned, cleaned)
+    return normalize_plate_type(raw)
 
 
 def _contains_petg_cf(material_ids: Sequence[str]) -> bool:
@@ -363,9 +349,16 @@ def stage_print_job(
     assert geom_report is not None
     assert slice_report is not None
 
+    filament_slots = (
+        sorted({int(s) for s in slice_report.filament_slots if int(s) >= 1})
+        if slice_report.filament_slots
+        else sorted({u.slot for u in slice_report.filament_usage if u.slot >= 1})
+    )
     required_slots_raw = info.get("required_ams_slots")
     if isinstance(required_slots_raw, list):
         required_slots = [int(s) for s in required_slots_raw]
+    elif filament_slots:
+        required_slots = list(filament_slots)
     else:
         required_slots = sorted({u.slot for u in slice_report.filament_usage})
 
@@ -399,6 +392,7 @@ def stage_print_job(
             model_sha256=actual_model_sha,
             material_ids=material_ids,
             required_ams_slots=required_slots,
+            filament_slots=filament_slots,
             expected_nozzle_mm=expected_nozzle,
             expected_plate_type=expected_plate,
             estimated_time_s=slice_report.estimated_time_s,
@@ -432,6 +426,7 @@ def stage_print_job(
             summary=f"Staged print ticket {ticket.ticket_id} for {iteration}",
             details={
                 "material_ids": material_ids,
+                "filament_slots": ticket.filament_slots,
                 "estimated_time_s": ticket.estimated_time_s,
                 "total_weight_g": ticket.total_weight_g,
             },
@@ -554,10 +549,17 @@ def verify_print_execution(
     actual_plate = _normalize_plate_type(telemetry.plate_type)
     expected_plate = _normalize_plate_type(staged_ticket.expected_plate_type)
     if not actual_plate:
-        reasons.append(
-            f"Printer telemetry did not report installed plate_type (expected {expected_plate!r})"
+        warnings.append(
+            "Printer telemetry did not report installed plate_type (common in IDLE before "
+            f"marker scan; expected {expected_plate or staged_ticket.expected_plate_type!r}) — "
+            "relying on human Pre-Flight plate confirmation."
         )
-    elif actual_plate != expected_plate:
+        if checklist_ack.plate_clean_and_correct is not True:
+            reasons.append(
+                "Build plate unreported in telemetry and human confirmation "
+                "(plate_clean_and_correct=True) is missing"
+            )
+    elif expected_plate and actual_plate != expected_plate:
         reasons.append(
             f"Build plate mismatch: printer reports {telemetry.plate_type!r} ({actual_plate}) "
             f"but plate expects {staged_ticket.expected_plate_type!r} ({expected_plate})"
@@ -565,8 +567,11 @@ def verify_print_execution(
 
     # 5. Required AMS slots presence check (fail-closed even if ams_trays is empty)
     if staged_ticket.required_ams_slots:
-        ams0_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == 0]
-        scoped_trays = ams0_trays if ams0_trays else list(telemetry.ams_trays)
+        preferred_ams_id = (
+            telemetry.primary_ams_id if telemetry.primary_ams_id is not None else 0
+        )
+        preferred_trays = [tray for tray in telemetry.ams_trays if tray.ams_id == preferred_ams_id]
+        scoped_trays = preferred_trays if preferred_trays else list(telemetry.ams_trays)
         tray_by_slot = {tray.slot: tray for tray in scoped_trays}
         for req_slot in staged_ticket.required_ams_slots:
             tray = tray_by_slot.get(req_slot)
@@ -594,7 +599,8 @@ def verify_print_execution(
                 f"AMS humidity is {telemetry.ams_humidity_pct}% RH (> 40%): consider a 45 °C "
                 "maintenance dry cycle."
             )
-    if _contains_petg_cf(staged_ticket.material_ids) and actual_plate == "smooth_pei":
+    effective_plate = actual_plate or expected_plate
+    if _contains_petg_cf(staged_ticket.material_ids) and effective_plate == "smooth_pei":
         warnings.append("Smooth PEI with PETG-CF requires glue-stick release agent.")
 
     return SafetyGateResult(
@@ -613,7 +619,8 @@ def validate_ams_drying(
     printer_state: PrinterRunState | str,
     rotate_tray: bool = False,
     *,
-    ams_id: int = 0,
+    ams_id: int | None = None,
+    primary_ams_id: int | None = None,
     profile: CalibrationProfile | None = None,
     repo_root: Path | None = None,
 ) -> SafetyGateResult:
@@ -642,10 +649,17 @@ def validate_ams_drying(
     reasons: list[str] = []
     warnings: list[str] = []
 
-    ams_id_valid = isinstance(ams_id, int) and not isinstance(ams_id, bool) and ams_id >= 0
+    resolved_ams_id: Any = (
+        ams_id if ams_id is not None else (primary_ams_id if primary_ams_id is not None else 0)
+    )
+    ams_id_valid = (
+        isinstance(resolved_ams_id, int)
+        and not isinstance(resolved_ams_id, bool)
+        and resolved_ams_id >= 0
+    )
     if not ams_id_valid:
         reasons.append(
-            f"HARD BLOCK: Invalid ams_id {ams_id!r}; expected non-negative integer >= 0"
+            f"HARD BLOCK: Invalid ams_id {resolved_ams_id!r}; expected non-negative integer >= 0"
         )
 
     temp_finite = (
@@ -675,7 +689,7 @@ def validate_ams_drying(
         state = PrinterRunState.UNKNOWN
         reasons.append(f"HARD BLOCK: Unrecognized printer state {printer_state!r} (fail-closed)")
 
-    scoped_trays = [t for t in trays if t.ams_id == ams_id] if ams_id_valid else []
+    scoped_trays = [t for t in trays if t.ams_id == resolved_ams_id] if ams_id_valid else []
     reported_ams_ids = sorted({t.ams_id for t in trays})
 
     # 1. Shared-chamber PLA/TPU/PVA/BVOH/unknown spool-melt interlock (> 48 °C)
@@ -688,9 +702,9 @@ def validate_ams_drying(
             )
         elif ams_id_valid and not scoped_trays:
             reasons.append(
-                f"HARD BLOCK: No tray telemetry reported for target AMS unit {ams_id} "
+                f"HARD BLOCK: No tray telemetry reported for target AMS unit {resolved_ams_id} "
                 f"(reported AMS units: {reported_ams_ids}); refusing > {pla_max_temp_c:g} °C "
-                f"drying without verified slot state for AMS {ams_id}."
+                f"drying without verified slot state for AMS {resolved_ams_id}."
             )
         for tray in scoped_trays:
             if tray.is_low_temp_meltable():
@@ -715,7 +729,7 @@ def validate_ams_drying(
             )
     elif trays and ams_id_valid and not scoped_trays:
         warnings.append(
-            f"No tray telemetry reported for AMS unit {ams_id} "
+            f"No tray telemetry reported for AMS unit {resolved_ams_id} "
             f"(reported AMS units: {reported_ams_ids})."
         )
 
@@ -763,7 +777,8 @@ def stage_ams_dry(
     temp_c: float,
     duration_h: float,
     *,
-    ams_id: int = 0,
+    ams_id: int | None = None,
+    telemetry: PrinterTelemetrySnapshot | None = None,
     project_id: str | None = None,
     rotate_tray: bool = False,
     has_external_24v_adapter: bool | None = None,
@@ -784,8 +799,21 @@ def stage_ams_dry(
         or not math.isfinite(duration_h)
     ):
         raise ValueError(f"Drying duration must be a finite number; got {duration_h!r}")
-    if isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0:
-        raise ValueError(f"ams_id must be a non-negative integer; got {ams_id!r}")
+    resolved_ams_id = (
+        ams_id
+        if ams_id is not None
+        else (
+            telemetry.primary_ams_id
+            if (telemetry is not None and telemetry.primary_ams_id is not None)
+            else 0
+        )
+    )
+    if (
+        isinstance(resolved_ams_id, bool)
+        or not isinstance(resolved_ams_id, int)
+        or resolved_ams_id < 0
+    ):
+        raise ValueError(f"ams_id must be a non-negative integer; got {resolved_ams_id!r}")
 
     cal = profile if profile is not None else load_calibration_profile(repo_root=repo_root)
     pla_max_temp_c = min(cal.ams_pla_max_dry_temp_c, AMS_PLA_DRYING_MAX_TEMP_C)
@@ -809,7 +837,7 @@ def stage_ams_dry(
 
     return StagedAmsDryTicket(
         ticket_id=ticket_id or f"dry-{int(temp_c)}c-{int(duration_h)}h",
-        ams_id=ams_id,
+        ams_id=resolved_ams_id,
         project_id=project_id,
         target_material=target_material,
         temp_c=temp_c,
@@ -955,7 +983,6 @@ def verify_pause_print(
     reason: str = "",
     evidence_frames: Sequence[str | Path] | None = None,
     evidence_kind: str | None = None,
-    human_requested: bool = False,
     allowed_root: Path | None = None,
     watchdog_status: PrintMonitorStatus | None = None,
 ) -> tuple[SafetyGateResult, str | None, list[str]]:
@@ -963,7 +990,8 @@ def verify_pause_print(
 
     Rules:
     - Printer MUST be ``online`` and ``state == RUNNING``.
-    - ``human_requested=True`` is allowed while ``RUNNING``.
+    - Manual human pauses are enforced exclusively via ``verify_app_pause_print`` /
+      ``app_pause_print`` (UI session token or macOS Touch ID).
     - ``evidence_kind="hms_critical"`` / ``"thermal"`` MUST match live telemetry (anti-spoof).
     - Visual / unspecified autonomous pauses REQUIRE ``>= 2`` distinct readable image files on
       disk with unique SHA-256 digests (0 or 1 frame rejected with
@@ -987,9 +1015,6 @@ def verify_pause_print(
             "printer_not_running",
             [],
         )
-
-    if human_requested is True:
-        return SafetyGateResult(allowed=True), None, []
 
     kind = (evidence_kind or "").strip().lower()
     if kind in {"hms_critical", "hms"}:
@@ -1068,7 +1093,7 @@ def verify_pause_print(
             unique_digests,
         )
 
-    # Unspecified autonomous pause (no frames, no explicit kind, human_requested=False)
+    # Unspecified autonomous pause (no frames, no explicit kind)
     if _has_live_hms_critical(telemetry) or _has_live_thermal_anomaly(telemetry, watchdog_status):
         return SafetyGateResult(allowed=True), None, []
 
@@ -1077,12 +1102,31 @@ def verify_pause_print(
             allowed=False,
             reasons=[
                 "FAIL-CLOSED: Autonomous pause_print requires >= 2 distinct visual evidence "
-                "frames, a verified live critical HMS/thermal fault, or human_requested=True."
+                "frames or a verified live critical HMS/thermal fault (use app_pause_print "
+                "for manual UI pause)."
             ],
         ),
         "insufficient_visual_evidence",
         [],
     )
+
+
+def verify_app_pause_print(
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    reason: str = "",
+) -> SafetyGateResult:
+    """Fail-closed human-only gate for ``app_pause_print`` (UI / Touch ID manual pause)."""
+    _ = reason
+    reasons: list[str] = []
+    if not telemetry.online:
+        reasons.append("Printer is offline; cannot pause print.")
+    if telemetry.state not in {PrinterRunState.RUNNING, PrinterRunState.PREPARE}:
+        reasons.append(
+            f"Printer state is {telemetry.state.value}; "
+            "app_pause_print requires RUNNING or PREPARE."
+        )
+    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons)
 
 
 def verify_resume_print(
@@ -1243,6 +1287,7 @@ __all__ = [
     "stage_ams_dry",
     "stage_print_job",
     "validate_ams_drying",
+    "verify_app_pause_print",
     "verify_pause_print",
     "verify_print_execution",
     "verify_resume_print",

@@ -9,7 +9,7 @@ import ssl
 from collections.abc import Callable, Sequence
 from typing import Any, Final
 
-from harness.config import P2S_FTPS_PORT
+from harness.config import P2S_FTPS_PORT, get_ftps_upload_dir_override
 
 _EMMC_PROBE_CANDIDATES: Final[tuple[str, ...]] = ("/cache", "/model", "/")
 
@@ -128,10 +128,6 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
                 conn.sendall(buf)
                 if callback is not None:
                     callback(buf)
-            if isinstance(conn, ssl.SSLSocket):
-                # Bambu embedded FTPS often closes data channel without TLS close_notify
-                with contextlib.suppress(ssl.SSLError, TimeoutError, OSError):
-                    conn.unwrap()
         return self.voidresp()
 
     def retrlines(
@@ -153,9 +149,6 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
                 elif line.endswith("\n"):
                     line = line[:-1]
                 cb(line)
-            if isinstance(conn, ssl.SSLSocket):
-                with contextlib.suppress(ssl.SSLError, TimeoutError, OSError):
-                    conn.unwrap()
         return self.voidresp()
 
     def retrbinary(
@@ -169,30 +162,41 @@ class ImplicitFTP_TLS(ftplib.FTP_TLS):
         with self.transfercmd(cmd, rest) as conn:
             while data := conn.recv(blocksize):
                 callback(data)
-            if isinstance(conn, ssl.SSLSocket):
-                with contextlib.suppress(ssl.SSLError, TimeoutError, OSError):
-                    conn.unwrap()
         return self.voidresp()
 
 
 def probe_emmc_upload_dir(
     ftp: ftplib.FTP,
     candidates: Sequence[str] = _EMMC_PROBE_CANDIDATES,
+    *,
+    override_dir: str | None = None,
 ) -> tuple[str, str]:
     """Safely probe P2S internal eMMC directories (``/cache``, ``/model``, ``/``).
 
+    Honors explicit ``override_dir`` or ``HARNESS_FTPS_UPLOAD_DIR`` when set.
     Returns ``(remote_dir, project_file_uri_prefix)``.
     """
+    configured = override_dir if override_dir is not None else get_ftps_upload_dir_override()
+    if configured is not None and configured.strip():
+        raw_override = configured.strip()
+        if any(ch in raw_override for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Invalid FTPS upload dir override: {configured!r}")
+        stripped_ov = raw_override.strip("/")
+        norm_ov = "/" if not stripped_ov else f"/{stripped_ov}"
+        ftp.cwd(norm_ov)
+        uri_prefix = "ftp:///" if norm_ov == "/" else f"ftp://{norm_ov}/"
+        return norm_ov, uri_prefix
+
     for remote_dir in candidates:
         stripped = remote_dir.strip("/")
         norm_dir = "/" if not stripped else f"/{stripped}"
         try:
             ftp.cwd(norm_dir)
-            # Confirm directory listing succeeds without 550 error
+            # Confirm directory listing succeeds without 550 / transient errors
             ftp.nlst()
             uri_prefix = "ftp:///" if norm_dir == "/" else f"ftp://{norm_dir}/"
             return norm_dir, uri_prefix
-        except ftplib.error_perm:
+        except (ftplib.error_perm, ftplib.error_temp, OSError):
             continue
     return "/", "ftp:///"
 

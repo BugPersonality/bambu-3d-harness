@@ -65,6 +65,8 @@ export interface StudioContextValue {
   refreshState: (projectId?: string | null, iteration?: string | null) => Promise<void>;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
   clearToast: () => void;
+  unlockStandalone: () => Promise<boolean>;
+  lockStandalone: () => Promise<void>;
 
   // Loaded 3D & G-code assets
   model: LoadedModelData | null;
@@ -146,6 +148,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     appendLocalPin,
     refreshState,
     resolveAssetUrl,
+    unlockStandalone,
+    lockStandalone,
   } = bridgeState;
 
   const { viewport, dispatch, setDarkViewport, syncMaterialPreset } =
@@ -597,6 +601,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       refreshState,
       resolveAssetUrl,
       clearToast,
+      unlockStandalone,
+      lockStandalone,
       ...assets,
       viewAssets,
       activeViewAsset,
@@ -640,6 +646,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       refreshState,
       resolveAssetUrl,
       clearToast,
+      unlockStandalone,
+      lockStandalone,
       assets,
       viewAssets,
       activeViewAsset,

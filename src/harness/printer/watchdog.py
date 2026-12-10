@@ -33,7 +33,7 @@ from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
-from harness.config import PrintFiles, ProjectFiles
+from harness.config import PrintFiles, ProjectFiles, get_watchdog_advisory_only
 from harness.contracts import (
     AirQualityTimerState,
     EdgeCvVerdict,
@@ -45,6 +45,7 @@ from harness.contracts import (
     PrintMonitorStatus,
     PrintTelemetryLog,
     PrintTelemetrySample,
+    PrintWatchdogConfig,
     Severity,
     StagedPrintTicket,
     WatchdogEvent,
@@ -149,6 +150,8 @@ class PrintWatchdog:
         clock: Callable[[], float] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        advisory_only: bool | None = None,
+        config: PrintWatchdogConfig | None = None,
         verify_interval_s: float = DEFAULT_VERIFY_INTERVAL_S,
         verify_required_frames: int = DEFAULT_VERIFY_REQUIRED_FRAMES,
         cv_sample_interval_s: float = DEFAULT_CV_SAMPLE_INTERVAL_S,
@@ -172,6 +175,12 @@ class PrintWatchdog:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._now_fn: Callable[[], datetime] = now_fn or utc_now
         self._sleep_fn: Callable[[float], None] = sleep_fn or time.sleep
+        if advisory_only is not None:
+            self._advisory_only = bool(advisory_only)
+        elif config is not None:
+            self._advisory_only = bool(config.advisory_only)
+        else:
+            self._advisory_only = get_watchdog_advisory_only()
         self._verify_interval_s = max(0.0, float(verify_interval_s))
         self._verify_required_frames = int(verify_required_frames)
         self._cv_sample_interval_s = max(0.0, float(cv_sample_interval_s))
@@ -274,6 +283,10 @@ class PrintWatchdog:
     def active(self) -> bool:
         with self._lock:
             return self._active
+
+    @property
+    def advisory_only(self) -> bool:
+        return self._advisory_only
 
     @property
     def health(self) -> WatchdogHealth:
@@ -845,6 +858,17 @@ class PrintWatchdog:
             advisory_text=advisory,
         )
 
+    def _claim_advisory_once(self, key: str) -> bool:
+        """Return True if trigger should fire now (always True when active auto-pause enabled)."""
+        if not self._advisory_only:
+            return True
+        with self._lock:
+            if key in self._emitted_one_shots:
+                self._health = WatchdogHealth.YELLOW
+                return False
+            self._emitted_one_shots.add(key)
+            return True
+
     def _execute_auto_pause(
         self,
         telemetry: PrinterTelemetrySnapshot,
@@ -863,7 +887,7 @@ class PrintWatchdog:
         snapshot: WatchdogMilestoneSnapshot | None = None,
         recommended_action: Literal["inspect", "pause", "skip_object"] = "inspect",
     ) -> bool:
-        """Issue strictly reversible ``pause_print`` (never stop/resume/skip).
+        """Issue strictly reversible ``pause_print`` (or emit advisory alert in advisory-only mode).
 
         Never holds ``self._lock`` across blocking camera or MQTT pause I/O.
         """
@@ -877,7 +901,21 @@ class PrintWatchdog:
             )
 
         paused = False
-        if telemetry.state is PrinterRunState.RUNNING:
+        effective_title = title
+        effective_message = message
+        effective_action: Literal["inspect", "pause", "skip_object"] = recommended_action
+
+        if self._advisory_only:
+            if effective_title.startswith("Auto-paused "):
+                effective_title = f"Advisory alert ({effective_title[len('Auto-paused ') :]})"
+            else:
+                effective_title = f"Advisory alert: {effective_title}"
+            effective_message = (
+                f"{effective_message} Watchdog is in advisory-only mode (auto-pause disabled); "
+                "inspect and pause manually in 3D Studio if needed."
+            )
+            effective_action = "skip_object" if recommended_action == "skip_object" else "pause"
+        elif telemetry.state is PrinterRunState.RUNNING:
             try:
                 paused = bool(self._call_adapter_suppressed(self._adapter.pause_print))
             except Exception as exc:
@@ -901,14 +939,14 @@ class PrintWatchdog:
             self._add_event(
                 severity=Severity.CRITICAL,
                 category=category,
-                title=title,
-                message=message,
+                title=effective_title,
+                message=effective_message,
                 hms_codes=hms_codes,
                 print_error_code=print_error_code,
                 cv_raw_score=self._edge_cv_verdict.raw_score,
                 cv_ewma_score=self._edge_cv_verdict.ewma_score,
                 snapshot=snapshot,
-                recommended_action=recommended_action,
+                recommended_action=effective_action,
                 auto_paused=paused,
                 log_ledger_event="watchdog_auto_paused" if paused else "watchdog_alert",
             )
@@ -1130,6 +1168,9 @@ class PrintWatchdog:
                     self._last_verify_mono = None
                     self._nozzle_excursion_start = None
                     self._bed_excursion_start = None
+                    self._emitted_one_shots = {
+                        k for k in self._emitted_one_shots if not k.startswith("advisory:")
+                    }
                     self._health = (
                         WatchdogHealth.GREEN
                         if (telemetry.stage_code == 0 and telemetry.layer_num >= 1)
@@ -1235,7 +1276,7 @@ class PrintWatchdog:
                         )
                 return self.get_status(live_telemetry=telemetry)
 
-            # Immediate deterministic auto-pause triggers while RUNNING (I/O outside self._lock!)
+            # Immediate deterministic triggers while RUNNING (I/O outside self._lock!)
             if telemetry.state is PrinterRunState.RUNNING:
                 if critical_hms:
                     codes = [a.code for a in critical_hms]
@@ -1245,22 +1286,24 @@ class PrintWatchdog:
                     if is_thermal_hms:
                         with self._lock:
                             self._inferred_defects.add("thermal_anomaly")
-                    snap, _ = self._capture_snapshot(
-                        "HMS",
-                        telemetry,
-                        note=f"Critical HMS {codes[0]}",
-                        restore_light=False,
-                        run_cv=False,
-                    )
-                    self._execute_auto_pause(
-                        telemetry,
-                        category="thermal_anomaly" if is_thermal_hms else "watchdog_auto_pause",
-                        title=f"Auto-paused on critical HMS ({codes[0]})",
-                        message="; ".join(f"{a.code}: {a.message}" for a in critical_hms),
-                        hms_codes=codes,
-                        snapshot=snap,
-                    )
-                    return self.get_status(live_telemetry=telemetry)
+                    crit_key = f"advisory:critical_hms:{','.join(sorted(codes))}"
+                    if self._claim_advisory_once(crit_key):
+                        snap, _ = self._capture_snapshot(
+                            "HMS",
+                            telemetry,
+                            note=f"Critical HMS {codes[0]}",
+                            restore_light=False,
+                            run_cv=False,
+                        )
+                        self._execute_auto_pause(
+                            telemetry,
+                            category="thermal_anomaly" if is_thermal_hms else "watchdog_auto_pause",
+                            title=f"Auto-paused on critical HMS ({codes[0]})",
+                            message="; ".join(f"{a.code}: {a.message}" for a in critical_hms),
+                            hms_codes=codes,
+                            snapshot=snap,
+                        )
+                        return self.get_status(live_telemetry=telemetry)
 
                 if clumping_hms:
                     codes = [a.code for a in clumping_hms]
@@ -1271,45 +1314,48 @@ class PrintWatchdog:
                     )
                     with self._lock:
                         self._inferred_defects.add(cat)
-                    snap, _ = self._capture_snapshot(
-                        "HMS",
-                        telemetry,
-                        note=f"Clumping HMS {codes[0]}",
-                        restore_light=False,
-                        run_cv=False,
-                    )
-                    self._execute_auto_pause(
-                        telemetry,
-                        category=cat,
-                        title=f"Auto-paused on nozzle clumping/clog ({codes[0]})",
-                        message="; ".join(f"{a.code}: {a.message}" for a in clumping_hms),
-                        hms_codes=codes,
-                        snapshot=snap,
-                    )
-                    return self.get_status(live_telemetry=telemetry)
+                    clump_key = f"advisory:clumping_hms:{','.join(sorted(codes))}"
+                    if self._claim_advisory_once(clump_key):
+                        snap, _ = self._capture_snapshot(
+                            "HMS",
+                            telemetry,
+                            note=f"Clumping HMS {codes[0]}",
+                            restore_light=False,
+                            run_cv=False,
+                        )
+                        self._execute_auto_pause(
+                            telemetry,
+                            category=cat,
+                            title=f"Auto-paused on nozzle clumping/clog ({codes[0]})",
+                            message="; ".join(f"{a.code}: {a.message}" for a in clumping_hms),
+                            hms_codes=codes,
+                            snapshot=snap,
+                        )
+                        return self.get_status(live_telemetry=telemetry)
 
                 if non_cancel_error is not None:
                     _, err_msg = decode_print_error(non_cancel_error)
-                    snap, _ = self._capture_snapshot(
-                        "HMS",
-                        telemetry,
-                        note=f"Print error {non_cancel_error}",
-                        restore_light=False,
-                        run_cv=False,
-                    )
-                    self._execute_auto_pause(
-                        telemetry,
-                        category=(
-                            "nozzle_clumping"
-                            if non_cancel_error == "0300_4015"
-                            else "watchdog_auto_pause"
-                        ),
-                        title=f"Auto-paused on print error {non_cancel_error}",
-                        message=err_msg or f"Bambu print error {non_cancel_error}",
-                        print_error_code=non_cancel_error,
-                        snapshot=snap,
-                    )
-                    return self.get_status(live_telemetry=telemetry)
+                    if self._claim_advisory_once(f"advisory:print_error:{non_cancel_error}"):
+                        snap, _ = self._capture_snapshot(
+                            "HMS",
+                            telemetry,
+                            note=f"Print error {non_cancel_error}",
+                            restore_light=False,
+                            run_cv=False,
+                        )
+                        self._execute_auto_pause(
+                            telemetry,
+                            category=(
+                                "nozzle_clumping"
+                                if non_cancel_error == "0300_4015"
+                                else "watchdog_auto_pause"
+                            ),
+                            title=f"Auto-paused on print error {non_cancel_error}",
+                            message=err_msg or f"Bambu print error {non_cancel_error}",
+                            print_error_code=non_cancel_error,
+                            snapshot=snap,
+                        )
+                        return self.get_status(live_telemetry=telemetry)
 
                 # Instant hotend thermistor rail fault
                 if telemetry.nozzle_target_c >= NOZZLE_MIN_MONITORED_TARGET_C and (
@@ -1318,24 +1364,26 @@ class PrintWatchdog:
                 ):
                     with self._lock:
                         self._inferred_defects.add("thermal_anomaly")
-                    snap, _ = self._capture_snapshot(
-                        "THERMAL",
-                        telemetry,
-                        note="Nozzle thermistor rail fault",
-                        restore_light=False,
-                        run_cv=False,
-                    )
-                    self._execute_auto_pause(
-                        telemetry,
-                        category="thermal_anomaly",
-                        title="Auto-paused on nozzle sensor rail fault",
-                        message=(
-                            f"Nozzle temperature {telemetry.nozzle_temp_c:.1f} °C out of safe "
-                            f"sensor range [{NOZZLE_RAIL_MIN_C:.0f}, {NOZZLE_RAIL_MAX_C:.0f}] °C."
-                        ),
-                        snapshot=snap,
-                    )
-                    return self.get_status(live_telemetry=telemetry)
+                    if self._claim_advisory_once("advisory:thermal_rail"):
+                        snap, _ = self._capture_snapshot(
+                            "THERMAL",
+                            telemetry,
+                            note="Nozzle thermistor rail fault",
+                            restore_light=False,
+                            run_cv=False,
+                        )
+                        self._execute_auto_pause(
+                            telemetry,
+                            category="thermal_anomaly",
+                            title="Auto-paused on nozzle sensor rail fault",
+                            message=(
+                                f"Nozzle temperature {telemetry.nozzle_temp_c:.1f} °C out of safe "
+                                f"sensor range "
+                                f"[{NOZZLE_RAIL_MIN_C:.0f}, {NOZZLE_RAIL_MAX_C:.0f}] °C."
+                            ),
+                            snapshot=snap,
+                        )
+                        return self.get_status(live_telemetry=telemetry)
 
             # Stage gating: strictly require stage_code == 0 and layer_num >= 1
             is_active_extrusion = (
@@ -1415,7 +1463,9 @@ class PrintWatchdog:
                     else:
                         self._bed_excursion_start = None
 
-            if thermal_pause_kind == "nozzle":
+            if thermal_pause_kind == "nozzle" and self._claim_advisory_once(
+                "advisory:thermal_nozzle"
+            ):
                 snap, _ = self._capture_snapshot(
                     "THERMAL",
                     telemetry,
@@ -1437,7 +1487,7 @@ class PrintWatchdog:
                 )
                 return self.get_status(live_telemetry=telemetry)
 
-            if thermal_pause_kind == "bed":
+            if thermal_pause_kind == "bed" and self._claim_advisory_once("advisory:thermal_bed"):
                 snap, _ = self._capture_snapshot(
                     "THERMAL",
                     telemetry,
@@ -1529,7 +1579,15 @@ class PrintWatchdog:
                 with self._lock:
                     cv_suspect = self._is_cv_suspect()
 
-            if has_spaghetti_hms or cv_suspect:
+            spag_adv_key = (
+                f"advisory:spaghetti:{','.join(sorted(a.code for a in spaghetti_hms)) or 'cv'}"
+            )
+            with self._lock:
+                spag_already_advised = self._advisory_only and (
+                    spag_adv_key in self._emitted_one_shots
+                )
+
+            if (has_spaghetti_hms or cv_suspect) and not spag_already_advised:
                 verifying_reason = (
                     f"spaghetti HMS {spaghetti_hms[0].code}"
                     if has_spaghetti_hms
@@ -1696,19 +1754,23 @@ class PrintWatchdog:
                 verifying_reason = self._verifying_reason
 
         if should_auto_pause:
-            self._execute_auto_pause(
-                telemetry,
-                category="spaghetti",
-                title=f"Auto-paused after {frame_count} confirming defect frames",
-                message=(
-                    f"Defect persisted across {frame_count} distinct frames "
-                    f"({verifying_reason}). Inspect the build plate in 3D Studio to "
-                    "skip object, resume, or stop."
-                ),
-                hms_codes=[a.code for a in spaghetti_hms],
-                snapshot=snap,
-                recommended_action="skip_object" if multi_obj else "inspect",
+            spag_adv_key = (
+                f"advisory:spaghetti:{','.join(sorted(a.code for a in spaghetti_hms)) or 'cv'}"
             )
+            if self._claim_advisory_once(spag_adv_key):
+                self._execute_auto_pause(
+                    telemetry,
+                    category="spaghetti",
+                    title=f"Auto-paused after {frame_count} confirming defect frames",
+                    message=(
+                        f"Defect persisted across {frame_count} distinct frames "
+                        f"({verifying_reason}). Inspect the build plate in 3D Studio to "
+                        "skip object, resume, or stop."
+                    ),
+                    hms_codes=[a.code for a in spaghetti_hms],
+                    snapshot=snap,
+                    recommended_action="skip_object" if multi_obj else "inspect",
+                )
 
     def acknowledge_alert(self, event_id: str, *, dismiss: bool = True) -> bool:
         """Mark a watchdog event acknowledged and clear YELLOW/VERIFYING if no alerts remain."""
@@ -1748,6 +1810,9 @@ class PrintWatchdog:
             self._last_verify_mono = None
             self._nozzle_excursion_start = None
             self._bed_excursion_start = None
+            self._emitted_one_shots = {
+                k for k in self._emitted_one_shots if not k.startswith("advisory:")
+            }
             self._health = WatchdogHealth.GREEN
             self._add_event(
                 severity=Severity.INFO,
@@ -1921,6 +1986,7 @@ class PrintWatchdog:
 
             return PrintMonitorStatus(
                 active=self._active,
+                advisory_only=self._advisory_only,
                 project_id=self._project_id,
                 print_id=self._print_id,
                 iteration=self._ticket.iteration,
@@ -2040,6 +2106,7 @@ def load_persisted_print_monitor_status(
 
     return PrintMonitorStatus(
         active=False,
+        advisory_only=get_watchdog_advisory_only(),
         project_id=pid,
         print_id=resolved_print_id,
         iteration=(

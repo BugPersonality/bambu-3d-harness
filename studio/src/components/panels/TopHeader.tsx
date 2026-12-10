@@ -3,8 +3,10 @@ import {
   Box,
   CheckCircle2,
   Circle,
+  Lock,
   Moon,
   RefreshCw,
+  ShieldCheck,
   Sun,
   Wifi,
   WifiOff,
@@ -63,6 +65,7 @@ const DEFAULT_AMS_DOTS = [
 
 export function TopHeader() {
   const {
+    capabilities,
     payload,
     queryConfig,
     loadingState,
@@ -70,6 +73,8 @@ export function TopHeader() {
     viewport,
     dispatch,
     refreshState,
+    unlockStandalone,
+    lockStandalone,
   } = useStudio();
 
   const selectedProjectId = payload?.active_project_id ?? queryConfig.project;
@@ -171,6 +176,36 @@ export function TopHeader() {
         </div>
 
         <div className="flex items-center gap-2 text-xs">
+          {/* Standalone Touch ID Session Lock/Unlock Pill (Codex / external browser) */}
+          {capabilities.standalone && capabilities.standaloneAuthAvailable && (
+            <button
+              type="button"
+              data-testid="standalone-auth-pill"
+              onClick={() =>
+                void (capabilities.standaloneUnlocked ? lockStandalone() : unlockStandalone())
+              }
+              title={
+                capabilities.standaloneUnlocked
+                  ? "Standalone controls unlocked via Touch ID (click to lock)"
+                  : "Unlock standalone 3D Studio actions with macOS Touch ID / password"
+              }
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-mono cursor-pointer transition ${
+                capabilities.standaloneUnlocked
+                  ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-200 hover:bg-emerald-500/25"
+                  : "bg-amber-500/15 border-amber-500/60 text-amber-200 hover:bg-amber-500/25"
+              }`}
+            >
+              {capabilities.standaloneUnlocked ? (
+                <ShieldCheck className="w-3 h-3 text-emerald-400" />
+              ) : (
+                <Lock className="w-3 h-3 text-amber-300" />
+              )}
+              <span>
+                {capabilities.standaloneUnlocked ? "Unlocked (Touch ID)" : "Unlock (Touch ID)"}
+              </span>
+            </button>
+          )}
+
           {/* Compact Watchdog Status Pill -> opens Monitor Tab */}
           {watchdogPill.visible && (
             <button

@@ -87,4 +87,7 @@ export interface HostCapabilitiesSummary {
   canMessage: boolean;
   canUpdateModelContext: boolean;
   canOpenLinks: boolean;
+  transportMode?: "mcp-iframe" | "standalone-http" | "disconnected";
+  standaloneAuthAvailable?: boolean;
+  standaloneUnlocked?: boolean;
 }

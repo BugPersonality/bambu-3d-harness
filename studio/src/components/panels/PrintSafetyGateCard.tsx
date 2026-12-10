@@ -9,7 +9,11 @@ import {
 } from "lucide-react";
 import type { PrintChecklistAck, StudioStatePayload } from "../../types/studio";
 import { formatDuration } from "../../lib/coords";
-import { evaluatePrintNozzleStatus, resolveFlushWarnRatio } from "../../lib/amsInterlock";
+import {
+  evaluatePrintNozzleStatus,
+  evaluatePrintPlateStatus,
+  resolveFlushWarnRatio,
+} from "../../lib/amsInterlock";
 
 export interface PrintSafetyGateCardProps {
   payload: StudioStatePayload | null;
@@ -90,6 +94,8 @@ export function PrintSafetyGateCard({
   const flushWarning = flushRatio > flushWarnRatio || Boolean(qaSlice?.flush_warning);
   const nozzleStatus = evaluatePrintNozzleStatus(telemetry, stagedPrint, calibration);
   const nozzleBlocked = Boolean(stagedPrint && nozzleStatus.blockedReason);
+  const plateStatus = evaluatePrintPlateStatus(telemetry, stagedPrint, calibration);
+  const plateBlocked = Boolean(stagedPrint && plateStatus.blockedReason);
   const filamentUsage = stagedPrint?.filament_usage?.length
     ? stagedPrint.filament_usage
     : (qaSlice?.filament_usage ?? []);
@@ -168,6 +174,52 @@ export function PrintSafetyGateCard({
               {nozzleStatus.unknown ? "Unknown Installed Nozzle" : "Nozzle Diameter Mismatch"}
             </div>
             <p className="text-red-200/90 mt-0.5">{nozzleStatus.blockedReason}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Installed Build Plate Telemetry Readout & Warning/Mismatch Banner */}
+      {telemetry && (
+        <div className="flex items-center justify-between rounded-md bg-slate-950/70 border border-slate-800 px-2 py-1 text-[11px] font-mono">
+          <span className="text-slate-400">Build Plate</span>
+          <span
+            data-testid="telemetry-plate-label"
+            className={
+              plateStatus.blockedReason
+                ? "text-red-300 font-semibold"
+                : plateStatus.warningReason
+                  ? "text-amber-300 font-semibold"
+                  : "text-emerald-300"
+            }
+          >
+            {plateStatus.reportedLabel}
+            <span className="text-slate-500"> (exp. {plateStatus.expectedLabel})</span>
+          </span>
+        </div>
+      )}
+
+      {plateStatus.blockedReason && (
+        <div
+          data-testid="plate-mismatch-banner"
+          className="rounded-lg bg-red-950/55 border border-red-500/60 p-2.5 flex items-start gap-2 text-[11px] text-red-200"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-red-400 mt-0.5" />
+          <div>
+            <div className="font-semibold text-red-300">Build Plate Mismatch</div>
+            <p className="text-red-200/90 mt-0.5">{plateStatus.blockedReason}</p>
+          </div>
+        </div>
+      )}
+
+      {plateStatus.warningReason && !plateStatus.blockedReason && (
+        <div
+          data-testid="plate-warning-banner"
+          className="rounded-lg bg-amber-950/55 border border-amber-500/60 p-2.5 flex items-start gap-2 text-[11px] text-amber-200"
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400 mt-0.5" />
+          <div>
+            <div className="font-semibold text-amber-300">Build Plate Unreported in IDLE</div>
+            <p className="text-amber-200/90 mt-0.5">{plateStatus.warningReason}</p>
           </div>
         </div>
       )}
@@ -301,7 +353,9 @@ export function PrintSafetyGateCard({
             <span className="text-[11px] text-slate-200 leading-snug">
               {item.key === "nozzle_and_preview_verified"
                 ? `${nozzleStatus.expectedMm.toFixed(1)} mm hardened steel nozzle & layer preview verified`
-                : item.label}
+                : item.key === "plate_clean_and_correct"
+                  ? `Installed plate matches sliced profile (${plateStatus.expectedLabel})`
+                  : item.label}
             </span>
           </label>
         ))}
@@ -329,6 +383,7 @@ export function PrintSafetyGateCard({
             !stagedPrint ||
             stagedPrint.status !== "staged" ||
             nozzleBlocked ||
+            plateBlocked ||
             !allChecklistChecked ||
             busyAction === "start_print"
           }
@@ -347,9 +402,11 @@ export function PrintSafetyGateCard({
                     ? nozzleStatus.unknown
                       ? "Unknown Nozzle — Verify Hardware"
                       : "Nozzle Mismatch — Blocked"
-                    : !allChecklistChecked
-                      ? "Complete 4/4 Checks to Start"
-                      : "Confirm & Start Print"}
+                    : plateBlocked
+                      ? "Build Plate Mismatch — Blocked"
+                      : !allChecklistChecked
+                        ? "Complete 4/4 Checks to Start"
+                        : "Confirm & Start Print"}
           </span>
         </button>
       </div>

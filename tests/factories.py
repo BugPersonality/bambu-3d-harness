@@ -6,23 +6,33 @@ import contextlib
 import http.client
 import io
 import json
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import zipfile
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import anyio
 import numpy as np
+from mcp import types
 from mcp.client.session import ClientSession
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.shared.memory import create_client_server_memory_streams
+from mcp.shared.session import ProgressFnT
 from PIL import Image
 
 from harness.cad_lib.coupons import build_p2s_calibration_coupon
 from harness.cad_lib.export import export_iteration_artifacts
-from harness.config import IterationFiles, resolve_repo_root
+from harness.config import (
+    MCP_APP_MIME_TYPE,
+    MCP_STUDIO_RESOURCE_URI,
+    IterationFiles,
+    resolve_repo_root,
+)
 from harness.contracts import (
     FilamentUsage,
     GeometryQAReport,
@@ -33,7 +43,13 @@ from harness.contracts import (
     PrinterTelemetrySnapshot,
     SlicerQAReport,
 )
-from harness.mcp.runtime import HarnessFastMCP
+from harness.mcp.runtime import (
+    APP_ONLY_TOOL_NAME_SET,
+    MCP_UI_EXTENSION_ID,
+    UI_TOKEN_ARG_KEY,
+    UI_TOKEN_META_NAME,
+    HarnessFastMCP,
+)
 from harness.printer import default_p2s_ams_trays
 from harness.project import create_project, next_iteration, sha256_file
 from harness.render.render_pack import generate_render_pack
@@ -471,8 +487,151 @@ def build_desk_clip_gcode_3mf(out_path: Path, *, layer_count: int = 44) -> Path:
     return out_path
 
 
+_UI_TOKEN_META_RE = re.compile(
+    rf'<meta\s+name="{re.escape(UI_TOKEN_META_NAME)}"\s+content="([^"]+)"\s*/?>',
+    re.IGNORECASE,
+)
+
+
+def extract_ui_session_token_from_html(html_text: str) -> str | None:
+    """Parse ``<meta name="harness-ui-token" content="...">`` from Studio HTML."""
+    m = _UI_TOKEN_META_RE.search(html_text)
+    return m.group(1) if m is not None else None
+
+
+class HarnessTestClientSession(ClientSession):
+    """In-memory MCP ``ClientSession`` supporting UI-capable and non-UI capability handshakes."""
+
+    def __init__(
+        self,
+        read_stream: Any,
+        write_stream: Any,
+        *,
+        ui_capable: bool = True,
+        auto_ui_token: bool = True,
+        use_meta_token: bool = False,
+        ui_extension_in_experimental: bool = False,
+    ) -> None:
+        super().__init__(read_stream=read_stream, write_stream=write_stream)
+        self._ui_capable = ui_capable
+        self._auto_ui_token = auto_ui_token
+        self._use_meta_token = use_meta_token
+        self._ui_extension_in_experimental = ui_extension_in_experimental
+        self._cached_ui_token: str | None = None
+
+    async def initialize(self) -> types.InitializeResult:
+        if not self._ui_capable:
+            return await super().initialize()
+
+        if self._ui_extension_in_experimental:
+            caps = types.ClientCapabilities(
+                experimental={MCP_UI_EXTENSION_ID: {"mimeTypes": [MCP_APP_MIME_TYPE]}}
+            )
+        else:
+            caps = types.ClientCapabilities.model_validate(
+                {"extensions": {MCP_UI_EXTENSION_ID: {"mimeTypes": [MCP_APP_MIME_TYPE]}}}
+            )
+
+        result = await self.send_request(
+            types.ClientRequest(
+                types.InitializeRequest(
+                    params=types.InitializeRequestParams(
+                        protocolVersion=types.LATEST_PROTOCOL_VERSION,
+                        capabilities=caps,
+                        clientInfo=types.Implementation(
+                            name="antigravity-studio-test",
+                            version="0.1.0",
+                        ),
+                    ),
+                )
+            ),
+            types.InitializeResult,
+        )
+        self._server_capabilities = result.capabilities
+        await self.send_notification(types.ClientNotification(types.InitializedNotification()))
+        return result
+
+    async def fetch_ui_session_token(self) -> str | None:
+        """Read ``ui://3d-harness/studio.html`` and extract the per-session UI token."""
+        res = await self.read_resource(types.AnyUrl(MCP_STUDIO_RESOURCE_URI))
+        dumped = res.model_dump(mode="json", by_alias=True, exclude_none=True)
+        html_text = str(dumped["contents"][0].get("text", ""))
+        token = extract_ui_session_token_from_html(html_text)
+        if token is not None:
+            self._cached_ui_token = token
+        return token
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        read_timeout_seconds: timedelta | None = None,
+        progress_callback: ProgressFnT | None = None,
+        *,
+        meta: dict[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        out_args = dict(arguments) if arguments is not None else {}
+        out_meta = dict(meta) if meta is not None else None
+
+        if self._ui_capable and self._auto_ui_token and name in APP_ONLY_TOOL_NAME_SET:
+            has_explicit_tok = UI_TOKEN_ARG_KEY in out_args or (
+                out_meta is not None
+                and any(
+                    k in out_meta
+                    for k in ("harness_ui_token", UI_TOKEN_ARG_KEY, "ui_session_token")
+                )
+            )
+            if not has_explicit_tok:
+                if self._cached_ui_token is None:
+                    await self.fetch_ui_session_token()
+                if self._cached_ui_token is not None:
+                    if self._use_meta_token:
+                        out_meta = {**(out_meta or {}), "harness_ui_token": self._cached_ui_token}
+                    else:
+                        out_args[UI_TOKEN_ARG_KEY] = self._cached_ui_token
+
+        return await super().call_tool(
+            name,
+            out_args,
+            read_timeout_seconds=read_timeout_seconds,
+            progress_callback=progress_callback,
+            meta=out_meta,
+        )
+
+
 @contextlib.asynccontextmanager
-async def mcp_session(server: HarnessFastMCP) -> AsyncIterator[ClientSession]:
+async def mcp_session(
+    server: HarnessFastMCP,
+    *,
+    ui_capable: bool = True,
+    auto_ui_token: bool = True,
+    use_meta_token: bool = False,
+    ui_extension_in_experimental: bool = False,
+) -> AsyncIterator[HarnessTestClientSession]:
     """Open an in-memory MCP client session bound to public ``server.mcp_server``."""
-    async with create_connected_server_and_client_session(server.mcp_server) as session:
-        yield session
+    lowlevel = server.mcp_server
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        client_read, client_write = client_streams
+        server_read, server_write = server_streams
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(
+                lambda: lowlevel.run(
+                    server_read,
+                    server_write,
+                    lowlevel.create_initialization_options(),
+                    raise_exceptions=False,
+                )
+            )
+            try:
+                async with HarnessTestClientSession(
+                    read_stream=client_read,
+                    write_stream=client_write,
+                    ui_capable=ui_capable,
+                    auto_ui_token=auto_ui_token,
+                    use_meta_token=use_meta_token,
+                    ui_extension_in_experimental=ui_extension_in_experimental,
+                ) as session:
+                    await session.initialize()
+                    yield session
+            finally:
+                tg.cancel_scope.cancel()

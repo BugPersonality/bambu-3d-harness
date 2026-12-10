@@ -91,6 +91,7 @@ export interface AmsTrayInfo {
   drying_temp_c: number | null;
   drying_time_h: number | null;
   tag_uid: string | null;
+  tray_uuid: string | null;
 }
 
 export interface BRepFaceMeta {
@@ -468,6 +469,7 @@ export interface PrintChecklistAck {
 
 export interface PrintMonitorStatus {
   active: boolean;
+  advisory_only: boolean;
   project_id: string | null;
   print_id: string | null;
   iteration: string | null;
@@ -542,6 +544,16 @@ export interface PrintTelemetrySample {
   cv_ewma_score: number | null;
 }
 
+export interface PrintWatchdogConfig {
+  advisory_only: boolean;
+  verify_interval_s: number;
+  verify_required_frames: number;
+  cv_sample_interval_s: number;
+  nozzle_sustained_s: number;
+  bed_sustained_s: number;
+  led_warmup_s: number;
+}
+
 export interface PrinterTelemetrySnapshot {
   captured_at: string;
   mode: PrinterConnectionMode;
@@ -566,7 +578,9 @@ export interface PrinterTelemetrySnapshot {
   ams_humidity_level: number | null;
   ams_temp_c: number | null;
   ams_dry_time_remaining_min: number;
+  primary_ams_id: number | null;
   ams_trays: AmsTrayInfo[];
+  vt_tray: AmsTrayInfo | null;
   hms_alerts: HmsAlert[];
   has_external_24v_adapter: boolean;
   bed_snapshot_path: string | null;
@@ -660,6 +674,7 @@ export interface SlicerQAReport {
   total_flush_g: number;
   flush_ratio: number;
   flush_warning: boolean;
+  filament_slots: number[];
   filament_usage: FilamentUsage[];
   toolchanges: string[];
   toolchange_count: number;
@@ -725,6 +740,7 @@ export interface StagedPrintTicket {
   model_sha256: string;
   material_ids: string[];
   required_ams_slots: number[];
+  filament_slots: number[];
   expected_nozzle_mm: number;
   expected_plate_type: string;
   estimated_time_s: number;

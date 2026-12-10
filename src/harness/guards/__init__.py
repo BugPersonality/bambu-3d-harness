@@ -27,6 +27,7 @@ from harness.guards.print_guard import (
     stage_ams_dry,
     stage_print_job,
     validate_ams_drying,
+    verify_app_pause_print,
     verify_print_execution,
 )
 from harness.guards.review_guard import (
@@ -60,6 +61,7 @@ __all__ = [
     "stage_ams_dry",
     "stage_print_job",
     "validate_ams_drying",
+    "verify_app_pause_print",
     "verify_print_execution",
     "verify_review_evidence",
 ]

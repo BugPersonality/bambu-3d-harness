@@ -1,39 +1,60 @@
-"""Read-only loopback (127.0.0.1) HTTP asset server for 3D Studio and Render Pack.
+"""Loopback (127.0.0.1) HTTP asset & Touch-ID-gated standalone UI server for 3D Studio.
 
 Streams binary CAD/mesh/G-code/PNG artifacts inside ``projects/`` to the isolated
 Antigravity MCP App iframe and headless Playwright renderer without embedding
-megabytes of binary data into MCP tool payloads or the conversation trajectory.
+megabytes of binary data into MCP tool payloads or the conversation trajectory,
+and provides a hardened same-origin ``StandaloneHttpTransport`` for standalone
+Codex App / Codex CLI browser sessions gated by macOS ``LocalAuthentication``.
 
 Security invariants:
 - Binds STRICTLY to ``127.0.0.1`` (refuses any other interface).
-- Read-only: allows ONLY ``GET``, ``HEAD``, and ``OPTIONS`` (``405`` otherwise).
+- Non-UI routes are strictly read-only (``GET``/``HEAD``/``OPTIONS``; ``405`` otherwise).
 - Airtight path-traversal, percent-encoding, hidden-file, extension-allowlist,
   and symlink-containment validation shared with MCP ``app_get_artifact_b64``.
 - Origin-validated CORS for opaque (``null``) MCP App iframes and local loopback
-  origins only; never emits ``Access-Control-Allow-Credentials`` or PNA headers.
+  origins on read routes only; never emits ``Access-Control-Allow-Credentials`` or PNA headers.
+- All ``POST /api/ui-*`` standalone routes enforce strict loopback ``Host:<port>``,
+  exact ``Origin == http://(127.0.0.1|localhost):<port>``, ``Sec-Fetch-Site: same-origin``,
+  ``X-Harness-UI-Intent: 1``, ``HttpOnly; SameSite=Strict`` 15-minute session cookies,
+  and fresh per-action macOS ``LocalAuthentication`` Touch ID / password verification
+  on every physical printer actuation.
+- ``GET /studio`` and ``GET /api/studio-state`` NEVER expose UI tokens or cookie secrets.
 """
 
 from __future__ import annotations
 
+import hmac
+import http.cookies
 import importlib
 import json
 import os
 import re
+import secrets
 import stat
 import threading
+import time
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from harness.config import (
+    PRINT_ID_RE,
     STUDIO_HTML_HARD_CAP_BYTES,
     STUDIO_LOOPBACK_HOST,
+    PrintFiles,
+    ProjectFiles,
     get_projects_dir,
     get_studio_html_path,
     resolve_repo_root,
+)
+from harness.printer.local_auth import (
+    LocalAuthContext,
+    LocalAuthResult,
+    LocalAuthVerifier,
+    default_local_auth_verifier,
 )
 
 if TYPE_CHECKING:
@@ -97,6 +118,41 @@ _RAW_FORBIDDEN_TOKENS: Final[tuple[str, ...]] = (
 )
 _STREAM_CHUNK_BYTES: Final[int] = 65536
 _MAX_STUDIO_HTML_BYTES: Final[int] = STUDIO_HTML_HARD_CAP_BYTES
+_MAX_UI_ACTION_BODY_BYTES: Final[int] = 9 * 1024 * 1024  # 9 MiB (allows 6 MiB base64 PNG pin)
+_MAX_ACTIVE_UI_SESSIONS: Final[int] = 32
+
+STANDALONE_SESSION_COOKIE_NAME: Final[str] = "harness_ui_session"
+STANDALONE_SESSION_COOKIE_PATH: Final[str] = "/api/"
+STANDALONE_SESSION_TTL_S: Final[float] = 900.0  # 15 minutes
+STANDALONE_UI_INTENT_HEADER: Final[str] = "X-Harness-UI-Intent"
+STANDALONE_ALLOWED_UI_ACTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "app_get_studio_state",
+        "app_get_artifact_b64",
+        "app_save_feedback_pin",
+        "app_open_in_bambu_studio",
+        "app_start_print",
+        "app_start_ams_drying",
+        "app_capture_bed_snapshot",
+        "app_select_concept",
+        "app_pause_print",
+        "app_resume_print",
+        "app_stop_print",
+        "app_skip_objects",
+        "app_set_chamber_light",
+        "app_acknowledge_watchdog_alert",
+    }
+)
+STANDALONE_PHYSICAL_ACTUATION_ACTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "app_start_print",
+        "app_start_ams_drying",
+        "app_pause_print",
+        "app_resume_print",
+        "app_stop_print",
+        "app_skip_objects",
+    }
+)
 
 
 class AssetSecurityError(PermissionError):
@@ -233,6 +289,34 @@ def resolve_safe_project_artifact(
 
 
 StudioStateProvider = Callable[[str | None, str | None, str], dict[str, Any]]
+StandaloneActionDispatcher = Callable[[str, dict[str, Any]], Any]
+
+
+def _serialize_tool_dispatch_result(raw: Any) -> dict[str, Any]:
+    """Normalize an MCP ``CallToolResult`` or dict into JSON for ``StandaloneHttpTransport``."""
+    if isinstance(raw, Mapping):
+        is_err = bool(raw.get("isError", not raw.get("ok", True)))
+        return {
+            "ok": not is_err,
+            "isError": is_err,
+            "content": raw.get("content", []),
+            "structuredContent": raw.get("structuredContent"),
+        }
+
+    is_err = bool(getattr(raw, "isError", False))
+    content_blocks: list[dict[str, Any]] = []
+    for block in getattr(raw, "content", []) or []:
+        if hasattr(block, "model_dump"):
+            content_blocks.append(block.model_dump(mode="json", exclude_none=True))
+        elif isinstance(block, Mapping):
+            content_blocks.append(dict(block))
+    structured = getattr(raw, "structuredContent", None)
+    return {
+        "ok": not is_err,
+        "isError": is_err,
+        "content": content_blocks,
+        "structuredContent": structured,
+    }
 
 
 class _AssetHTTPServer(ThreadingHTTPServer):
@@ -269,6 +353,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         content_type: str | None = None,
         content_length: int | None = None,
         is_options: bool = False,
+        allow_cors: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -277,13 +362,14 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.send_header("Connection", "close")
 
-        cors_origin = resolve_cors_origin(self.headers.get("Origin"))
-        if cors_origin is not None:
-            self.send_header("Access-Control-Allow-Origin", cors_origin)
-        if is_options:
-            self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
-            self.send_header("Access-Control-Max-Age", "600")
+        if allow_cors:
+            cors_origin = resolve_cors_origin(self.headers.get("Origin"))
+            if cors_origin is not None:
+                self.send_header("Access-Control-Allow-Origin", cors_origin)
+            if is_options:
+                self.send_header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+                self.send_header("Access-Control-Max-Age", "600")
         if content_type is not None:
             self.send_header("Content-Type", content_type)
         if content_length is not None:
@@ -298,6 +384,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         payload: dict[str, Any],
         *,
         head_only: bool = False,
+        allow_cors: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -305,6 +392,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         self._send_common_headers(
             content_type="application/json; charset=utf-8",
             content_length=len(body),
+            allow_cors=allow_cors,
             extra_headers=extra_headers,
         )
         self.end_headers()
@@ -321,11 +409,13 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         *,
         detail: str | None = None,
         head_only: bool = False,
+        allow_cors: bool = True,
     ) -> None:
-        payload: dict[str, Any] = {"error": error}
+        payload: dict[str, Any] = {"ok": False, "error": error}
         if detail is not None:
             payload["detail"] = detail
-        self._send_json(status, payload, head_only=head_only)
+            payload["message"] = detail
+        self._send_json(status, payload, head_only=head_only, allow_cors=allow_cors)
 
     def _send_method_not_allowed(self) -> None:
         self._send_json(
@@ -343,12 +433,129 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
             return False
         return bool(_LOOPBACK_HOST_RE.fullmatch(hosts[0].strip()))
 
+    def _is_exact_bound_loopback_host(self) -> bool:
+        """Require single-valued ``Host`` matching ``127.0.0.1:<port>`` or ``localhost:<port>``."""
+        hosts = self.headers.get_all("Host")
+        if hosts is None or len(hosts) != 1:
+            return False
+        port = self.server.owner.port
+        return hosts[0].strip().lower() in {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def _validate_standalone_post_headers(self) -> tuple[bool, str, str]:
+        """Fail-closed CSRF, Fetch Metadata, Origin, Host, and UI-intent checks."""
+        if not self._is_exact_bound_loopback_host():
+            return False, "forbidden_host", "Non-loopback or mismatched Host header rejected"
+
+        port = self.server.owner.port
+        allowed_origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        origins = self.headers.get_all("Origin")
+        if origins is None or len(origins) != 1:
+            return False, "forbidden_origin", "Exact same-origin loopback Origin header is required"
+        origin_clean = origins[0].strip()
+        if (
+            "\r" in origin_clean
+            or "\n" in origin_clean
+            or origin_clean.lower() not in allowed_origins
+        ):
+            return (
+                False,
+                "forbidden_origin",
+                "Origin header does not match loopback 3D Studio origin",
+            )
+
+        fetch_sites = self.headers.get_all("Sec-Fetch-Site")
+        if (
+            fetch_sites is None
+            or len(fetch_sites) != 1
+            or fetch_sites[0].strip().lower() != "same-origin"
+        ):
+            return (
+                False,
+                "forbidden_fetch_site",
+                "Sec-Fetch-Site: same-origin header is required",
+            )
+
+        intents = self.headers.get_all(STANDALONE_UI_INTENT_HEADER)
+        if intents is None or len(intents) != 1 or intents[0].strip() != "1":
+            return (
+                False,
+                "missing_ui_intent",
+                f"{STANDALONE_UI_INTENT_HEADER}: 1 header is required",
+            )
+
+        return True, "", ""
+
+    def _extract_session_cookie(self) -> str | None:
+        """Extract ``harness_ui_session`` cookie value safely from ``Cookie`` header(s)."""
+        cookie_headers = self.headers.get_all("Cookie")
+        if not cookie_headers:
+            return None
+        for raw_hdr in cookie_headers:
+            jar: http.cookies.SimpleCookie = http.cookies.SimpleCookie()
+            try:
+                jar.load(raw_hdr)
+            except http.cookies.CookieError:
+                continue
+            morsel = jar.get(STANDALONE_SESSION_COOKIE_NAME)
+            if morsel is not None and morsel.value:
+                return morsel.value
+        return None
+
+    def _read_json_object_body(self) -> tuple[dict[str, Any] | None, tuple[int, str, str] | None]:
+        """Read and validate a bounded JSON object body for ``POST /api/ui-*``."""
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return {}, None
+        try:
+            content_length = int(raw_len.strip())
+        except ValueError:
+            return None, (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_content_length",
+                "Invalid Content-Length",
+            )
+        if content_length < 0:
+            return None, (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_content_length",
+                "Negative Content-Length",
+            )
+        if content_length > _MAX_UI_ACTION_BODY_BYTES:
+            return None, (
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                "payload_too_large",
+                f"Request body exceeds {_MAX_UI_ACTION_BODY_BYTES} bytes",
+            )
+        if content_length == 0:
+            return {}, None
+        raw_bytes = self.rfile.read(content_length)
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            return None, (HTTPStatus.BAD_REQUEST, "invalid_json", f"Invalid JSON body: {exc}")
+        if not isinstance(parsed, dict):
+            return None, (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_json",
+                "Request body must be a JSON object",
+            )
+        return parsed, None
+
     def do_OPTIONS(self) -> None:
         if not self._is_valid_loopback_host():
             self._send_error_json(
                 HTTPStatus.FORBIDDEN,
                 "forbidden_host",
                 detail="Non-loopback Host header rejected",
+            )
+            return
+        raw_path, _, _ = self.path.partition("?")
+        if raw_path.startswith("/api/ui-"):
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden_cors_preflight",
+                detail="Cross-origin preflight is forbidden on standalone UI endpoints",
+                allow_cors=False,
             )
             return
         cors_origin = resolve_cors_origin(self.headers.get("Origin"))
@@ -364,7 +571,278 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
         self._handle_read(head_only=False)
 
     def do_POST(self) -> None:
+        raw_path, _, _ = self.path.partition("?")
+        try:
+            _reject_raw_wire_path(raw_path)
+        except AssetSecurityError as exc:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden_path",
+                detail=str(exc),
+                allow_cors=False,
+            )
+            return
+        decoded_path = urllib.parse.unquote(raw_path)
+        if (
+            _has_control_chars(decoded_path)
+            or "\\" in decoded_path
+            or ".." in decoded_path
+            or "\x00" in decoded_path
+        ):
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden_path",
+                detail="Invalid decoded path",
+                allow_cors=False,
+            )
+            return
+
+        if decoded_path == "/api/ui-auth/unlock":
+            self._handle_ui_auth_unlock()
+            return
+        if decoded_path == "/api/ui-auth/lock":
+            self._handle_ui_auth_lock()
+            return
+        if decoded_path.startswith("/api/ui-actions/"):
+            tool_name = decoded_path[len("/api/ui-actions/") :]
+            self._handle_ui_action(tool_name)
+            return
+
         self._send_method_not_allowed()
+
+    def _handle_ui_auth_status(self, *, head_only: bool) -> None:
+        if not self._is_valid_loopback_host():
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden_host",
+                detail="Non-loopback Host header rejected",
+                head_only=head_only,
+                allow_cors=False,
+            )
+            return
+        cookie_tok = self._extract_session_cookie()
+        unlocked, remaining_s = self.server.owner.validate_ui_session(cookie_tok)
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "standalone_auth_available": self.server.owner.standalone_auth_available,
+                "unlocked": unlocked,
+                "expires_in_s": remaining_s if unlocked else 0,
+            },
+            head_only=head_only,
+            allow_cors=False,
+        )
+
+    def _handle_ui_auth_unlock(self) -> None:
+        hdr_ok, err_code, detail = self._validate_standalone_post_headers()
+        if not hdr_ok:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN, err_code, detail=detail, allow_cors=False
+            )
+            return
+        body, body_err = self._read_json_object_body()
+        if body_err is not None or body is None:
+            status, code, msg = body_err or (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_json",
+                "Invalid JSON body",
+            )
+            self._send_error_json(status, code, detail=msg, allow_cors=False)
+            return
+        if not self.server.owner.standalone_auth_available:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "standalone_actions_unavailable",
+                detail="Standalone UI action dispatcher is not attached on this server",
+                allow_cors=False,
+            )
+            return
+
+        ttl_min = max(1, round(self.server.owner.ui_session_ttl_s / 60.0))
+        auth_ctx = LocalAuthContext(
+            action="unlock_studio",
+            summary=f"Unlock standalone 3D Studio controls ({ttl_min}m session)",
+        )
+        auth_res = self.server.owner.verify_local_auth(auth_ctx)
+        if not auth_res.approved:
+            status = (
+                HTTPStatus.UNAUTHORIZED
+                if auth_res.status == "denied"
+                else HTTPStatus.SERVICE_UNAVAILABLE
+            )
+            self._send_json(
+                status,
+                {
+                    "ok": False,
+                    "unlocked": False,
+                    "error": f"local_auth_{auth_res.status}",
+                    "message": auth_res.reason,
+                },
+                allow_cors=False,
+            )
+            return
+
+        token, max_age = self.server.owner.issue_ui_session()
+        cookie_val = (
+            f"{STANDALONE_SESSION_COOKIE_NAME}={token}; "
+            f"HttpOnly; SameSite=Strict; Path={STANDALONE_SESSION_COOKIE_PATH}; Max-Age={max_age}"
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "unlocked": True,
+                "expires_in_s": max_age,
+                "message": "Standalone 3D Studio unlocked via Touch ID / system authentication.",
+            },
+            allow_cors=False,
+            extra_headers={"Set-Cookie": cookie_val},
+        )
+
+    def _handle_ui_auth_lock(self) -> None:
+        hdr_ok, err_code, detail = self._validate_standalone_post_headers()
+        if not hdr_ok:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN, err_code, detail=detail, allow_cors=False
+            )
+            return
+        body, body_err = self._read_json_object_body()
+        if body_err is not None or body is None:
+            status, code, msg = body_err or (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_json",
+                "Invalid JSON body",
+            )
+            self._send_error_json(status, code, detail=msg, allow_cors=False)
+            return
+        cookie_tok = self._extract_session_cookie()
+        self.server.owner.revoke_ui_session(cookie_tok)
+        clear_cookie = (
+            f"{STANDALONE_SESSION_COOKIE_NAME}=; "
+            f"HttpOnly; SameSite=Strict; Path={STANDALONE_SESSION_COOKIE_PATH}; Max-Age=0"
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {"ok": True, "unlocked": False, "message": "Standalone 3D Studio locked."},
+            allow_cors=False,
+            extra_headers={"Set-Cookie": clear_cookie},
+        )
+
+    def _handle_ui_action(self, tool_name: str) -> None:
+        hdr_ok, err_code, detail = self._validate_standalone_post_headers()
+        if not hdr_ok:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN, err_code, detail=detail, allow_cors=False
+            )
+            return
+
+        if not tool_name or "/" in tool_name or tool_name not in STANDALONE_ALLOWED_UI_ACTIONS:
+            self._send_error_json(
+                HTTPStatus.FORBIDDEN,
+                "forbidden_ui_action",
+                detail=f"Action {tool_name!r} is not in the allowlisted 3D Studio UI actions",
+                allow_cors=False,
+            )
+            return
+
+        cookie_tok = self._extract_session_cookie()
+        unlocked, _remaining_s = self.server.owner.validate_ui_session(cookie_tok)
+        if not unlocked:
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {
+                    "ok": False,
+                    "isError": True,
+                    "error": "ui_session_locked",
+                    "message": (
+                        "Standalone 3D Studio session is locked or expired. "
+                        "Click Unlock (Touch ID) first."
+                    ),
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Standalone 3D Studio session is locked or expired. "
+                                "Click Unlock (Touch ID) first."
+                            ),
+                        }
+                    ],
+                    "structuredContent": {
+                        "ok": False,
+                        "allowed": False,
+                        "error": "ui_session_locked",
+                    },
+                },
+                allow_cors=False,
+            )
+            return
+
+        if not self.server.owner.standalone_auth_available:
+            self._send_error_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "standalone_actions_unavailable",
+                detail="Standalone UI action dispatcher is not attached on this server",
+                allow_cors=False,
+            )
+            return
+
+        body, body_err = self._read_json_object_body()
+        if body_err is not None or body is None:
+            status, code, msg = body_err or (
+                HTTPStatus.BAD_REQUEST,
+                "invalid_json",
+                "Invalid JSON body",
+            )
+            self._send_error_json(status, code, detail=msg, allow_cors=False)
+            return
+
+        if tool_name in STANDALONE_PHYSICAL_ACTUATION_ACTIONS:
+            auth_ctx = self.server.owner.build_local_auth_context(tool_name, body)
+            auth_res = self.server.owner.verify_local_auth(auth_ctx)
+            if not auth_res.approved:
+                status = (
+                    HTTPStatus.UNAUTHORIZED
+                    if auth_res.status == "denied"
+                    else HTTPStatus.SERVICE_UNAVAILABLE
+                )
+                self._send_json(
+                    status,
+                    {
+                        "ok": False,
+                        "isError": True,
+                        "error": f"local_auth_{auth_res.status}",
+                        "message": auth_res.reason,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Touch ID confirmation failed: {auth_res.reason}",
+                            }
+                        ],
+                        "structuredContent": {
+                            "ok": False,
+                            "allowed": False,
+                            "error": f"local_auth_{auth_res.status}",
+                            "message": auth_res.reason,
+                        },
+                    },
+                    allow_cors=False,
+                )
+                return
+
+        try:
+            raw_res = self.server.owner.dispatch_ui_action(tool_name, body)
+        except Exception as exc:
+            self._send_error_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                "ui_action_error",
+                detail=f"UI action {tool_name!r} failed: {exc}",
+                allow_cors=False,
+            )
+            return
+
+        payload = _serialize_tool_dispatch_result(raw_res)
+        self._send_json(HTTPStatus.OK, payload, allow_cors=False)
 
     def do_PUT(self) -> None:
         self._send_method_not_allowed()
@@ -420,6 +898,9 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
             return
         if decoded_path == "/api/studio-state":
             self._serve_studio_state(raw_query, head_only=head_only)
+            return
+        if decoded_path == "/api/ui-auth/status":
+            self._handle_ui_auth_status(head_only=head_only)
             return
         if decoded_path.startswith("/projects/"):
             self._serve_project_artifact(decoded_path[len("/projects/") :], head_only=head_only)
@@ -574,7 +1055,7 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
 
 
 class LoopbackAssetServer:
-    """Thread-backed read-only HTTP server strictly bound to ``127.0.0.1``."""
+    """Thread-backed loopback HTTP server strictly bound to ``127.0.0.1``."""
 
     def __init__(
         self,
@@ -584,6 +1065,9 @@ class LoopbackAssetServer:
         port: int = 0,
         studio_html_path: Path | None = None,
         studio_state_provider: StudioStateProvider | None = None,
+        ui_action_dispatcher: StandaloneActionDispatcher | None = None,
+        local_auth_verifier: LocalAuthVerifier | None = None,
+        ui_session_ttl_s: float = STANDALONE_SESSION_TTL_S,
     ) -> None:
         if host != STUDIO_LOOPBACK_HOST:
             raise ValueError(
@@ -592,6 +1076,8 @@ class LoopbackAssetServer:
             )
         if not (0 <= port <= 65535):
             raise ValueError(f"Port must be in 0..65535, got {port}")
+        if ui_session_ttl_s <= 0:
+            raise ValueError(f"ui_session_ttl_s must be > 0, got {ui_session_ttl_s}")
 
         self.repo_root: Path = (
             Path(repo_root).expanduser().resolve()
@@ -604,11 +1090,198 @@ class LoopbackAssetServer:
             studio_html_path.expanduser().resolve() if studio_html_path is not None else None
         )
         self._studio_state_provider: StudioStateProvider | None = studio_state_provider
+        self._ui_action_dispatcher: StandaloneActionDispatcher | None = ui_action_dispatcher
+        self._local_auth_verifier: LocalAuthVerifier | None = local_auth_verifier
+        self.ui_session_ttl_s: float = float(ui_session_ttl_s)
 
         self._lock = threading.Lock()
+        self._ui_auth_lock = threading.Lock()
+        self._ui_sessions: dict[str, float] = {}
         self._httpd: _AssetHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._bound_port: int | None = None
+
+    @property
+    def standalone_auth_available(self) -> bool:
+        """Return True when standalone Touch-ID-gated UI action dispatch is attached."""
+        return self._ui_action_dispatcher is not None
+
+    def set_ui_action_dispatcher(self, dispatcher: StandaloneActionDispatcher | None) -> None:
+        """Attach or replace the allowlisted ``app_*`` action dispatcher."""
+        self._ui_action_dispatcher = dispatcher
+
+    def set_local_auth_verifier(self, verifier: LocalAuthVerifier | None) -> None:
+        """Attach or replace the macOS ``LocalAuthentication`` verifier (e.g. test mock)."""
+        self._local_auth_verifier = verifier
+
+    def verify_local_auth(self, context: LocalAuthContext) -> LocalAuthResult:
+        """Verify physical human approval via Touch ID / system password (fail-closed)."""
+        verifier = (
+            self._local_auth_verifier
+            if self._local_auth_verifier is not None
+            else default_local_auth_verifier()
+        )
+        return verifier.verify(context)
+
+    def _prune_expired_ui_sessions_locked(self, now: float) -> None:
+        expired = [tok for tok, exp in self._ui_sessions.items() if exp <= now]
+        for tok in expired:
+            del self._ui_sessions[tok]
+
+    def issue_ui_session(self) -> tuple[str, int]:
+        """Issue a fresh 256-bit standalone HttpOnly session token with configured TTL."""
+        now = time.monotonic()
+        token = secrets.token_urlsafe(32)
+        expiry = now + self.ui_session_ttl_s
+        with self._ui_auth_lock:
+            self._prune_expired_ui_sessions_locked(now)
+            while len(self._ui_sessions) >= _MAX_ACTIVE_UI_SESSIONS:
+                oldest_tok = min(self._ui_sessions, key=lambda k: self._ui_sessions[k])
+                del self._ui_sessions[oldest_tok]
+            self._ui_sessions[token] = expiry
+        return token, max(1, int(self.ui_session_ttl_s))
+
+    def validate_ui_session(self, cookie_token: str | None) -> tuple[bool, int]:
+        """Validate ``cookie_token`` in constant time; return ``(valid, remaining_seconds)``."""
+        if not isinstance(cookie_token, str) or not cookie_token:
+            return False, 0
+        now = time.monotonic()
+        provided_bytes = cookie_token.encode("utf-8")
+        matched_expiry: float | None = None
+        with self._ui_auth_lock:
+            self._prune_expired_ui_sessions_locked(now)
+            for stored_tok, expiry in self._ui_sessions.items():
+                if hmac.compare_digest(provided_bytes, stored_tok.encode("utf-8")):
+                    matched_expiry = expiry
+        if matched_expiry is None or matched_expiry <= now:
+            return False, 0
+        return True, max(1, int(matched_expiry - now))
+
+    def revoke_ui_session(self, cookie_token: str | None) -> bool:
+        """Revoke an active standalone session token if present."""
+        if not isinstance(cookie_token, str) or not cookie_token:
+            return False
+        provided_bytes = cookie_token.encode("utf-8")
+        with self._ui_auth_lock:
+            to_delete: str | None = None
+            for stored_tok in self._ui_sessions:
+                if hmac.compare_digest(provided_bytes, stored_tok.encode("utf-8")):
+                    to_delete = stored_tok
+            if to_delete is not None:
+                del self._ui_sessions[to_delete]
+                return True
+        return False
+
+    def build_local_auth_context(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> LocalAuthContext:
+        """Build a rich human-readable Touch ID confirmation summary for a physical action."""
+        raw_pid = arguments.get("project_id")
+        project_id = raw_pid.strip() if isinstance(raw_pid, str) and raw_pid.strip() else None
+        raw_print_id = arguments.get("print_id")
+        print_id = (
+            raw_print_id.strip()
+            if isinstance(raw_print_id, str) and raw_print_id.strip()
+            else None
+        )
+
+        if tool_name == "app_start_print":
+            material: str | None = None
+            est_time_s: int | float | None = None
+            total_weight_g: float | None = None
+            plate_sha256: str | None = None
+            if project_id and print_id and PRINT_ID_RE.fullmatch(print_id):
+                try:
+                    clean_pid = validate_project_id(project_id)
+                    projects_root = Path(os.path.realpath(get_projects_dir(self.repo_root)))
+                    proj_dir = Path(os.path.realpath(projects_root / clean_pid))
+                    if proj_dir.parent == projects_root and proj_dir.name == clean_pid:
+                        staged_path = (
+                            proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON
+                        )
+                        if staged_path.is_file():
+                            ticket_data = json.loads(staged_path.read_text(encoding="utf-8"))
+                            if isinstance(ticket_data, dict):
+                                mats = ticket_data.get("material_ids")
+                                if isinstance(mats, list) and mats:
+                                    material = ", ".join(str(m) for m in mats)
+                                raw_t = ticket_data.get("estimated_time_s")
+                                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
+                                    est_time_s = raw_t
+                                raw_w = ticket_data.get("total_weight_g")
+                                if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool):
+                                    total_weight_g = float(raw_w)
+                                raw_sha = ticket_data.get("plate_sha256")
+                                if isinstance(raw_sha, str) and raw_sha.strip():
+                                    plate_sha256 = raw_sha.strip()
+                except (AssetSecurityError, OSError, ValueError):
+                    pass
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                ticket_id=print_id,
+                material=material,
+                estimated_time_s=est_time_s,
+                total_weight_g=total_weight_g,
+                plate_sha256=plate_sha256,
+            )
+
+        if tool_name == "app_start_ams_drying":
+            temp_c = arguments.get("temp_c")
+            duration_h = arguments.get("duration_h")
+            raw_ams = arguments.get("ams_id")
+            ams_label = str(raw_ams) if raw_ams is not None else "primary"
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                summary=f"AMS {ams_label} dry {temp_c}C for {duration_h}h",
+            )
+
+        if tool_name == "app_pause_print":
+            reason = arguments.get("reason")
+            clean_reason = reason.strip() if isinstance(reason, str) else ""
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                summary=clean_reason or "Pause active print",
+            )
+
+        if tool_name == "app_resume_print":
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                ticket_id=print_id,
+                summary="Resume paused print after human verification",
+            )
+
+        if tool_name == "app_stop_print":
+            reason = arguments.get("reason")
+            clean_reason = reason.strip() if isinstance(reason, str) else ""
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                ticket_id=print_id,
+                summary=f"Cancel print: {clean_reason}" if clean_reason else "Cancel active print",
+            )
+
+        if tool_name == "app_skip_objects":
+            obj_ids = arguments.get("object_ids")
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                ticket_id=print_id,
+                summary=f"Skip objects {obj_ids}",
+            )
+
+        return LocalAuthContext(action=tool_name, project_id=project_id, ticket_id=print_id)
+
+    def dispatch_ui_action(self, tool_name: str, arguments: dict[str, Any]) -> Any:
+        """Dispatch an authenticated standalone UI action through the registered dispatcher."""
+        if self._ui_action_dispatcher is None:
+            raise RuntimeError("Standalone UI action dispatcher is not attached")
+        return self._ui_action_dispatcher(tool_name, arguments)
 
     @property
     def is_running(self) -> bool:
@@ -727,8 +1400,15 @@ def __dir__() -> list[str]:
 __all__ = [
     "ALLOWED_ASSET_EXTENSIONS",
     "ASSET_MIME_TYPES",
+    "STANDALONE_ALLOWED_UI_ACTIONS",
+    "STANDALONE_PHYSICAL_ACTUATION_ACTIONS",
+    "STANDALONE_SESSION_COOKIE_NAME",
+    "STANDALONE_SESSION_COOKIE_PATH",
+    "STANDALONE_SESSION_TTL_S",
+    "STANDALONE_UI_INTENT_HEADER",
     "AssetSecurityError",
     "LoopbackAssetServer",
+    "StandaloneActionDispatcher",
     "StudioStateProvider",
     "build_studio_state_payload",
     "resolve_cors_origin",

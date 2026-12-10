@@ -367,8 +367,9 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
     repo, srv = _make_server(tmp_path)
 
     assert len(MODEL_VISIBLE_TOOL_NAMES) == 17
-    assert len(APP_ONLY_TOOL_NAMES) == 13
+    assert len(APP_ONLY_TOOL_NAMES) == 14
     assert "get_iteration_evidence" in MODEL_VISIBLE_TOOL_NAMES
+    assert "app_pause_print" in APP_ONLY_TOOL_NAMES
 
     with srv:
         async with mcp_session(srv) as session:
@@ -376,7 +377,7 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
             tools_res = await session.list_tools()
             dumped = tools_res.model_dump(mode="json", by_alias=True, exclude_none=True)
             by_name: dict[str, dict[str, Any]] = {t["name"]: t for t in dumped["tools"]}
-            assert len(by_name) == 30
+            assert len(by_name) == 31
 
             # Wire schema checks: enums & compact nested models visible to LLM
             cp_props = by_name["create_project"]["inputSchema"]["properties"]
@@ -414,6 +415,7 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
             assert "VqaCheckItem" in lcr_schema.get("$defs", {})
 
             pp_props = by_name["pause_print"]["inputSchema"]["properties"]
+            assert "human_requested" not in pp_props
             ek_anyof = pp_props["evidence_kind"]["anyOf"]
             assert any(
                 item.get("enum") == ["visual", "hms_critical", "thermal"] for item in ek_anyof

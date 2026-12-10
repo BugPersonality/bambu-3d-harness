@@ -54,6 +54,18 @@ export interface PrintNozzleStatus {
   blockedReason: string | null;
 }
 
+export interface PrintPlateStatus {
+  reportedRaw: string | null;
+  reportedCanonical: string;
+  expectedCanonical: string;
+  reportedLabel: string;
+  expectedLabel: string;
+  unreported: boolean;
+  mismatch: boolean;
+  warningReason: string | null;
+  blockedReason: string | null;
+}
+
 export interface AmsDryingInterlockResult {
   plaMaxTempC: number;
   tempValid: boolean;
@@ -64,6 +76,135 @@ export interface AmsDryingInterlockResult {
   traysToCheck: AmsTrayInfo[];
   blockingPlaTrays: BlockingAmsTray[];
   hardBlockedReason: string | null;
+}
+
+const PLATE_TYPE_ALIASES: Record<string, string> = {
+  textured_plate: "textured_pei",
+  textured_pei: "textured_pei",
+  textured_pei_plate: "textured_pei",
+  pei_textured: "textured_pei",
+  hot_plate: "smooth_pei",
+  smooth_pei: "smooth_pei",
+  smooth_pei_plate: "smooth_pei",
+  high_temp: "smooth_pei",
+  high_temp_plate: "smooth_pei",
+  high_temp_pei: "smooth_pei",
+  eng_plate: "engineering_plate",
+  engineering: "engineering_plate",
+  engineering_plate: "engineering_plate",
+  cool_plate: "cool_plate",
+  cool: "cool_plate",
+  supertack: "cool_plate",
+  supertack_plate: "cool_plate",
+};
+
+const PLATE_TYPE_LABELS: Record<string, string> = {
+  textured_pei: "Textured PEI",
+  smooth_pei: "Smooth PEI",
+  engineering_plate: "Engineering Plate",
+  cool_plate: "Cool / SuperTack Plate",
+};
+
+/**
+ * Normalize Bambu MQTT / Studio build plate identifiers to canonical harness names.
+ * Returns `""` for unset / `"auto"` / `"none"` / `"unknown"`.
+ */
+export function normalizePlateType(raw: string | null | undefined): string {
+  if (!raw) {
+    return "";
+  }
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned || cleaned === "auto" || cleaned === "none" || cleaned === "unknown") {
+    return "";
+  }
+  if (cleaned in PLATE_TYPE_ALIASES) {
+    return PLATE_TYPE_ALIASES[cleaned];
+  }
+  const stripped = cleaned.replace(/_plate$/, "");
+  return PLATE_TYPE_ALIASES[stripped] ?? stripped;
+}
+
+/** Format a canonical or raw build plate name for human Pre-Flight display. */
+export function formatPlateTypeLabel(raw: string | null | undefined): string {
+  const canonical = normalizePlateType(raw);
+  if (!canonical) {
+    return "Unreported (IDLE)";
+  }
+  return PLATE_TYPE_LABELS[canonical] ?? (raw?.trim() || canonical);
+}
+
+/**
+ * Resolve the discovered primary AMS unit ID from live telemetry, defaulting to `0`.
+ */
+export function resolvePrimaryAmsId(
+  telemetry: PrinterTelemetrySnapshot | null | undefined
+): number {
+  const raw = telemetry?.primary_ams_id;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  if (telemetry && telemetry.ams_trays.length > 0) {
+    if (telemetry.ams_trays.some((t) => (t as Partial<AmsTrayInfo>).ams_id === 0)) {
+      return 0;
+    }
+    const firstId = (telemetry.ams_trays[0] as Partial<AmsTrayInfo>).ams_id;
+    if (typeof firstId === "number" && Number.isInteger(firstId) && firstId >= 0) {
+      return firstId;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Evaluate installed build plate telemetry against the staged ticket / calibration expectation.
+ *
+ * Mirrors backend `verify_print_execution`:
+ * - Hard-blocks ONLY when reported `plate_type` is non-empty (after normalizing `"auto"` -> `""`)
+ *   AND explicitly mismatches the expected plate.
+ * - Emits a non-blocking amber warning when `plate_type` is unreported in `IDLE` (relying on
+ *   human checklist confirmation).
+ */
+export function evaluatePrintPlateStatus(
+  telemetry: PrinterTelemetrySnapshot | null | undefined,
+  stagedPrint: Pick<StagedPrintTicket, "expected_plate_type"> | null | undefined,
+  calibration: Partial<CalibrationProfile> | null | undefined
+): PrintPlateStatus {
+  const expectedRaw = stagedPrint?.expected_plate_type ?? calibration?.plate_type ?? "textured_pei";
+  const expectedCanonical = normalizePlateType(expectedRaw) || "textured_pei";
+  const expectedLabel = formatPlateTypeLabel(expectedCanonical);
+
+  const reportedRaw = telemetry?.plate_type ?? null;
+  const reportedCanonical = normalizePlateType(reportedRaw);
+  const unreported = telemetry != null && !reportedCanonical;
+  const mismatch =
+    telemetry != null && Boolean(reportedCanonical) && reportedCanonical !== expectedCanonical;
+  const reportedLabel = reportedCanonical
+    ? formatPlateTypeLabel(reportedCanonical)
+    : "Unreported (IDLE)";
+
+  let warningReason: string | null = null;
+  let blockedReason: string | null = null;
+  if (mismatch) {
+    blockedReason = `Build plate mismatch: printer reports ${reportedLabel} but plate expects ${expectedLabel}.`;
+  } else if (unreported) {
+    warningReason = `Build plate unreported in ${telemetry.state} telemetry (common before marker scan) — confirm ${expectedLabel} is installed via checklist.`;
+  }
+
+  return {
+    reportedRaw,
+    reportedCanonical,
+    expectedCanonical,
+    reportedLabel,
+    expectedLabel,
+    unreported,
+    mismatch,
+    warningReason,
+    blockedReason,
+  };
 }
 
 /**
@@ -169,6 +310,7 @@ export function resolveTraysToCheck(
       drying_temp_c: null,
       drying_time_h: null,
       tag_uid: null,
+      tray_uuid: null,
     }));
   }
   return [];

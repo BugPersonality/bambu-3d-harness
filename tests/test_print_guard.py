@@ -27,9 +27,10 @@ from harness.guards import (
     stage_ams_dry,
     stage_print_job,
     validate_ams_drying,
+    verify_app_pause_print,
     verify_print_execution,
 )
-from harness.printer import default_p2s_ams_trays
+from harness.printer import MockP2SAdapter, default_p2s_ams_trays
 from harness.project import create_project, next_iteration
 from tests.factories import full_checklist_ack, idle_telemetry, populate_valid_iteration
 
@@ -521,3 +522,144 @@ def test_validate_ams_drying_edge_types_boundary_48_01_and_stage_ticket() -> Non
     assert res_4801.allowed is False
     assert any("48.01" in r for r in res_4801.reasons)
     assert any("No AMS tray telemetry" in w for w in res_4801.warnings)
+
+
+# ---------------------------------------------------------------------------
+# Stage P0: IDLE plate_type warning, aliases, effective_plate, primary_ams_id, app_pause
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("unreported_plate", [None, "", "auto", "AUTO"])
+def test_print_guard_idle_unreported_plate_warns_not_blocks_when_checklist_confirmed(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+    unreported_plate: str | None,
+) -> None:
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+
+    # 1. With full checklist (plate_clean_and_correct=True): ALLOWED + non-blocking warning!
+    res = verify_print_execution(
+        ticket,
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(plate_type=unreported_plate),
+    )
+    assert res.allowed is True
+    assert any("plate_type" in w for w in res.warnings)
+
+    # 2. Without plate_clean_and_correct confirmation: HARD-BLOCKED!
+    partial = full_checklist_ack().model_copy(update={"plate_clean_and_correct": False})
+    res_no_ack = verify_print_execution(
+        ticket,
+        art["plate_path"],
+        partial,
+        idle_telemetry(plate_type=unreported_plate),
+    )
+    assert res_no_ack.allowed is False
+    assert any("plate_clean_and_correct" in r for r in res_no_ack.reasons)
+
+    # 3. Smooth PEI + PETG-CF glue-stick advisory STILL fires via effective_plate when IDLE!
+    smooth_ticket = ticket.model_copy(update={"expected_plate_type": "smooth_pei"})
+    res_smooth = verify_print_execution(
+        smooth_ticket,
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(plate_type=unreported_plate),
+    )
+    assert res_smooth.allowed is True
+    assert any("glue-stick" in w for w in res_smooth.warnings)
+
+
+def test_print_guard_plate_aliases_explicit_mismatch_primary_ams_and_app_pause(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+
+    # 1. Bambu wire aliases normalize cleanly
+    ok_alias = verify_print_execution(
+        ticket,
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(plate_type="textured_plate"),
+    )
+    assert ok_alias.allowed is True
+    assert not any("plate_type" in w for w in ok_alias.warnings)
+
+    # 2. Explicit non-empty mismatch (hot_plate -> smooth_pei != textured_pei) HARD-BLOCKS!
+    mismatch = verify_print_execution(
+        ticket,
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(plate_type="hot_plate"),
+    )
+    assert mismatch.allowed is False
+    assert any("Build plate mismatch" in r and "smooth_pei" in r for r in mismatch.reasons)
+
+    # 3. eng_plate alias matches engineering_plate
+    eng_ok = verify_print_execution(
+        ticket.model_copy(update={"expected_plate_type": "engineering_plate"}),
+        art["plate_path"],
+        full_checklist_ack(),
+        idle_telemetry(plate_type="eng_plate"),
+    )
+    assert eng_ok.allowed is True
+
+    # 4. primary_ams_id lookup across verify_print_execution, stage_ams_dry, validate, adapter
+    ams1_trays = [
+        AmsTrayInfo(ams_id=0, slot=1, present=False),
+        AmsTrayInfo(ams_id=1, slot=1, present=True, material_type="PETG-CF"),
+    ]
+    tel_ams1 = idle_telemetry(primary_ams_id=1, ams_trays=ams1_trays)
+    slot1_ticket = ticket.model_copy(update={"required_ams_slots": [1]})
+    assert (
+        verify_print_execution(
+            slot1_ticket, art["plate_path"], full_checklist_ack(), tel_ams1
+        ).allowed
+        is True
+    )
+    assert stage_ams_dry("petg_cf", temp_c=65.0, duration_h=8.0, telemetry=tel_ams1).ams_id == 1
+    assert (
+        validate_ams_drying(
+            temp_c=65.0,
+            duration_h=8.0,
+            trays=ams1_trays,
+            human_pla_removed_confirmed=True,
+            has_external_24v_adapter=False,
+            printer_state=PrinterRunState.IDLE,
+            primary_ams_id=1,
+        ).allowed
+        is True
+    )
+    mock_ams1 = MockP2SAdapter(
+        ams_trays=[AmsTrayInfo(ams_id=1, slot=1, present=True, material_type="PETG-CF")]
+    )
+    mock_ams1._telemetry = mock_ams1._telemetry.model_copy(update={"primary_ams_id": 1})
+    dry_ams1 = mock_ams1.start_ams_drying(
+        temp_c=65.0, duration_h=8.0, human_pla_removed_confirmed=True
+    )
+    assert dry_ams1.allowed is True
+    assert mock_ams1.command_log[-1]["ams_id"] == 1
+
+    # 5. StagedPrintTicket persisted filament_slots from qa-slice.json (PETG-CF = Slot 4)
+    assert ticket.filament_slots == [4]
+
+    # 6. verify_app_pause_print gate for human UI pause
+    assert (
+        verify_app_pause_print(idle_telemetry(state=PrinterRunState.RUNNING), reason="ui").allowed
+        is True
+    )
+    assert (
+        verify_app_pause_print(idle_telemetry(state=PrinterRunState.PREPARE), reason="ui").allowed
+        is True
+    )
+    assert (
+        verify_app_pause_print(idle_telemetry(state=PrinterRunState.IDLE), reason="ui").allowed
+        is False
+    )
+    assert (
+        verify_app_pause_print(idle_telemetry(state=PrinterRunState.PAUSE), reason="ui").allowed
+        is False
+    )
+    assert (
+        verify_app_pause_print(
+            idle_telemetry(online=False, state=PrinterRunState.RUNNING), reason="ui"
+        ).allowed
+        is False
+    )

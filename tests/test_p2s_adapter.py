@@ -7,10 +7,13 @@ from __future__ import annotations
 
 import ftplib
 import io
+import re
+import shutil
 import socket
 import ssl
 import subprocess
 import traceback
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,7 @@ import pytest
 from PIL import Image
 
 from harness.contracts import (
+    AmsTrayInfo,
     PrintChecklistAck,
     PrinterConnectionMode,
     PrinterRunState,
@@ -37,7 +41,11 @@ from harness.printer import (
     probe_emmc_upload_dir,
     redact_secrets,
 )
+from harness.printer.base import sanitize_remote_plate_name
+from harness.printer.lan_adapter import build_positional_ams_mapping
+from harness.printer.telemetry import normalize_plate_type
 from harness.project import sha256_file
+from harness.validators.slicer_qa import parse_sliced_3mf
 
 
 def _make_ticket(plate_path: Path) -> StagedPrintTicket:
@@ -473,21 +481,29 @@ def test_capture_bed_snapshot_timeout_never_leaks_access_code(
 def test_implicit_ftps_retrlines_retrbinary_unwrap_and_publish_checks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # W1: retrlines & retrbinary suppress Bambu SSL unwrap errors while still reading response
+    # P0: storbinary, retrlines & retrbinary must NOT call conn.unwrap() (avoids 15s Bambu stall),
+    # while closing the data channel context manager and calling voidresp().
     class _FakeDataSSLSocket(ssl.SSLSocket):
         def __init__(self, lines_data: bytes) -> None:
             self._data = lines_data
             self._pos = 0
+            self.sent = bytearray()
             self.unwrap_called = False
+            self.closed_ctx = False
 
         def __enter__(self) -> _FakeDataSSLSocket:
             return self
 
         def __exit__(self, *_a: Any) -> None:
+            self.closed_ctx = True
             return None
 
         def makefile(self, *_a: Any, **_kw: Any) -> io.StringIO:  # type: ignore[override]
             return io.StringIO(self._data.decode("utf-8"))
+
+        def sendall(self, data: Any, flags: int = 0) -> None:
+            _ = flags
+            self.sent.extend(data)
 
         def recv(self, buflen: int = 1024, flags: int = 0) -> bytes:
             _ = flags
@@ -497,27 +513,46 @@ def test_implicit_ftps_retrlines_retrbinary_unwrap_and_publish_checks(
 
         def unwrap(self) -> Any:
             self.unwrap_called = True
-            raise ssl.SSLError("EOF occurred in violation of protocol")
+            raise AssertionError("BUG: conn.unwrap() causes 15s stall on Bambu embedded FTPS!")
 
     ftp = ImplicitFTP_TLS()
-    fake_line_sock = _FakeDataSSLSocket(b"part1.gcode.3mf\r\npart2.gcode.3mf\n")
+    voidresp_calls: list[int] = []
+
+    def _fake_voidresp() -> str:
+        voidresp_calls.append(1)
+        return "226 Transfer complete"
+
     monkeypatch.setattr(ftp, "sendcmd", lambda _c: "200 TYPE A")
     monkeypatch.setattr(ftp, "voidcmd", lambda _c: "200 TYPE I")
-    monkeypatch.setattr(ftp, "voidresp", lambda: "226 Transfer complete")
+    monkeypatch.setattr(ftp, "voidresp", _fake_voidresp)
+
+    fake_stor_sock = _FakeDataSSLSocket(b"")
+    monkeypatch.setattr(ftp, "transfercmd", lambda *_a, **_kw: fake_stor_sock)
+    assert ftp.storbinary("STOR part1.gcode.3mf", io.BytesIO(b"PK-3MF-DATA")) == (
+        "226 Transfer complete"
+    )
+    assert bytes(fake_stor_sock.sent) == b"PK-3MF-DATA"
+    assert fake_stor_sock.closed_ctx is True
+    assert fake_stor_sock.unwrap_called is False
+
+    fake_line_sock = _FakeDataSSLSocket(b"part1.gcode.3mf\r\npart2.gcode.3mf\n")
     monkeypatch.setattr(ftp, "transfercmd", lambda *_a, **_kw: fake_line_sock)
 
     collected_lines: list[str] = []
     resp = ftp.retrlines("NLST", collected_lines.append)
     assert resp == "226 Transfer complete"
     assert collected_lines == ["part1.gcode.3mf", "part2.gcode.3mf"]
-    assert fake_line_sock.unwrap_called is True
+    assert fake_line_sock.closed_ctx is True
+    assert fake_line_sock.unwrap_called is False
 
     fake_bin_sock = _FakeDataSSLSocket(b"RAW-BINARY-3MF")
     monkeypatch.setattr(ftp, "transfercmd", lambda *_a, **_kw: fake_bin_sock)
     chunks: list[bytes] = []
     assert ftp.retrbinary("RETR part1.gcode.3mf", chunks.append) == "226 Transfer complete"
     assert b"".join(chunks) == b"RAW-BINARY-3MF"
-    assert fake_bin_sock.unwrap_called is True
+    assert fake_bin_sock.closed_ctx is True
+    assert fake_bin_sock.unwrap_called is False
+    assert len(voidresp_calls) == 3
 
     # W4: _publish raises on failed rc OR unacknowledged timeout
     store = InMemoryCredentialStore(
@@ -611,3 +646,437 @@ def test_lan_adapter_disconnect_order_and_ftps_error_redaction() -> None:
     assert exc_info.value.__cause__ is None
     assert secret not in str(exc_info.value)
     assert secret not in "".join(traceback.format_exception(exc_info.value))
+
+
+# ---------------------------------------------------------------------------
+# 4. Stage P0 Live P2S Protocol: FTPS probe/sanitize, Telemetry, MQTT, RTSPS
+# ---------------------------------------------------------------------------
+def test_probe_emmc_upload_dir_transient_errors_and_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FlakyFtp:
+        def __init__(self) -> None:
+            self.cwd_calls: list[str] = []
+
+        def cwd(self, dirname: str) -> str:
+            self.cwd_calls.append(dirname)
+            if dirname == "/cache":
+                raise ftplib.error_temp("421 Service busy")
+            if dirname == "/model":
+                raise OSError("temporary socket reset")
+            return "250 OK"
+
+        def nlst(self) -> list[str]:
+            return []
+
+    monkeypatch.delenv("HARNESS_FTPS_UPLOAD_DIR", raising=False)
+    ftp_flaky = _FlakyFtp()
+    assert probe_emmc_upload_dir(ftp_flaky) == ("/", "ftp:///")  # type: ignore[arg-type]
+    assert ftp_flaky.cwd_calls == ["/cache", "/model", "/"]
+
+    # Env override honored directly
+    monkeypatch.setenv("HARNESS_FTPS_UPLOAD_DIR", "custom/prints")
+    ftp_ov = _FlakyFtp()
+    assert probe_emmc_upload_dir(ftp_ov) == (  # type: ignore[arg-type]
+        "/custom/prints",
+        "ftp:///custom/prints/",
+    )
+    assert ftp_ov.cwd_calls == ["/custom/prints"]
+
+    # Reject control characters in override
+    with pytest.raises(ValueError, match="Invalid FTPS upload dir"):
+        probe_emmc_upload_dir(ftp_ov, override_dir="/bad\r\nCWD /")  # type: ignore[arg-type]
+
+
+def test_sanitize_remote_plate_name_enforces_ascii_64_and_gcode_3mf() -> None:
+    normal = sanitize_remote_plate_name("2026-12-09-bracket", "v001", "plate.gcode.3mf")
+    assert normal == "2026-12-09-bracket_v001_plate.gcode.3mf"
+    assert len(normal) <= 64 and normal.endswith(".gcode.3mf")
+
+    long_cyrillic = sanitize_remote_plate_name(
+        "2026-12-10-очень-длинное-имя-держатель-кабеля-на-стол-extra-long-project-slug-1234567890",
+        "v012",
+        "../plate final (v2).gcode.3mf",
+    )
+    assert len(long_cyrillic) <= 64
+    assert long_cyrillic.endswith(".gcode.3mf")
+    assert re.fullmatch(r"[A-Za-z0-9._-]+", long_cyrillic)
+    assert ".." not in long_cyrillic
+    assert not long_cyrillic.startswith(".")
+
+    only_non_ascii = sanitize_remote_plate_name("Привет", "мир", "деталь.3mf")
+    assert len(only_non_ascii) <= 64
+    assert only_non_ascii.endswith(".gcode.3mf")
+    assert re.fullmatch(r"[A-Za-z0-9._-]+", only_non_ascii)
+
+
+def test_p2s_telemetry_primary_ams_vt_tray_uuid_extruder_nozzle_and_plate_aliases() -> None:
+    payload: dict[str, Any] = {
+        "print": {
+            "gcode_state": "IDLE",
+            "bed_type": "textured_plate",
+            "device": {
+                "extruder": {
+                    "info": [
+                        {"id": 1, "diameter": 0.6},
+                        {"id": 0, "diameter": "0.4"},
+                    ]
+                }
+            },
+            "vt_tray": {
+                "id": "254",
+                "tray_type": "TPU",
+                "tray_sub_brands": "TPU 95A HF",
+                "tray_color": "00FF00FF",
+                "tray_uuid": "VTUUID1234567890",
+                "remain": 70,
+            },
+            "ams": {
+                "ams": [
+                    {
+                        "id": "1",
+                        "humidity_raw": "19",
+                        "temp": "25.0",
+                        "tray": [
+                            {
+                                "id": "1",
+                                "tray_type": "PETG-CF",
+                                "tray_sub_brands": "PETG-CF",
+                                "tray_color": "1F2937FF",
+                                "tray_uuid": "ABCDEF0123456789",
+                                "remain": 88,
+                            },
+                            {
+                                "id": "2",
+                                "tray_type": "PLA",
+                                "tray_uuid": "00000000000000000000000000000000",
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+    }
+    snap = parse_p2s_telemetry_payload(payload)
+    assert snap.primary_ams_id == 1
+    assert snap.nozzle_diameter_mm == pytest.approx(0.4)
+    assert snap.plate_type == "textured_pei"
+    assert snap.vt_tray is not None
+    assert snap.vt_tray.tray_id == 254
+    assert snap.vt_tray.slot == 254
+    assert snap.vt_tray.ams_id == 255
+    assert snap.vt_tray.material_type == "TPU"
+    assert snap.vt_tray.tray_uuid == "VTUUID1234567890"
+    assert snap.ams_trays[0].ams_id == 1
+    assert snap.ams_trays[0].slot == 2
+    assert snap.ams_trays[0].tray_uuid == "ABCDEF0123456789"
+    assert snap.ams_trays[1].tray_uuid is None  # all-zeros cleared
+
+    # Plate alias normalization including "auto" -> None / ""
+    assert normalize_plate_type("textured_plate") == "textured_pei"
+    assert normalize_plate_type("hot_plate") == "smooth_pei"
+    assert normalize_plate_type("eng_plate") == "engineering_plate"
+    assert normalize_plate_type("auto") == ""
+    assert (
+        parse_p2s_telemetry_payload(
+            {"print": {"gcode_state": "IDLE", "bed_type": "auto"}}
+        ).plate_type
+        is None
+    )
+    assert (
+        parse_p2s_telemetry_payload(
+            {"print": {"gcode_state": "IDLE", "bed_type": "hot_plate"}}
+        ).plate_type
+        == "smooth_pei"
+    )
+    assert (
+        parse_p2s_telemetry_payload(
+            {"print": {"gcode_state": "IDLE", "bed_type": "eng_plate"}}
+        ).plate_type
+        == "engineering_plate"
+    )
+    # Top-level print.nozzle_diameter takes precedence over device.extruder
+    snap_top = parse_p2s_telemetry_payload(
+        {
+            "print": {
+                "gcode_state": "IDLE",
+                "nozzle_diameter": "0.6",
+                "device": {"extruder": {"nozzle_diameter": "0.4"}},
+            }
+        }
+    )
+    assert snap_top.nozzle_diameter_mm == pytest.approx(0.6)
+
+
+def test_p2s_project_file_command_positional_ams_mapping_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = InMemoryCredentialStore(
+        {
+            "default": PrinterCredentials(
+                ip="192.168.1.50", serial="01P00A000000001", access_code="12345678"
+            )
+        }
+    )
+    adapter = BambuP2SLanAdapter(store)
+
+    # 1. project_file command includes all P2S required wire fields and bed_type mapping
+    cmd_tex = adapter.build_project_file_command(
+        "ftp:///cache/my_part.gcode.3mf",
+        subtask_name="p001",
+        ams_mapping=[-1, -1, -1, 3],
+        md5="A1B2C3D4E5F60718293A4B5C6D7E8F90",
+        bed_type="textured_pei",
+    )["print"]
+    assert cmd_tex["file"] == "my_part.gcode.3mf"
+    assert cmd_tex["project_id"] == "0"
+    assert cmd_tex["profile_id"] == "0"
+    assert cmd_tex["task_id"] == "0"
+    assert cmd_tex["subtask_id"] == "0"
+    assert cmd_tex["md5"] == "A1B2C3D4E5F60718293A4B5C6D7E8F90"
+    assert cmd_tex["bed_type"] == "textured_plate"
+    assert cmd_tex["layer_inspect"] is True
+    assert cmd_tex["ams_mapping"] == [-1, -1, -1, 3]
+
+    assert (
+        adapter.build_project_file_command("ftp:///a.gcode.3mf", "p", bed_type="smooth_pei")[
+            "print"
+        ]["bed_type"]
+        == "hot_plate"
+    )
+    assert (
+        adapter.build_project_file_command("ftp:///a.gcode.3mf", "p", bed_type="engineering_plate")[
+            "print"
+        ]["bed_type"]
+        == "eng_plate"
+    )
+    assert (
+        adapter.build_project_file_command("ftp:///a.gcode.3mf", "p", bed_type="cool_plate")[
+            "print"
+        ]["bed_type"]
+        == "cool_plate"
+    )
+    assert (
+        adapter.build_project_file_command("ftp:///a.gcode.3mf", "p", bed_type=None)["print"][
+            "bed_type"
+        ]
+        == "auto"
+    )
+
+    # 2. Positional ams_mapping cases
+    plate_path = tmp_path / "plate.gcode.3mf"
+    expected_md5 = "0123456789ABCDEF0123456789ABCDEF"
+    with zipfile.ZipFile(plate_path, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", "; total layer number: 10\nM620 S3A\nG28\n")
+        zf.writestr("Metadata/plate_1.gcode.md5", expected_md5)
+        zf.writestr(
+            "Metadata/slice_info.config",
+            '<?xml version="1.0"?><config><plate>'
+            '<metadata key="prediction" value="600"/>'
+            '<metadata key="weight" value="12.0"/>'
+            '<filament id="4" type="PETG-CF" used_g="12.0" used_m="4.0"/>'
+            "</plate></config>",
+        )
+    slicer_rep = parse_sliced_3mf(plate_path)
+    assert slicer_rep.filament_slots == [4]
+
+    ticket_base = _make_ticket(plate_path)
+    tel_ams0 = parse_p2s_telemetry_payload(
+        {
+            "print": {
+                "gcode_state": "IDLE",
+                "nozzle_diameter": 0.4,
+                "plate_type": "textured_pei",
+                "ams": {
+                    "ams": [
+                        {
+                            "id": "0",
+                            "tray": [
+                                {"id": "0", "tray_type": "PLA"},
+                                {"id": "2", "tray_type": "PLA"},
+                                {"id": "3", "tray_type": "PETG-CF"},
+                            ],
+                        }
+                    ]
+                },
+            }
+        }
+    )
+
+    # Slot 4 only -> [-1, -1, -1, 3]
+    assert build_positional_ams_mapping(
+        ticket_base.model_copy(update={"filament_slots": [4], "required_ams_slots": [4]}),
+        tel_ams0,
+    ) == [-1, -1, -1, 3]
+    # Slots 1 & 3 -> [0, -1, 2]
+    assert build_positional_ams_mapping(
+        ticket_base.model_copy(update={"filament_slots": [1, 3], "required_ams_slots": [1, 3]}),
+        tel_ams0,
+    ) == [0, -1, 2]
+
+    # ams_id=1, Slot 2 -> [-1, 5] (1 * 4 + 1 = 5)
+    tel_ams1 = parse_p2s_telemetry_payload(
+        {
+            "print": {
+                "gcode_state": "IDLE",
+                "nozzle_diameter": 0.4,
+                "plate_type": "textured_pei",
+                "ams": {
+                    "ams": [
+                        {"id": "1", "tray": [{"id": "1", "tray_type": "PLA"}]},
+                    ]
+                },
+            }
+        }
+    )
+    assert build_positional_ams_mapping(
+        ticket_base.model_copy(update={"filament_slots": [2], "required_ams_slots": [2]}),
+        tel_ams1,
+    ) == [-1, 5]
+
+    # Fail-closed on AMS HT (ams_id >= 128)
+    tel_ht = parse_p2s_telemetry_payload(
+        {
+            "print": {
+                "gcode_state": "IDLE",
+                "nozzle_diameter": 0.4,
+                "ams": {"ams": [{"id": "128", "tray": [{"id": "0", "tray_type": "PETG-CF"}]}]},
+            }
+        }
+    )
+    assert tel_ht.primary_ams_id == 128
+    with pytest.raises(ValueError, match="128"):
+        build_positional_ams_mapping(
+            ticket_base.model_copy(update={"filament_slots": [1], "required_ams_slots": [1]}),
+            tel_ht,
+        )
+
+    # Fail-closed on missing/empty required tray
+    with pytest.raises(ValueError, match="missing or empty"):
+        build_positional_ams_mapping(
+            ticket_base.model_copy(update={"filament_slots": [2], "required_ams_slots": [2]}),
+            tel_ams0,
+        )
+
+    # End-to-end start_print on LAN adapter publishes positional mapping + MD5 + bed_type
+    adapter.ingest_mqtt_message(
+        {
+            "print": {
+                "gcode_state": "IDLE",
+                "nozzle_diameter": 0.4,
+                "bed_type": "textured_plate",
+                "ams": {
+                    "ams": [
+                        {
+                            "id": "0",
+                            "tray": [{"id": "3", "tray_type": "PETG-CF"}],
+                        }
+                    ]
+                },
+            }
+        }
+    )
+    published: list[dict[str, Any]] = []
+    monkeypatch.setattr(adapter, "_upload_plate_bytes", lambda _b, name: f"ftp:///cache/{name}")
+    monkeypatch.setattr(adapter, "_publish", lambda payload: published.append(dict(payload)))
+    t_slot4 = ticket_base.model_copy(update={"filament_slots": [4], "required_ams_slots": [4]})
+    gate = adapter.start_print(t_slot4, plate_path, _full_ack())
+    assert gate.allowed is True
+    assert len(published) == 1
+    sent_print = published[0]["print"]
+    assert sent_print["ams_mapping"] == [-1, -1, -1, 3]
+    assert sent_print["md5"] == expected_md5
+    assert sent_print["bed_type"] == "textured_plate"
+    assert sent_print["layer_inspect"] is True
+    assert sent_print["file"].endswith(".gcode.3mf")
+
+
+def test_capture_bed_snapshot_ffconcat_option_after_file_and_live_ffmpeg_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "CAMERA_SECRET_88"
+    store = InMemoryCredentialStore(
+        {
+            "default": PrinterCredentials(
+                ip="192.168.1.50", serial="01P00A000000001", access_code=secret
+            )
+        }
+    )
+    adapter = BambuP2SLanAdapter(store, timeout_s=5.0)
+
+    # Generate valid JPEG bytes in memory
+    img_buf = io.BytesIO()
+    Image.new("RGB", (32, 24), (10, 40, 120)).save(img_buf, format="JPEG")
+    valid_jpeg = img_buf.getvalue()
+
+    captured: dict[str, Any] = {}
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured["cmd"] = list(cmd)
+        captured["input"] = kwargs.get("input")
+        return subprocess.CompletedProcess(cmd, 0, stdout=valid_jpeg, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    out = adapter.capture_bed_snapshot(tmp_path / "bed.jpg")
+    assert out.is_file()
+    cmd = captured["cmd"]
+    assert "-rtsp_transport" not in cmd
+    assert "-protocol_whitelist" in cmd
+    wl_idx = cmd.index("-protocol_whitelist")
+    assert cmd[wl_idx + 1] == "pipe,rtsps,rtsp,tls,tcp,crypto,rtp"
+    assert all(secret not in arg for arg in cmd)
+
+    ffconcat_text = captured["input"].decode("utf-8")
+    lines = ffconcat_text.splitlines()
+    assert lines[0] == "ffconcat version 1.0"
+    assert lines[1] == (
+        f"file 'rtsps://bblp:{secret}@192.168.1.50:322/streaming/live/1'"
+    )
+    assert lines[2] == "option rtsp_transport tcp"
+
+    # Live syntax verification against installed ffmpeg (if available)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        dummy_png = tmp_path / "dummy.png"
+        Image.new("RGB", (16, 16), (0, 128, 255)).save(dummy_png, format="PNG")
+        live_script = (
+            f"ffconcat version 1.0\nfile 'file:{dummy_png}'\noption rtsp_transport tcp\n"
+        ).encode()
+        live_cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "pipe,file",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "-q:v",
+            "2",
+            "pipe:1",
+        ]
+        proc = subprocess.run(live_cmd, input=live_script, capture_output=True, timeout=10)
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+        assert len(proc.stdout) > 50
+
+
+def test_ams_tray_info_vt_tray_validation() -> None:
+    vt = AmsTrayInfo(ams_id=255, slot=254, tray_id=254, present=True, material_type="TPU")
+    assert vt.tray_id == 254
+    assert vt.slot == 254
+
+    vt_auto = AmsTrayInfo(slot=254, present=False)
+    assert vt_auto.tray_id == 254
+
+    with pytest.raises(ValueError, match=r"AMS slot must be in 1\.\.4"):
+        AmsTrayInfo(slot=5)

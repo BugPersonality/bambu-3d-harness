@@ -620,6 +620,7 @@ class SlicerQAReport(HarnessModel):
     total_flush_g: float = Field(default=0.0, ge=0.0)
     flush_ratio: float = Field(default=0.0, ge=0.0)
     flush_warning: bool = False
+    filament_slots: list[int] = Field(default_factory=list)
     filament_usage: list[FilamentUsage] = Field(default_factory=list)
     toolchanges: list[str] = Field(default_factory=list)
     toolchange_count: int = Field(default=0, ge=0)
@@ -826,11 +827,11 @@ class EscalationPacket(HarnessModel):
 # Hardware Telemetry, AMS Trays, Pre-Flight Safety Tickets & Ledger
 # ---------------------------------------------------------------------------
 class AmsTrayInfo(HarnessModel):
-    """State of a single AMS 2 Pro tray/slot (slots 1..4; MQTT tray_id 0..3)."""
+    """State of a single AMS tray (slots 1..4; MQTT tray_id 0..3) or external ``vt_tray`` (254)."""
 
     ams_id: int = Field(default=0, ge=0)
-    slot: int = Field(ge=1, le=4)
-    tray_id: int | None = Field(default=None, ge=0, le=3)
+    slot: int = Field(ge=1, le=254)
+    tray_id: int | None = Field(default=None, ge=0, le=254)
     present: bool = True
     material_type: str = ""
     tray_sub_brands: str = ""
@@ -841,9 +842,24 @@ class AmsTrayInfo(HarnessModel):
     drying_temp_c: float | None = Field(default=None, ge=0.0, le=100.0)
     drying_time_h: float | None = Field(default=None, ge=0.0, le=48.0)
     tag_uid: str | None = None
+    tray_uuid: str | None = None
 
     @model_validator(mode="after")
     def _sync_slot_and_tray_id(self) -> AmsTrayInfo:
+        # External virtual spool holder (MQTT vt_tray) uses tray_id=254
+        if self.tray_id == 254:
+            if self.slot not in {1, 254}:
+                raise ValueError(
+                    f"External spool (tray_id=254) requires slot=254 (or 1), got {self.slot}"
+                )
+            return self
+        if self.slot == 254 and self.tray_id is None:
+            self.tray_id = 254
+            return self
+        if not (1 <= self.slot <= 4):
+            raise ValueError(
+                f"AMS slot must be in 1..4 (or 254 for external vt_tray), got {self.slot}"
+            )
         expected_tray_id = self.slot - 1
         if self.tray_id is None:
             self.tray_id = expected_tray_id
@@ -926,7 +942,9 @@ class PrinterTelemetrySnapshot(HarnessModel):
     ams_humidity_level: int | None = Field(default=None, ge=0, le=5)
     ams_temp_c: float | None = None
     ams_dry_time_remaining_min: int = Field(default=0, ge=0)
+    primary_ams_id: int | None = Field(default=None, ge=0)
     ams_trays: list[AmsTrayInfo] = Field(default_factory=list)
+    vt_tray: AmsTrayInfo | None = None
     hms_alerts: list[HmsAlert] = Field(default_factory=list)
     has_external_24v_adapter: bool = False
     bed_snapshot_path: str | None = None
@@ -978,6 +996,7 @@ class StagedPrintTicket(HarnessModel):
     model_sha256: Sha256Hex
     material_ids: list[str] = Field(default_factory=lambda: [str(MaterialId.PLA_BASIC)])
     required_ams_slots: list[int] = Field(default_factory=list)
+    filament_slots: list[int] = Field(default_factory=list)
     expected_nozzle_mm: float = Field(default=NOZZLE_DIAMETER_MM, gt=0.0)
     expected_plate_type: str = DEFAULT_PLATE_TYPE
     estimated_time_s: int = Field(default=0, ge=0)
@@ -1185,10 +1204,23 @@ class AirQualityTimerState(HarnessModel):
     advisory_text: str = ""
 
 
+class PrintWatchdogConfig(HarnessModel):
+    """Runtime configuration contract for the Phase P5 Live Print Watchdog."""
+
+    advisory_only: bool = True
+    verify_interval_s: float = Field(default=25.0, ge=0.0)
+    verify_required_frames: int = Field(default=2, ge=2)
+    cv_sample_interval_s: float = Field(default=15.0, ge=0.0)
+    nozzle_sustained_s: float = Field(default=30.0, ge=0.0)
+    bed_sustained_s: float = Field(default=45.0, ge=0.0)
+    led_warmup_s: float = Field(default=0.0, ge=0.0)
+
+
 class PrintMonitorStatus(HarnessModel):
     """Live P5 print monitor snapshot embedded in ``StudioStatePayload`` & MCP status."""
 
     active: bool = False
+    advisory_only: bool = True
     project_id: str | None = None
     print_id: str | None = None
     iteration: VersionTag | None = None
@@ -1373,6 +1405,7 @@ __all__ = [
     "PrintMonitorStatus",
     "PrintTelemetryLog",
     "PrintTelemetrySample",
+    "PrintWatchdogConfig",
     "PrinterConnectionMode",
     "PrinterRunState",
     "PrinterTelemetrySnapshot",

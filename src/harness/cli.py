@@ -1,10 +1,13 @@
 """Unified command-line interface for 3d-harness (``uv run harness ...``).
 
-Provides stage-only / read-only project, memory, lock-guard, and live watchdog monitor commands:
+Provides stage-only / read-only project, memory, lock-guard, printer onboarding,
+standalone Touch-ID 3D Studio, and live watchdog monitor commands:
 - ``harness project create|list|status|next-iteration|lock`` (strictly NO ``--force-unlock``!)
 - ``harness memory compile|search|retro``
 - ``harness check-lock <path>`` (exit code ``0`` if writable, ``2`` if LOCKED or corrupt)
 - ``harness print watch`` (strictly monitor/watchdog-only; ZERO start/resume/stop/skip flags!)
+- ``harness printer setup|status|forget|smoke-test|execute`` (Keychain, probes & Touch-ID execute)
+- ``harness studio serve`` (loopback 127.0.0.1 Touch-ID standalone 3D Studio server)
 """
 
 from __future__ import annotations
@@ -18,6 +21,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from harness.cli_printer import (
+    handle_printer_command,
+    handle_studio_command,
+    register_printer_and_studio_subparsers,
+)
 from harness.config import PRINT_ID_RE, PrintFiles, ProjectFiles
 from harness.contracts import CeremonyTier, MaterialId, StagedPrintTicket, TrackType
 from harness.guards.lock_guard import check_path_lock
@@ -209,6 +217,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_watch.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
+    # ------------------------------------------------------------------
+    # harness printer ... & harness studio serve
+    # ------------------------------------------------------------------
+    register_printer_and_studio_subparsers(sub)
+
     return parser
 
 
@@ -227,6 +240,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_check_lock(args)
         if args.command == "print":
             return _handle_print(args, repo_root)
+        if args.command == "printer":
+            return handle_printer_command(args, repo_root)
+        if args.command == "studio":
+            return handle_studio_command(args, repo_root)
     except (
         FileNotFoundError,
         FileExistsError,

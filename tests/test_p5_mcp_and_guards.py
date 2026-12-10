@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from PIL import Image, ImageDraw
 
 from harness.config import IterationFiles, PrintFiles, ProjectFiles
@@ -103,6 +104,7 @@ async def test_p5_mcp_tool_visibility_and_fail_closed_pause_print(
             ) != ["app"]
 
             for app_tool in (
+                "app_pause_print",
                 "app_resume_print",
                 "app_stop_print",
                 "app_skip_objects",
@@ -114,13 +116,20 @@ async def test_p5_mcp_tool_visibility_and_fail_closed_pause_print(
                     f"{app_tool} MUST be strictly human-only (invisible to LLM)"
                 )
 
-            # 2. pause_print blocked when printer is IDLE
+            # 2. Both pause_print and app_pause_print blocked when printer is IDLE
             r_idle = await session.call_tool(
-                "pause_print", {"project_id": pid, "human_requested": True}
+                "pause_print", {"project_id": pid, "reason": "idle test"}
             )
             assert r_idle.isError and r_idle.structuredContent is not None
             assert r_idle.structuredContent["paused"] is False
             assert r_idle.structuredContent["error"] == "printer_not_running"
+
+            r_app_idle = await session.call_tool(
+                "app_pause_print", {"project_id": pid, "reason": "idle human pause"}
+            )
+            assert r_app_idle.isError and r_app_idle.structuredContent is not None
+            assert r_app_idle.structuredContent["paused"] is False
+            assert r_app_idle.structuredContent["error"] == "printer_not_running"
 
             # Put printer in healthy RUNNING state
             adapter.set_state(PrinterRunState.RUNNING)
@@ -223,7 +232,9 @@ async def test_p5_mcp_tool_visibility_and_fail_closed_pause_print(
 async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
     tmp_path: Path,
     dummy_studio_html: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("HARNESS_WATCHDOG_ADVISORY_ONLY", "0")
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
     _inject_multi_object_plate(iter_dir, proj_dir)
     adapter = MockP2SAdapter()
@@ -497,11 +508,20 @@ async def test_pause_print_fail_closed_project_id_path_escape_and_thermal_stage_
             for bad_pid in ("../escape", "nonexistent-project", "   "):
                 r_bad = await session.call_tool(
                     "pause_print",
-                    {"project_id": bad_pid, "human_requested": True},
+                    {"project_id": bad_pid, "reason": "bad project"},
                 )
                 assert r_bad.isError and r_bad.structuredContent is not None
                 assert r_bad.structuredContent["error"] == "project_not_found"
                 assert r_bad.structuredContent["paused"] is False
+                assert adapter.get_telemetry().state is PrinterRunState.RUNNING
+
+                r_app_bad = await session.call_tool(
+                    "app_pause_print",
+                    {"project_id": bad_pid, "reason": "bad project"},
+                )
+                assert r_app_bad.isError and r_app_bad.structuredContent is not None
+                assert r_app_bad.structuredContent["error"] == "project_not_found"
+                assert r_app_bad.structuredContent["paused"] is False
                 assert adapter.get_telemetry().state is PrinterRunState.RUNNING
 
             # 2. Mixing ANY path-escape frame (absolute, .., or symlink) with 2 valid frames

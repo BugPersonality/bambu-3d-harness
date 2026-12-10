@@ -500,6 +500,12 @@ def register_studio_app_tools(server: HarnessFastMCP) -> None:
             notes=notes,
         )
 
+    server.register_app_tool_handler("app_get_studio_state", tool_app_get_studio_state)
+    server.register_app_tool_handler("app_get_artifact_b64", tool_app_get_artifact_b64)
+    server.register_app_tool_handler("app_save_feedback_pin", tool_app_save_feedback_pin)
+    server.register_app_tool_handler("app_open_in_bambu_studio", tool_app_open_in_bambu_studio)
+    server.register_app_tool_handler("app_select_concept", tool_app_select_concept)
+
 
 __all__ = [
     "decode_validated_png_b64",

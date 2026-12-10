@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import contextlib
+import hmac
+import html as html_lib
+import inspect
 import json
 import logging
 import math
 import os
+import re
+import secrets
 import threading
+import weakref
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Final, Literal
 
@@ -45,6 +52,9 @@ from harness.studio_state import build_studio_state_payload
 logger = logging.getLogger(__name__)
 
 APP_ONLY_META: Final[dict[str, Any]] = {"ui": {"visibility": ["app"]}}
+MCP_UI_EXTENSION_ID: Final[str] = "io.modelcontextprotocol/ui"
+UI_TOKEN_META_NAME: Final[str] = "harness-ui-token"
+UI_TOKEN_ARG_KEY: Final[str] = "_ui_token"
 STUDIO_PANE_META: Final[dict[str, Any]] = {
     "ui": {"resourceUri": MCP_STUDIO_RESOURCE_URI},
     "com.google.antigravity/ui": {
@@ -84,12 +94,26 @@ APP_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "app_start_ams_drying",
     "app_capture_bed_snapshot",
     "app_select_concept",
+    "app_pause_print",
     "app_resume_print",
     "app_stop_print",
     "app_skip_objects",
     "app_set_chamber_light",
     "app_acknowledge_watchdog_alert",
 )
+APP_ONLY_TOOL_NAME_SET: Final[frozenset[str]] = frozenset(APP_ONLY_TOOL_NAMES)
+PHYSICAL_ACTUATION_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "app_start_print",
+        "app_start_ams_drying",
+        "app_pause_print",
+        "app_resume_print",
+        "app_stop_print",
+        "app_skip_objects",
+    }
+)
+_HEAD_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
+_HTML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<html(?:\s[^>]*)?>", re.IGNORECASE)
 
 MAX_MODEL_TOOL_RESULT_BYTES: Final[int] = 950_000  # Strictly below Antigravity's 1 MiB cap
 MAX_ARTIFACT_B64_RAW_BYTES: Final[int] = 6 * 1024 * 1024  # 6 MiB raw binary cap
@@ -335,6 +359,78 @@ def capture_source_fingerprint(repo_root: Path) -> tuple[str | None, float]:
     )
 
 
+def is_ui_capable_client_params(client_params: types.InitializeRequestParams | None) -> bool:
+    """Return True iff MCP client advertised ``io.modelcontextprotocol/ui`` MCP Apps support."""
+    if client_params is None:
+        return False
+    caps = getattr(client_params, "capabilities", None)
+    if caps is None:
+        return False
+
+    ui_ext: Any = None
+    extensions = getattr(caps, "extensions", None)
+    if extensions is None and getattr(caps, "model_extra", None):
+        extensions = caps.model_extra.get("extensions")
+    if isinstance(extensions, Mapping) and MCP_UI_EXTENSION_ID in extensions:
+        ui_ext = extensions[MCP_UI_EXTENSION_ID]
+    else:
+        experimental = getattr(caps, "experimental", None)
+        if isinstance(experimental, Mapping) and MCP_UI_EXTENSION_ID in experimental:
+            ui_ext = experimental[MCP_UI_EXTENSION_ID]
+
+    if ui_ext is None or ui_ext is False:
+        return False
+    if ui_ext is True:
+        return True
+    if isinstance(ui_ext, Mapping):
+        if "mimeTypes" in ui_ext:
+            mimes = ui_ext["mimeTypes"]
+            return isinstance(mimes, list) and MCP_APP_MIME_TYPE in mimes
+        return True
+    return False
+
+
+def inject_ui_session_token_meta(html_text: str, ui_session_token: str) -> str:
+    """Inject ``<meta name="harness-ui-token" content="...">`` into Studio HTML."""
+    escaped = html_lib.escape(ui_session_token, quote=True)
+    meta_tag = f'<meta name="{UI_TOKEN_META_NAME}" content="{escaped}">'
+    head_match = _HEAD_TAG_RE.search(html_text)
+    if head_match is not None:
+        idx = head_match.end()
+        return html_text[:idx] + meta_tag + html_text[idx:]
+    html_match = _HTML_TAG_RE.search(html_text)
+    if html_match is not None:
+        idx = html_match.end()
+        return html_text[:idx] + f"<head>{meta_tag}</head>" + html_text[idx:]
+    return meta_tag + "\n" + html_text
+
+
+def _extract_ui_token_from_call(
+    arguments: Mapping[str, Any] | None,
+    meta: Any,
+) -> tuple[str | None, dict[str, Any]]:
+    """Extract candidate UI session token from tool args (stripped) or MCP ``_meta``."""
+    clean_args: dict[str, Any] = dict(arguments) if isinstance(arguments, Mapping) else {}
+    token: str | None = None
+
+    raw_arg_tok = clean_args.pop(UI_TOKEN_ARG_KEY, None)
+    if isinstance(raw_arg_tok, str) and raw_arg_tok.strip():
+        token = raw_arg_tok.strip()
+
+    if token is None and meta is not None:
+        for attr in ("harness_ui_token", UI_TOKEN_ARG_KEY, "ui_session_token"):
+            val = getattr(meta, attr, None)
+            if val is None and isinstance(meta, Mapping):
+                val = meta.get(attr)
+            if val is None and getattr(meta, "model_extra", None):
+                val = meta.model_extra.get(attr)
+            if isinstance(val, str) and val.strip():
+                token = val.strip()
+                break
+
+    return token, clean_args
+
+
 class HarnessFastMCP(FastMCP):
     """``FastMCP`` server owning the companion loopback asset server and printer adapter."""
 
@@ -360,6 +456,165 @@ class HarnessFastMCP(FastMCP):
         self._last_staged_ams_dry_key: str | None = None
         self._watchdog_lock = threading.RLock()
         self._watchdog: PrintWatchdog | None = None
+        self._ui_tokens_lock = threading.Lock()
+        self._ui_session_tokens: weakref.WeakKeyDictionary[Any, str] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._app_tool_handlers: dict[str, Callable[..., types.CallToolResult]] = {}
+
+    def _current_mcp_session(self) -> Any | None:
+        """Return active MCP ``ServerSession`` for the current request, or ``None``."""
+        try:
+            ctx = self.get_context()
+            return ctx.request_context.session
+        except (ValueError, LookupError, AttributeError):
+            return None
+
+    def _current_mcp_meta(self) -> Any | None:
+        """Return active MCP request ``_meta`` for the current request, or ``None``."""
+        try:
+            ctx = self.get_context()
+            return ctx.request_context.meta
+        except (ValueError, LookupError, AttributeError):
+            return None
+
+    def is_ui_capable_session(self, session: Any | None) -> bool:
+        """Return True iff ``session`` advertised ``io.modelcontextprotocol/ui``."""
+        if session is None:
+            return False
+        client_params = getattr(session, "client_params", None)
+        return is_ui_capable_client_params(client_params)
+
+    def get_ui_session_token(self, session: Any | None) -> str | None:
+        """Return previously minted UI token for ``session`` without minting a new one."""
+        if session is None:
+            return None
+        with self._ui_tokens_lock:
+            return self._ui_session_tokens.get(session)
+
+    def get_or_mint_ui_session_token(self, session: Any) -> str:
+        """Mint (or return existing) 256-bit cryptographically random UI token for ``session``."""
+        if not self.is_ui_capable_session(session):
+            raise PermissionError("Cannot mint UI session token for a non-UI MCP session")
+        with self._ui_tokens_lock:
+            existing = self._ui_session_tokens.get(session)
+            if existing is not None:
+                return existing
+            token = secrets.token_urlsafe(32)
+            self._ui_session_tokens[session] = token
+            return token
+
+    def validate_ui_session_token(
+        self,
+        session: Any | None,
+        provided_token: str | None,
+    ) -> tuple[bool, str]:
+        """Fail-closed constant-time verification of ``ui_session_token`` for ``session``."""
+        if not self.is_ui_capable_session(session):
+            return False, "ui_session_required"
+        expected = self.get_ui_session_token(session)
+        if expected is None or not isinstance(provided_token, str) or not provided_token:
+            return False, "ui_token_required"
+        if not hmac.compare_digest(provided_token.encode("utf-8"), expected.encode("utf-8")):
+            return False, "invalid_ui_token"
+        return True, "ok"
+
+    def render_studio_html_for_current_session(self) -> str:
+        """Serve ``ui://3d-harness/studio.html``; inject session token ONLY for UI clients."""
+        html_text = read_studio_html_bundle(self)
+        session = self._current_mcp_session()
+        if self.is_ui_capable_session(session):
+            token = self.get_or_mint_ui_session_token(session)
+            return inject_ui_session_token_meta(html_text, token)
+        return html_text
+
+    def register_app_tool_handler(
+        self,
+        name: str,
+        handler: Callable[..., types.CallToolResult],
+    ) -> None:
+        """Register an allowlisted ``app_*`` handler for Touch-ID-gated standalone dispatch."""
+        if name not in APP_ONLY_TOOL_NAME_SET:
+            raise ValueError(f"Tool {name!r} is not in APP_ONLY_TOOL_NAMES")
+        self._app_tool_handlers[name] = handler
+
+    def dispatch_app_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> types.CallToolResult:
+        """Dispatch an allowlisted ``app_*`` handler for authenticated standalone HTTP calls."""
+        if tool_name not in APP_ONLY_TOOL_NAME_SET:
+            return error_result(
+                f"Tool {tool_name!r} is not an allowlisted 3D Studio UI action.",
+                error_code="forbidden_ui_action",
+            )
+        handler = self._app_tool_handlers.get(tool_name)
+        if handler is None:
+            return error_result(
+                f"Studio UI action {tool_name!r} is not registered.",
+                error_code="ui_action_not_registered",
+            )
+        if arguments is not None and not isinstance(arguments, Mapping):
+            return error_result(
+                "Action arguments must be a JSON object.",
+                error_code="invalid_arguments",
+            )
+
+        clean_args = dict(arguments) if arguments is not None else {}
+        clean_args.pop(UI_TOKEN_ARG_KEY, None)
+
+        sig = inspect.signature(handler)
+        valid_params = set(sig.parameters.keys())
+        unknown = sorted(set(clean_args.keys()) - valid_params)
+        if unknown:
+            return error_result(
+                f"Unexpected argument(s) for {tool_name}: {', '.join(unknown)}",
+                error_code="invalid_arguments",
+            )
+        try:
+            bound = sig.bind(**clean_args)
+            bound.apply_defaults()
+        except TypeError as exc:
+            return error_result(
+                f"Invalid arguments for {tool_name}: {exc}",
+                error_code="invalid_arguments",
+            )
+        return handler(*bound.args, **bound.kwargs)
+
+    async def list_tools(self) -> list[types.Tool]:
+        """List MCP tools; omit all ``APP_ONLY_TOOL_NAMES`` for non-UI clients."""
+        tools = await super().list_tools()
+        session = self._current_mcp_session()
+        if not self.is_ui_capable_session(session):
+            return [t for t in tools if t.name not in APP_ONLY_TOOL_NAME_SET]
+        return tools
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+        """Execute an MCP tool with strict capability + UI session token gating on ``app_*``."""
+        if name in APP_ONLY_TOOL_NAME_SET:
+            session = self._current_mcp_session()
+            if not self.is_ui_capable_session(session):
+                return error_result(
+                    f"Tool {name!r} is human-only and requires a UI-capable MCP App session "
+                    f"({MCP_UI_EXTENSION_ID}) or standalone 3D Studio unlocked via Touch ID.",
+                    error_code="ui_session_required",
+                    details={"tool": name},
+                )
+            provided_token, clean_args = _extract_ui_token_from_call(
+                arguments,
+                self._current_mcp_meta(),
+            )
+            valid, err_code = self.validate_ui_session_token(session, provided_token)
+            if not valid:
+                return error_result(
+                    f"Tool {name!r} rejected: valid per-session UI token from "
+                    f"{MCP_STUDIO_RESOURCE_URI} is required.",
+                    error_code=err_code,
+                    details={"tool": name},
+                )
+            return await super().call_tool(name, clean_args)
+        return await super().call_tool(name, arguments)
 
     def check_server_staleness(self) -> dict[str, Any]:
         """Detect whether git HEAD or ``src/harness/**/*.py`` changed since server startup."""
@@ -589,7 +844,7 @@ def register_studio_resource(server: HarnessFastMCP, asset_origin: str) -> None:
         meta=studio_resource_meta,
     )
     def read_studio_html() -> str:
-        return read_studio_html_bundle(server)
+        return server.render_studio_html_for_current_session()
 
 
 def check_server_staleness(server: HarnessFastMCP) -> dict[str, Any]:
@@ -600,17 +855,24 @@ def check_server_staleness(server: HarnessFastMCP) -> dict[str, Any]:
 __all__ = [
     "APP_ONLY_META",
     "APP_ONLY_TOOL_NAMES",
+    "APP_ONLY_TOOL_NAME_SET",
     "FALLBACK_STUDIO_HTML",
     "MAX_ARTIFACT_B64_RAW_BYTES",
     "MAX_MODEL_TOOL_RESULT_BYTES",
+    "MCP_UI_EXTENSION_ID",
     "MODEL_VISIBLE_TOOL_NAMES",
+    "PHYSICAL_ACTUATION_TOOL_NAMES",
     "STUDIO_PANE_META",
+    "UI_TOKEN_ARG_KEY",
+    "UI_TOKEN_META_NAME",
     "HarnessFastMCP",
     "build_default_adapter",
     "capture_source_fingerprint",
     "check_server_staleness",
     "error_result",
     "format_compact_json_block",
+    "inject_ui_session_token_meta",
+    "is_ui_capable_client_params",
     "read_studio_html_bundle",
     "register_studio_resource",
     "resolve_active_or_explicit_iteration",

@@ -181,6 +181,7 @@ class _GcodeParseResult:
     weight_g: float = 0.0
     flush_g: float = 0.0
     toolchanges: list[str] = field(default_factory=list)
+    filament_slots: set[int] = field(default_factory=set)
     flush_mm_by_slot: dict[int, float] = field(default_factory=dict)
     prime_tower_mm_by_slot: dict[int, float] = field(default_factory=dict)
 
@@ -946,8 +947,10 @@ def _parse_gcode_lines_detailed(
         m_tc = _M620_TOOLCHANGE_RE.search(code_part)
         if m_tc:
             slot_idx = int(m_tc.group(1))
-            # Exclude 255 (unload-to-idle command, not an AMS material swap)
+            # Exclude 254/255 (external spool / unload-to-idle command, not an AMS slot)
             if slot_idx != 255:
+                if 0 <= slot_idx < 254:
+                    res.filament_slots.add(slot_idx + 1)
                 if active_slot is not None and slot_idx != active_slot:
                     res.toolchanges.append(f"M620 S{slot_idx}A")
                 active_slot = slot_idx
@@ -1158,6 +1161,7 @@ def parse_sliced_3mf(
             gcode_weight_g = 0.0
             gcode_flush_g = 0.0
             toolchanges: list[str] = []
+            gcode_filament_slots: set[int] = set()
             flush_mm_by_slot: dict[int, float] = {}
             prime_tower_mm_by_slot: dict[int, float] = {}
 
@@ -1177,6 +1181,7 @@ def parse_sliced_3mf(
                 gcode_weight_g += parsed_gc.weight_g
                 gcode_flush_g += parsed_gc.flush_g
                 toolchanges.extend(parsed_gc.toolchanges)
+                gcode_filament_slots.update(parsed_gc.filament_slots)
                 for slot_k, mm_v in parsed_gc.flush_mm_by_slot.items():
                     flush_mm_by_slot[slot_k] = flush_mm_by_slot.get(slot_k, 0.0) + mm_v
                 for slot_k, mm_v in parsed_gc.prime_tower_mm_by_slot.items():
@@ -1305,6 +1310,13 @@ def parse_sliced_3mf(
             f"{estimated_time_s // 60} min, {len(toolchanges)} AMS toolchanges."
         )
 
+    active_slice_slots = {
+        f.slot for f in filaments if f.slot >= 1 and (f.used_g > 0.0 or f.used_m > 0.0)
+    }
+    if not active_slice_slots:
+        active_slice_slots = {f.slot for f in filaments if f.slot >= 1}
+    filament_slots = sorted(active_slice_slots | {s for s in gcode_filament_slots if s >= 1})
+
     return SlicerQAReport(
         ok=ok,
         status=status,
@@ -1318,6 +1330,7 @@ def parse_sliced_3mf(
         total_flush_g=total_flush_g,
         flush_ratio=flush_ratio,
         flush_warning=flush_warning,
+        filament_slots=filament_slots,
         filament_usage=filaments,
         toolchanges=toolchanges,
         toolchange_count=len(toolchanges),

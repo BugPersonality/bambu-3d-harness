@@ -20,7 +20,7 @@ import logging
 import sys
 from pathlib import Path
 
-from harness.asset_server import LoopbackAssetServer
+from harness.asset_server import STANDALONE_SESSION_TTL_S, LoopbackAssetServer
 from harness.config import STUDIO_LOOPBACK_HOST, resolve_repo_root
 from harness.mcp import (
     APP_ONLY_META,
@@ -36,6 +36,7 @@ from harness.mcp import (
     register_studio_resource,
     register_topopt_tools,
 )
+from harness.printer.local_auth import LocalAuthVerifier
 from harness.printer.p2s_adapter import PrinterAdapter
 
 
@@ -47,12 +48,14 @@ def create_mcp_server(
     asset_host: str = STUDIO_LOOPBACK_HOST,
     asset_port: int = 0,
     allow_missing_studio_html: bool = False,
+    local_auth_verifier: LocalAuthVerifier | None = None,
+    ui_session_ttl_s: float | None = None,
 ) -> HarnessFastMCP:
     """Create and configure the unified ``3d-harness`` FastMCP server.
 
-    Starts the read-only loopback ``127.0.0.1`` asset server BEFORE registering
-    ``ui://3d-harness/studio.html`` so ``_meta.ui.csp`` contains the exact bound
-    origin ``http://127.0.0.1:<port>``.
+    Starts the loopback ``127.0.0.1`` asset & Touch-ID-gated standalone UI server
+    BEFORE registering ``ui://3d-harness/studio.html`` so ``_meta.ui.csp`` contains
+    the exact bound origin ``http://127.0.0.1:<port>``.
     """
     resolved_root = (
         Path(repo_root).expanduser().resolve() if repo_root is not None else resolve_repo_root()
@@ -67,6 +70,10 @@ def create_mcp_server(
         host=asset_host,
         port=asset_port,
         studio_html_path=explicit_html,
+        local_auth_verifier=local_auth_verifier,
+        ui_session_ttl_s=(
+            ui_session_ttl_s if ui_session_ttl_s is not None else STANDALONE_SESSION_TTL_S
+        ),
     )
     asset_origin = asset_server.start()
 
@@ -85,6 +92,7 @@ def create_mcp_server(
             asset_base_url=origin,
         )
     )
+    asset_server.set_ui_action_dispatcher(server.dispatch_app_tool)
 
     register_studio_resource(server, asset_origin)
     register_project_tools(server)

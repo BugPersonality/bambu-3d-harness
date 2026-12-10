@@ -19,6 +19,8 @@ ENV_REPO_ROOT: Final[str] = "HARNESS_REPO_ROOT"
 ENV_STUDIO_HTML: Final[str] = "HARNESS_STUDIO_HTML"
 ENV_BAMBU_STUDIO_CLI: Final[str] = "HARNESS_BAMBU_STUDIO_CLI"
 ENV_BAMBU_STUDIO_APP: Final[str] = "HARNESS_BAMBU_STUDIO_APP"
+ENV_FTPS_UPLOAD_DIR: Final[str] = "HARNESS_FTPS_UPLOAD_DIR"
+ENV_WATCHDOG_ADVISORY_ONLY: Final[str] = "HARNESS_WATCHDOG_ADVISORY_ONLY"
 
 # ---------------------------------------------------------------------------
 # Canonical identifier regexes
@@ -160,6 +162,7 @@ KEYCHAIN_SERVICE_NAME: Final[str] = "com.3d-harness.bambu-p2s"
 P2S_MQTT_PORT: Final[int] = 8883
 P2S_FTPS_PORT: Final[int] = 990
 P2S_RTSPS_PORT: Final[int] = 322
+WATCHDOG_ADVISORY_ONLY_DEFAULT: Final[bool] = True
 
 MCP_STUDIO_RESOURCE_URI: Final[str] = "ui://3d-harness/studio.html"
 MCP_APP_MIME_TYPE: Final[str] = "text/html;profile=mcp-app"
@@ -301,3 +304,27 @@ def get_bambu_studio_cli_path() -> Path:
     if env_cli:
         return Path(env_cli).expanduser().resolve()
     return DEFAULT_BAMBU_STUDIO_CLI
+
+
+def get_ftps_upload_dir_override() -> str | None:
+    """Return normalized FTPS upload dir override from ``HARNESS_FTPS_UPLOAD_DIR`` if set."""
+    raw = os.environ.get(ENV_FTPS_UPLOAD_DIR, "").strip()
+    if not raw:
+        return None
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Invalid {ENV_FTPS_UPLOAD_DIR} value: contains control characters")
+    stripped = raw.strip("/")
+    return "/" if not stripped else f"/{stripped}"
+
+
+def get_watchdog_advisory_only() -> bool:
+    """Return whether Phase P5 ``PrintWatchdog`` runs in advisory-only mode (default True)."""
+    raw = os.environ.get(ENV_WATCHDOG_ADVISORY_ONLY)
+    if raw is None or not raw.strip():
+        return WATCHDOG_ADVISORY_ONLY_DEFAULT
+    cleaned = raw.strip().lower()
+    if cleaned in {"0", "false", "no", "off"}:
+        return False
+    if cleaned in {"1", "true", "yes", "on"}:
+        return True
+    return WATCHDOG_ADVISORY_ONLY_DEFAULT

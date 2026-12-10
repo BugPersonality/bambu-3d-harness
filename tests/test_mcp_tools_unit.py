@@ -313,13 +313,11 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
         assert r_dup.structuredContent["started"] is False
         assert iter_dir.is_dir()
 
-        # pause_print catches adapter RuntimeError cleanly
+        # app_pause_print catches adapter RuntimeError cleanly
         monkeypatch.setattr(
             srv.adapter, "pause_print", lambda: (_ for _ in ()).throw(RuntimeError("MQTT down"))
         )
-        r_pause_err = tools_printer.handle_pause_print(
-            srv, project_id=pid, human_requested=True
-        )
+        r_pause_err = tools_printer.handle_app_pause_print(srv, project_id=pid)
         assert r_pause_err.isError and r_pause_err.structuredContent is not None
         assert r_pause_err.structuredContent["error"] == "printer_adapter_error"
 

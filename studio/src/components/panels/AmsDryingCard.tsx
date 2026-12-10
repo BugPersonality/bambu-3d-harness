@@ -8,6 +8,7 @@ import {
   AMS_DRY_MIN_TEMP_C,
   evaluateAmsDryingInterlock,
   isTrayPlaSensitiveOrUnknown,
+  resolvePrimaryAmsId,
 } from "../../lib/amsInterlock";
 
 export interface AmsDryingCardProps {
@@ -41,7 +42,7 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
     setPlaRemovedConfirmed(false);
   }, [stagedDry?.ticket_id, stagedDry?.temp_c, stagedDry?.duration_h, stagedDry?.rotate_tray]);
 
-  const targetAmsId = stagedDry?.ams_id ?? 0;
+  const targetAmsId = stagedDry?.ams_id ?? resolvePrimaryAmsId(telemetry);
 
   const interlock = useMemo(
     () =>

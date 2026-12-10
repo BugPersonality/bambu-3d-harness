@@ -111,6 +111,7 @@ _MCP_TOOL_PREFIX: Final[str] = f"mcp__{ROOT_MCP_SERVER_KEY}__"
 _HUMAN_ONLY_TOOL_MARKERS: Final[tuple[str, ...]] = (
     "app_start_print",
     "app_start_ams_drying",
+    "app_pause_print",
     "app_resume_print",
     "app_stop_print",
     "app_skip_objects",

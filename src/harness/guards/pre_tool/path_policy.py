@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final
@@ -94,9 +93,8 @@ _WORKSHOP_SENTINELS: Final[tuple[str, ...]] = (
 
 
 def _norm_parts(path: Path) -> tuple[str, ...]:
-    if sys.platform == "darwin":
-        return tuple(part.casefold() for part in path.parts)
-    return path.parts
+    """Normalize path components case-insensitively across all OS/filesystems (fail-closed)."""
+    return tuple(part.casefold() for part in path.parts)
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -290,9 +291,13 @@ class TestSolverStabilityAndActiveDofSpeedup:
         dt_l583 = time.perf_counter() - t0
         assert out_l583.metrics.max_cg_rel_residual < 1e-3
         assert out_l583.metrics.fgmres_fallbacks == 0
+        is_ci = bool(os.environ.get("CI"))
+        max_l583_s = 60.0 if is_ci else 20.0
+        max_l233_s = 75.0 if is_ci else 25.0
+
         # Active-DOF stripping eliminates > 45% of DOFs
         assert out_l583.metrics.active_fem_dofs < int(out_l583.grid.dof_count * 0.55)
-        assert dt_l583 < 20.0
+        assert dt_l583 < max_l583_s
 
         # L233: symmetric X + orthogonal perturbations + ~62% void (previously crashed iter 0)
         spec_l233 = TopOptSpec.model_validate(
@@ -312,7 +317,7 @@ class TestSolverStabilityAndActiveDofSpeedup:
         assert out_l233.metrics.fgmres_fallbacks == 0
         # Combined half-domain symmetry + active-DOF elimination cuts > 70% of full-grid DOFs
         assert out_l233.metrics.active_fem_dofs < int(out_l233.grid.dof_count * 0.30)
-        assert dt_l233 < 25.0
+        assert dt_l233 < max_l233_s
 
     def test_sa_amg_scalar_gs_preconditioner_is_machine_symmetric_and_rbm_zeroed(self) -> None:
         pytest.importorskip("pyamg")

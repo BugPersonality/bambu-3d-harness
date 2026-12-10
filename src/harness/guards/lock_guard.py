@@ -8,7 +8,6 @@ Fails closed on corrupt ``state.json`` or malformed paths.
 from __future__ import annotations
 
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -48,9 +47,8 @@ def _canonicalize_path(path: Path | str) -> Path:
 
 
 def _norm_parts(path: Path) -> tuple[str, ...]:
-    if sys.platform == "darwin":
-        return tuple(part.casefold() for part in path.parts)
-    return path.parts
+    """Normalize path components case-insensitively across all OS/filesystems (fail-closed)."""
+    return tuple(part.casefold() for part in path.parts)
 
 
 def _collect_prefix_probes(syntactic_path: Path) -> list[Path]:
@@ -80,7 +78,7 @@ def _collect_prefix_probes(syntactic_path: Path) -> list[Path]:
 
 
 def _is_same_or_within(candidate: Path, ancestor: Path) -> bool:
-    """Return True if ``candidate`` equals or is inside ``ancestor`` (APFS case-safe on macOS)."""
+    """Return True if ``candidate`` equals or is inside ``ancestor`` (case-insensitive)."""
     cand_parts = _norm_parts(candidate)
     anc_parts = _norm_parts(ancestor)
     return len(cand_parts) >= len(anc_parts) and cand_parts[: len(anc_parts)] == anc_parts

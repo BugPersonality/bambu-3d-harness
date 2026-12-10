@@ -7,6 +7,8 @@ a passing verdict.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import io
 import json
 import math
@@ -21,14 +23,12 @@ import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from harness.config import (
     AMS_FLUSH_WARN_RATIO,
     BUILD_VOLUME_MM,
     DEFAULT_PLATE_TYPE,
-    EXTRUDER_CLEARANCE_DIST_TO_ROD_MM,
-    EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
     EXTRUDER_CLEARANCE_RADIUS_MM,
     IterationFiles,
     get_bambu_studio_cli_path,
@@ -42,7 +42,6 @@ from harness.contracts import (
     SlicerQAReport,
     SlicerWarning,
     has_incompatible_monolithic_materials,
-    normalize_material_id,
 )
 from harness.io_atomic import sha256_file as compute_file_sha256
 from harness.mesh.threemf import (
@@ -63,8 +62,34 @@ from harness.mesh.threemf import (
 from harness.mesh.threemf import (
     safe_xml_fromstring as _safe_xml_fromstring,
 )
+from harness.validators.bambu_profiles import (
+    FIT_COUPON_MAX_TIME_S,
+    FIT_COUPON_MAX_WEIGHT_G,
+    VALID_SLICER_PRESETS,
+    SlicerPreset,
+    SlicerProfileOverrides,
+    _find_bambu_profiles_dir,
+    _inspect_3mf_filament_hints,
+    _prepare_bambu_p2s_profile_args,
+    _resolve_bambu_profile_chain,
+    _select_bambu_filament_profile,
+    _set_profile_value,
+)
+from harness.validators.bambu_profiles import (
+    normalize_hex_color as _normalize_hex_color,
+)
 
-_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
+_MD5_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_CONFIG_BLOCK_START_RE = re.compile(r"^;\s*CONFIG_BLOCK_START\b", re.IGNORECASE)
+_CONFIG_BLOCK_END_RE = re.compile(r"^;\s*CONFIG_BLOCK_END\b", re.IGNORECASE)
+_EXECUTABLE_BLOCK_START_RE = re.compile(r"^;\s*EXECUTABLE_BLOCK_START\b", re.IGNORECASE)
+_P2S_START_GCODE_RE = re.compile(r"^;\s*=+\s*P2S\s+start\s+gcode\b", re.IGNORECASE)
+_FOREIGN_START_BANNER_RE = re.compile(
+    r"^;\s*=+\s*(?:machine\s*:|(?!P2S\b)[A-Za-z0-9_-]+\s+start\s+gcode\b)",
+    re.IGNORECASE,
+)
+_M140_HEAT_RE = re.compile(r"^M140\b.*\bS([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
+_M109_HEAT_RE = re.compile(r"^M109\b.*\bS([+-]?(?:\d+(?:\.\d*)?|\.\d+))", re.IGNORECASE)
 _LAYER_COUNT_RE = re.compile(
     r"^\s*;\s*(?:total\s+layer\s+number|total\s+layers\s+count)\s*[:=]\s*(\d+)",
     re.IGNORECASE,
@@ -132,19 +157,6 @@ _FILAMENT_AREA_MM2 = math.pi * (_FILAMENT_DIAMETER_MM / 2.0) ** 2
 _DEFAULT_DENSITY_PLA_G_CM3 = 1.24
 _DEFAULT_DENSITY_PETG_CF_G_CM3 = 1.27
 
-_P2S_MACHINE_PROFILE = "Bambu Lab P2S 0.4 nozzle.json"
-_P2S_PROCESS_PROFILE = "0.20mm Standard @BBL P2S.json"
-_P2S_FILAMENT_PLA_PROFILE = "Bambu PLA Basic @BBL P2S.json"
-_P2S_FILAMENT_PETG_CF_PROFILE = "Bambu PETG-CF @BBL P2S 0.4 nozzle.json"
-_P2S_FILAMENT_PETG_PROFILE = "Bambu PETG Basic @BBL P2S 0.4 nozzle.json"
-_P2S_FILAMENT_TPU_PROFILE = "Bambu TPU 95A HF @BBL P2S.json"
-_P2S_FILAMENT_PLA_CF_PROFILE = "Bambu PLA-CF @BBL P2S 0.4 nozzle.json"
-_DEFAULT_AMS_SLOTS: tuple[tuple[str, str], ...] = (
-    ("PLA", "#F4D03F"),
-    ("PLA", "#F8F9FA"),
-    ("PLA", "#DC2626"),
-    ("PETG-CF", "#1F2937"),
-)
 _IDENTITY_3MF_TRANSFORM: tuple[float, ...] = (
     1.0,
     0.0,
@@ -168,12 +180,11 @@ _STD_3MF_NAMESPACES: dict[str, str] = {
     "t": "http://schemas.microsoft.com/3dmanufacturing/trianglesets/2021/07",
     "sc": "http://schemas.microsoft.com/3dmanufacturing/securecontent/2019/04",
 }
-_PROFILE_META_KEYS = frozenset({"name", "type", "from", "inherits", "include", "instantiation"})
 
 
 @dataclass
 class _GcodeParseResult:
-    """Detailed G-code stream parse result including flush and prime-tower extrusion."""
+    """Detailed G-code stream parse result including flush, prime-tower, and P2S checks."""
 
     version: str | None = None
     layer_count: int = 0
@@ -184,6 +195,60 @@ class _GcodeParseResult:
     filament_slots: set[int] = field(default_factory=set)
     flush_mm_by_slot: dict[int, float] = field(default_factory=dict)
     prime_tower_mm_by_slot: dict[int, float] = field(default_factory=dict)
+    has_config_block: bool = False
+    has_executable_block: bool = False
+    has_p2s_start_gcode: bool = False
+    has_foreign_machine_banner: bool = False
+    has_bed_heat_m140: bool = False
+    has_nozzle_heat_m109: bool = False
+
+
+class _HashingBufferedStream(io.BufferedIOBase):
+    """Streaming wrapper that computes exact byte-level MD5 while enforcing a byte cap."""
+
+    def __init__(self, inner: Any, *, max_bytes: int) -> None:
+        self._inner = inner
+        self._max_bytes = max_bytes
+        self._bytes_read = 0
+        self._hasher = hashlib.md5(usedforsecurity=False)
+
+    def readable(self) -> bool:
+        return True
+
+    def _account(self, chunk: bytes) -> bytes:
+        if chunk:
+            self._bytes_read += len(chunk)
+            if self._bytes_read > self._max_bytes:
+                raise ValueError(f"G-code stream exceeds safety limit ({self._max_bytes} bytes)")
+            self._hasher.update(chunk)
+        return chunk
+
+    def read(self, size: int | None = -1) -> bytes:
+        n = -1 if size is None else size
+        data: bytes = self._inner.read(n)
+        return self._account(data)
+
+    def read1(self, size: int = -1) -> bytes:
+        if hasattr(self._inner, "read1"):
+            data: bytes = self._inner.read1(size)
+        else:
+            data = self._inner.read(size)
+        return self._account(data)
+
+    def drain(self) -> None:
+        while True:
+            chunk = self.read(65536)
+            if not chunk:
+                break
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        finally:
+            super().close()
 
 
 def _extract_first_scalar(val: Any) -> Any:
@@ -377,19 +442,6 @@ def detect_bambu_studio_cli(cli_path: Path | str | None = None) -> Path | None:
     candidate = Path(cli_path) if cli_path is not None else get_bambu_studio_cli_path()
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return candidate.resolve()
-    return None
-
-
-def _normalize_hex_color(raw: str | None) -> str | None:
-    if not raw:
-        return None
-    cleaned = raw.strip()
-    if not cleaned:
-        return None
-    if not cleaned.startswith("#"):
-        cleaned = f"#{cleaned}"
-    if _HEX_COLOR_RE.match(cleaned):
-        return cleaned.upper()
     return None
 
 
@@ -877,10 +929,11 @@ def _sum_csv_floats(raw: str) -> float | None:
 def _parse_gcode_lines_detailed(
     lines: io.TextIOBase | list[str],
 ) -> _GcodeParseResult:
-    """Stream-extract version, layers, weights, real ``M620`` swaps, and flush/prime extrusion."""
+    """Stream-extract version, layers, weights, M620 swaps, flush, and P2S start G-code."""
     res = _GcodeParseResult()
     bytes_seen = 0
     active_slot: int | None = None
+    in_config_block = False
     in_flush = False
     in_vflush = False
     in_prime_tower = False
@@ -895,6 +948,25 @@ def _parse_gcode_lines_detailed(
         if not stripped:
             continue
         if stripped.startswith(";"):
+            if _CONFIG_BLOCK_START_RE.match(stripped):
+                res.has_config_block = True
+                in_config_block = True
+                continue
+            if _CONFIG_BLOCK_END_RE.match(stripped):
+                in_config_block = False
+                continue
+            if in_config_block:
+                # Ignore dumped slicer settings inside CONFIG_BLOCK so stale comments like
+                # `; machine_start_gcode = ...` can never spoof executable P2S start checks.
+                continue
+
+            if _EXECUTABLE_BLOCK_START_RE.match(stripped):
+                res.has_executable_block = True
+            elif _P2S_START_GCODE_RE.match(stripped):
+                res.has_p2s_start_gcode = True
+            elif _FOREIGN_START_BANNER_RE.match(stripped):
+                res.has_foreign_machine_banner = True
+
             if res.version is None:
                 m_ver = _GCODE_VERSION_RE.match(stripped)
                 if m_ver:
@@ -939,10 +1011,26 @@ def _parse_gcode_lines_detailed(
                         )
             continue
 
+        if in_config_block:
+            continue
+
         # Strip inline comment before inspecting G-code command
         code_part = stripped.split(";", 1)[0].strip()
         if not code_part:
             continue
+
+        if not res.has_bed_heat_m140:
+            m_bed = _M140_HEAT_RE.match(code_part)
+            if m_bed:
+                temp_b = float(m_bed.group(1))
+                if math.isfinite(temp_b) and temp_b > 0.0:
+                    res.has_bed_heat_m140 = True
+        if not res.has_nozzle_heat_m109:
+            m_noz = _M109_HEAT_RE.match(code_part)
+            if m_noz:
+                temp_n = float(m_noz.group(1))
+                if math.isfinite(temp_n) and temp_n > 0.0:
+                    res.has_nozzle_heat_m109 = True
 
         m_tc = _M620_TOOLCHANGE_RE.search(code_part)
         if m_tc:
@@ -1039,13 +1127,117 @@ def _grams_per_mm_for_slot(
     return (_FILAMENT_AREA_MM2 * density) / 1000.0
 
 
+def recompute_plate_gcode_md5(
+    threemf_path: Path | str,
+    *,
+    out_path: Path | str | None = None,
+) -> dict[str, str]:
+    """Recompute ``Metadata/plate_N.gcode.md5`` digests inside a ``.gcode.3mf`` archive.
+
+    Intended for post-processed ``.gcode.3mf`` files whose ``Metadata/plate_*.gcode``
+    entries were edited after slicing. Writes the updated archive atomically via a
+    same-directory temp file and ``os.replace``.
+
+    Returns a mapping ``{gcode_member_name: UPPERCASE_MD5_HEX}``.
+    """
+    src = Path(threemf_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Sliced 3MF archive not found: {src}")
+    if not zipfile.is_zipfile(src):
+        raise zipfile.BadZipFile(f"File {src.name} is not a valid ZIP/.3mf archive")
+
+    dst = Path(out_path) if out_path is not None else src
+
+    entries: list[tuple[str, int, bytes]] = []
+    gcode_digests: dict[str, str] = {}
+    gcode_md5_targets: dict[str, tuple[str, bytes]] = {}
+
+    with zipfile.ZipFile(src, "r") as zin:
+        for info in zin.infolist():
+            name = info.filename
+            if not _is_safe_zip_member(name):
+                raise ValueError(f"Unsafe ZIP entry path in archive: {name!r}")
+            payload = _read_zip_member_bounded(zin, name, _MAX_GCODE_BYTES)
+            entries.append((name, info.compress_type, payload))
+            low = name.lower()
+            if low.startswith("metadata/plate_") and low.endswith(".gcode"):
+                digest = hashlib.md5(payload, usedforsecurity=False).hexdigest().upper()
+                gcode_digests[name] = digest
+                gcode_md5_targets[f"{low}.md5"] = (f"{name}.md5", digest.encode("ascii"))
+
+    if not gcode_digests:
+        raise ValueError(f"Archive {src.name} contains no Metadata/plate_*.gcode entries")
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        written_md5_lowers: set[str] = set()
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for name, comp_type, payload in entries:
+                low = name.lower()
+                if low in gcode_md5_targets:
+                    if low in written_md5_lowers:
+                        continue
+                    target_name, md5_bytes = gcode_md5_targets[low]
+                    zout.writestr(
+                        target_name,
+                        md5_bytes,
+                        compress_type=comp_type
+                        if comp_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                        else zipfile.ZIP_DEFLATED,
+                    )
+                    written_md5_lowers.add(low)
+                else:
+                    zout.writestr(
+                        name,
+                        payload,
+                        compress_type=comp_type
+                        if comp_type in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                        else zipfile.ZIP_DEFLATED,
+                    )
+            for md5_low, (target_name, md5_bytes) in gcode_md5_targets.items():
+                if md5_low not in written_md5_lowers:
+                    zout.writestr(target_name, md5_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return gcode_digests
+
+
+def _extract_project_printer_hints(raw_bytes: bytes) -> tuple[str, str]:
+    """Return ``(printer_model, printer_settings_id)`` from ``project_settings.config``."""
+    try:
+        cfg = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "", ""
+    if not isinstance(cfg, dict):
+        return "", ""
+    pm = _extract_first_scalar(cfg.get("printer_model"))
+    psid = _extract_first_scalar(cfg.get("printer_settings_id"))
+    return (
+        pm.strip() if isinstance(pm, str) else "",
+        psid.strip() if isinstance(psid, str) else "",
+    )
+
+
 def parse_sliced_3mf(
     plate_path: Path | str,
     *,
     model_sha256: str | None = None,
     profile: CalibrationProfile | None = None,
+    preset: SlicerPreset = "standard",
+    strict_p2s_checks: bool | None = None,
 ) -> SlicerQAReport:
     """Parse a sliced Bambu ``.gcode.3mf`` archive into a validated ``SlicerQAReport``."""
+    if preset not in VALID_SLICER_PRESETS:
+        raise ValueError(
+            f"Invalid slicer preset {preset!r}; expected one of {sorted(VALID_SLICER_PRESETS)}"
+        )
+
     p_path = Path(plate_path)
     if not p_path.is_file():
         raise FileNotFoundError(f"Sliced 3MF archive not found: {p_path}")
@@ -1065,18 +1257,14 @@ def parse_sliced_3mf(
     try:
         with zipfile.ZipFile(p_path, "r") as zf:
             names = zf.namelist()
+            name_by_lower: dict[str, str] = {}
             for name in names:
                 if not _is_safe_zip_member(name):
                     raise ValueError(f"Unsafe ZIP entry path in archive: {name!r}")
+                name_by_lower.setdefault(name.lower(), name)
 
-            slice_info_name = next(
-                (n for n in names if n.lower() == "metadata/slice_info.config"),
-                None,
-            )
-            project_settings_name = next(
-                (n for n in names if n.lower() == "metadata/project_settings.config"),
-                None,
-            )
+            slice_info_name = name_by_lower.get("metadata/slice_info.config")
+            project_settings_name = name_by_lower.get("metadata/project_settings.config")
             gcode_names = sorted(
                 n
                 for n in names
@@ -1131,9 +1319,12 @@ def parse_sliced_3mf(
                 bbox_map.update(_parse_plate_json_bboxes(pj_bytes))
             plate_objects = _merge_plate_objects(xml_plate_objects, bbox_map)
 
+            ps_printer_model = ""
+            ps_printer_settings_id = ""
             if project_settings_name is not None:
                 ps_bytes = _read_zip_member_bounded(zf, project_settings_name, _MAX_XML_BYTES)
                 warnings.extend(_parse_project_settings_warnings(ps_bytes, profile=profile))
+                ps_printer_model, ps_printer_settings_id = _extract_project_printer_hints(ps_bytes)
 
             used_materials = [
                 f.material
@@ -1164,6 +1355,7 @@ def parse_sliced_3mf(
             gcode_filament_slots: set[int] = set()
             flush_mm_by_slot: dict[int, float] = {}
             prime_tower_mm_by_slot: dict[int, float] = {}
+            per_plate_gcode: list[tuple[str, _GcodeParseResult, str, str | None]] = []
 
             for gcode_name in gcode_names:
                 g_info = zf.getinfo(gcode_name)
@@ -1172,8 +1364,26 @@ def parse_sliced_3mf(
                         f"{gcode_name} exceeds G-code size cap ({g_info.file_size} bytes)"
                     )
                 with zf.open(gcode_name, "r") as raw_stream:
-                    text_stream = io.TextIOWrapper(raw_stream, encoding="utf-8", errors="replace")
+                    hashing_stream = _HashingBufferedStream(raw_stream, max_bytes=_MAX_GCODE_BYTES)
+                    text_stream = io.TextIOWrapper(
+                        cast(BinaryIO, hashing_stream), encoding="utf-8", errors="replace"
+                    )
                     parsed_gc = _parse_gcode_lines_detailed(text_stream)
+                    text_stream.detach()
+                    hashing_stream.drain()
+                    actual_md5 = hashing_stream.hexdigest().upper()
+
+                md5_member = name_by_lower.get(f"{gcode_name.lower()}.md5")
+                declared_md5: str | None = None
+                if md5_member is not None:
+                    declared_md5 = (
+                        _read_zip_member_bounded(zf, md5_member, 4096)
+                        .decode("utf-8", errors="replace")
+                        .strip()
+                    )
+
+                per_plate_gcode.append((gcode_name, parsed_gc, actual_md5, declared_md5))
+
                 if slicer_version is None and parsed_gc.version is not None:
                     slicer_version = parsed_gc.version
                 layer_count += parsed_gc.layer_count
@@ -1186,6 +1396,83 @@ def parse_sliced_3mf(
                     flush_mm_by_slot[slot_k] = flush_mm_by_slot.get(slot_k, 0.0) + mm_v
                 for slot_k, mm_v in parsed_gc.prime_tower_mm_by_slot.items():
                     prime_tower_mm_by_slot[slot_k] = prime_tower_mm_by_slot.get(slot_k, 0.0) + mm_v
+
+            has_bambu_plate_artifacts = any(
+                low == "metadata/filament_sequence.json"
+                or (
+                    low.startswith(("metadata/plate_", "metadata/top_", "metadata/pick_"))
+                    and low.endswith(".png")
+                )
+                for low in name_by_lower
+            )
+            is_real_slicer_output = has_bambu_plate_artifacts or any(
+                pg.has_config_block
+                or pg.has_executable_block
+                or pg.has_p2s_start_gcode
+                or pg.has_foreign_machine_banner
+                for _, pg, _, _ in per_plate_gcode
+            )
+            enforce_real_checks = (
+                strict_p2s_checks if strict_p2s_checks is not None else is_real_slicer_output
+            )
+            if profile is not None:
+                target_is_p2s = "p2s" in profile.printer_model.lower()
+            elif ps_printer_model or ps_printer_settings_id:
+                target_is_p2s = "p2s" in f"{ps_printer_model} {ps_printer_settings_id}".lower()
+            else:
+                target_is_p2s = True
+
+            for gcode_name, parsed_gc, actual_md5, declared_md5 in per_plate_gcode:
+                if declared_md5 is not None:
+                    if not _MD5_HEX_RE.match(declared_md5) or not hmac.compare_digest(
+                        declared_md5.upper(), actual_md5
+                    ):
+                        warnings.append(
+                            SlicerWarning(
+                                code="GCODE_MD5_MISMATCH",
+                                message=(
+                                    f"{gcode_name}.md5 digest mismatch: "
+                                    f"declared={declared_md5!r}, actual={actual_md5!r}. "
+                                    "Run recompute_plate_gcode_md5() after editing G-code."
+                                ),
+                                severity=Severity.CRITICAL,
+                                is_hard_fail=True,
+                            )
+                        )
+                elif enforce_real_checks:
+                    warnings.append(
+                        SlicerWarning(
+                            code="GCODE_MD5_MISSING",
+                            message=(
+                                f"Real slicer archive is missing {gcode_name}.md5 integrity "
+                                "sidecar; run recompute_plate_gcode_md5() before LAN upload."
+                            ),
+                            severity=Severity.WARN,
+                            is_hard_fail=False,
+                        )
+                    )
+
+                if enforce_real_checks and (strict_p2s_checks is True or target_is_p2s):
+                    missing_parts: list[str] = []
+                    if not parsed_gc.has_p2s_start_gcode:
+                        missing_parts.append("';======== P2S start gcode' header")
+                    if not parsed_gc.has_bed_heat_m140:
+                        missing_parts.append("bed heating command (M140 S>0)")
+                    if not parsed_gc.has_nozzle_heat_m109:
+                        missing_parts.append("nozzle heating command (M109 S>0)")
+                    if missing_parts:
+                        warnings.append(
+                            SlicerWarning(
+                                code="MACHINE_START_GCODE_MISMATCH",
+                                message=(
+                                    f"{gcode_name} failed P2S start G-code verification: missing "
+                                    + ", ".join(missing_parts)
+                                    + " (possible non-P2S or fallback slicer profile)."
+                                ),
+                                severity=Severity.CRITICAL,
+                                is_hard_fail=True,
+                            )
+                        )
     except (
         ET.ParseError,
         zipfile.BadZipFile,
@@ -1220,23 +1507,28 @@ def parse_sliced_3mf(
             )
     gcode_integrated_waste_g = sum(gcode_waste_g_by_slot.values())
 
-    if sum_flush_g > 0.0:
-        total_flush_g = round(sum_flush_g, 4)
-    elif gcode_flush_g > 0.0:
-        total_flush_g = round(gcode_flush_g, 4)
-    elif gcode_integrated_waste_g > 0.0:
+    # Priority: 1. real G-code FLUSH_START/VFLUSH_START/Prime tower integration,
+    # 2. G-code header flush comment, 3. legacy mock XML flush_g attribute fallback.
+    if gcode_integrated_waste_g > 0.0:
         total_flush_g = round(gcode_integrated_waste_g, 4)
         filaments = [
             f.model_copy(update={"flush_g": round(gcode_waste_g_by_slot.get(f.slot, 0.0), 4)})
             for f in filaments
         ]
+    elif gcode_flush_g > 0.0:
+        total_flush_g = round(gcode_flush_g, 4)
+    elif sum_flush_g > 0.0:
+        total_flush_g = round(sum_flush_g, 4)
     else:
         total_flush_g = 0.0
 
     if weight_meta_g > 0.0:
         total_weight_g = round(weight_meta_g, 4)
     elif sum_used_g > 0.0:
-        total_weight_g = round(sum_used_g + (sum_flush_g if sum_flush_g > 0.0 else 0.0), 4)
+        add_legacy_flush = (
+            sum_flush_g if (gcode_integrated_waste_g == 0.0 and sum_flush_g > 0.0) else 0.0
+        )
+        total_weight_g = round(sum_used_g + add_legacy_flush, 4)
     else:
         total_weight_g = round(gcode_weight_g, 4)
 
@@ -1285,6 +1577,26 @@ def parse_sliced_3mf(
                 is_hard_fail=False,
             )
         )
+
+    if preset == "fit_coupon_rd":
+        exceeded: list[str] = []
+        if estimated_time_s > FIT_COUPON_MAX_TIME_S:
+            exceeded.append(f"time {estimated_time_s} s > {FIT_COUPON_MAX_TIME_S} s (15 min)")
+        if total_weight_g > FIT_COUPON_MAX_WEIGHT_G:
+            exceeded.append(f"filament {total_weight_g:.2f} g > {FIT_COUPON_MAX_WEIGHT_G:.1f} g")
+        if exceeded:
+            warnings.append(
+                SlicerWarning(
+                    code="COUPON_BUDGET_EXCEEDED",
+                    message=(
+                        "Fit-Test Coupon exceeds fast-coupon budget ("
+                        + ", ".join(exceeded)
+                        + "). Trim the coupon to only the mating feature (<= 15 min / <= 15 g)."
+                    ),
+                    severity=Severity.WARN,
+                    is_hard_fail=False,
+                )
+            )
 
     has_hard_fail = has_floating or any(w.is_hard_fail for w in warnings)
     if has_hard_fail:
@@ -1711,251 +2023,6 @@ def _translate_3mf_to_plate_frame(
 
 
 # ---------------------------------------------------------------------------
-# Auto-flattened Bambu Lab P2S profile pipeline (no base template required)
-# ---------------------------------------------------------------------------
-def _find_bambu_profiles_dir(cli: Path) -> Path | None:
-    """Locate bundled ``Resources/profiles/BBL`` relative to the detected Bambu Studio CLI."""
-    candidates = [
-        cli.parent.parent / "Resources" / "profiles" / "BBL",
-        cli.parent / "resources" / "profiles" / "BBL",
-        cli.parent.parent / "resources" / "profiles" / "BBL",
-    ]
-    for cand in candidates:
-        if (
-            (cand / "machine").is_dir()
-            and (cand / "process").is_dir()
-            and (cand / "filament").is_dir()
-        ):
-            return cand.resolve()
-    return None
-
-
-def _deep_merge_profile_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    """Merge Bambu profile JSON dictionaries (deep-merging nested dicts, replacing lists)."""
-    merged = dict(base)
-    for key, val in overlay.items():
-        if isinstance(val, dict) and isinstance(merged.get(key), dict):
-            merged[key] = _deep_merge_profile_dicts(merged[key], val)
-        else:
-            merged[key] = val
-    return merged
-
-
-def _resolve_bambu_profile_chain(
-    profiles_root: Path,
-    category: str,
-    profile_name_or_filename: str,
-) -> dict[str, Any]:
-    """Recursively flatten a Bambu profile's ``inherits`` and ``include`` chains."""
-    cat_dir = profiles_root / category
-    chain: list[dict[str, Any]] = []
-    cur: str | None = profile_name_or_filename
-    seen: set[str] = set()
-
-    while cur and len(chain) < 24:
-        fname = cur if cur.endswith(".json") else f"{cur}.json"
-        if fname in seen:
-            break
-        seen.add(fname)
-        prof_path = cat_dir / fname
-        if not prof_path.is_file():
-            if not chain:
-                raise FileNotFoundError(f"Bundled Bambu profile not found: {prof_path}")
-            break
-        data = json.loads(prof_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError(f"Bambu profile root must be a JSON object: {prof_path}")
-        chain.append(data)
-        parent = data.get("inherits")
-        cur = parent.strip() if isinstance(parent, str) and parent.strip() else None
-
-    flattened: dict[str, Any] = {}
-    for layer in reversed(chain):
-        includes = layer.get("include")
-        if isinstance(includes, list):
-            for inc_name in includes:
-                if not isinstance(inc_name, str) or not inc_name.strip():
-                    continue
-                inc_fname = inc_name if inc_name.endswith(".json") else f"{inc_name}.json"
-                inc_path = cat_dir / inc_fname
-                if not inc_path.is_file():
-                    continue
-                inc_data = json.loads(inc_path.read_text(encoding="utf-8"))
-                if isinstance(inc_data, dict):
-                    filtered_inc = {
-                        k: v for k, v in inc_data.items() if k not in _PROFILE_META_KEYS
-                    }
-                    flattened = _deep_merge_profile_dicts(flattened, filtered_inc)
-
-        own_clean = {k: v for k, v in layer.items() if k not in {"inherits", "include"}}
-        flattened = _deep_merge_profile_dicts(flattened, own_clean)
-
-    # Preserve "from": "system" and "instantiation": "true" (prevents CLI rc=251 / rc=239)
-    flattened["from"] = "system"
-    flattened["instantiation"] = "true"
-    return flattened
-
-
-def _select_bambu_filament_profile(profiles_root: Path, material_label: str) -> str:
-    """Choose the matching bundled P2S filament profile JSON filename for ``material_label``."""
-    fil_dir = profiles_root / "filament"
-    norm = normalize_material_id(material_label)
-    candidates: list[str]
-    if norm == "petg_cf" or ("petg" in norm and "cf" in norm):
-        candidates = [_P2S_FILAMENT_PETG_CF_PROFILE, _P2S_FILAMENT_PETG_PROFILE]
-    elif "petg" in norm:
-        candidates = [_P2S_FILAMENT_PETG_PROFILE, _P2S_FILAMENT_PETG_CF_PROFILE]
-    elif "tpu" in norm:
-        candidates = [_P2S_FILAMENT_TPU_PROFILE, "Bambu TPU 95A @BBL P2S.json"]
-    elif "pla" in norm and "cf" in norm:
-        candidates = [_P2S_FILAMENT_PLA_CF_PROFILE, _P2S_FILAMENT_PLA_PROFILE]
-    else:
-        candidates = [_P2S_FILAMENT_PLA_PROFILE]
-
-    for cand in candidates:
-        if (fil_dir / cand).is_file():
-            return cand
-    return _P2S_FILAMENT_PLA_PROFILE
-
-
-def _inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list[str]]:
-    """Inspect ``model_settings.config`` & ``project_settings.config`` for AMS slot hints."""
-    if not threemf_path.is_file() or not zipfile.is_zipfile(threemf_path):
-        return 1, [], []
-    max_slot = 1
-    fil_types: list[str] = []
-    fil_colors: list[str] = []
-    try:
-        with zipfile.ZipFile(threemf_path, "r") as zf:
-            names = zf.namelist()
-            if any(not _is_safe_zip_member(n) for n in names):
-                return 1, [], []
-            ms_name = next(
-                (n for n in names if n.lower() == "metadata/model_settings.config"), None
-            )
-            ps_name = next(
-                (n for n in names if n.lower() == "metadata/project_settings.config"), None
-            )
-            if ms_name is not None:
-                ms_root = _safe_xml_fromstring(
-                    _read_zip_member_bounded(zf, ms_name, _MAX_XML_BYTES)
-                )
-                for meta in ms_root.iter("metadata"):
-                    if (meta.attrib.get("key") or "").strip().lower() == "extruder":
-                        slot = _parse_int(meta.attrib.get("value"), 0)
-                        if slot > max_slot:
-                            max_slot = slot
-            if ps_name is not None:
-                ps_data = json.loads(
-                    _read_zip_member_bounded(zf, ps_name, _MAX_XML_BYTES).decode("utf-8")
-                )
-                if isinstance(ps_data, dict):
-                    raw_types = ps_data.get("filament_type")
-                    if isinstance(raw_types, list):
-                        fil_types = [str(v).strip() for v in raw_types if str(v).strip()]
-                    raw_colors = ps_data.get("filament_colour")
-                    if isinstance(raw_colors, list):
-                        fil_colors = [str(v).strip() for v in raw_colors if str(v).strip()]
-    except (
-        ET.ParseError,
-        zipfile.BadZipFile,
-        zlib.error,
-        ValueError,
-        OSError,
-        json.JSONDecodeError,
-    ):
-        return 1, [], []
-    return max_slot, fil_types, fil_colors
-
-
-def _prepare_bambu_p2s_profile_args(
-    profiles_root: Path,
-    out_dir: Path,
-    *,
-    model_3mf: Path | None,
-    profile: CalibrationProfile | None,
-    print_sequence: str,
-) -> list[str]:
-    """Generate flattened P2S machine, process, and distinct-named filament JSON profiles."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    bed_type_str = "Textured PEI Plate"
-    xy_hole_comp = profile.xy_hole_compensation_mm if profile is not None else 0.0
-    xy_contour_comp = profile.xy_contour_compensation_mm if profile is not None else 0.0
-    elefant_foot = profile.elefant_foot_compensation_mm if profile is not None else 0.15
-    infill_pattern = profile.default_infill_pattern if profile is not None else "gyroid"
-    infill_density_pct = profile.default_infill_density_pct if profile is not None else 20
-
-    machine_cfg = _resolve_bambu_profile_chain(profiles_root, "machine", _P2S_MACHINE_PROFILE)
-    machine_cfg["curr_bed_type"] = bed_type_str
-    machine_cfg["extruder_clearance_radius"] = f"{EXTRUDER_CLEARANCE_RADIUS_MM:g}"
-    machine_cfg["extruder_clearance_max_radius"] = f"{EXTRUDER_CLEARANCE_RADIUS_MM:g}"
-    machine_cfg["extruder_clearance_height_to_rod"] = f"{EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM:g}"
-    machine_cfg["extruder_clearance_dist_to_rod"] = f"{EXTRUDER_CLEARANCE_DIST_TO_ROD_MM:g}"
-    machine_path = out_dir / "p2s_machine.json"
-    machine_path.write_text(json.dumps(machine_cfg, indent=2), encoding="utf-8")
-
-    process_cfg = _resolve_bambu_profile_chain(profiles_root, "process", _P2S_PROCESS_PROFILE)
-    process_cfg["xy_hole_compensation"] = f"{xy_hole_comp:g}"
-    process_cfg["xy_contour_compensation"] = f"{xy_contour_comp:g}"
-    process_cfg["elefant_foot_compensation"] = f"{elefant_foot:g}"
-    process_cfg["sparse_infill_pattern"] = infill_pattern
-    process_cfg["sparse_infill_density"] = f"{infill_density_pct}%"
-    process_cfg["wall_loops"] = "3"
-    process_cfg["curr_bed_type"] = bed_type_str
-    process_cfg["print_sequence"] = print_sequence
-    process_path = out_dir / "p2s_process.json"
-    process_path.write_text(json.dumps(process_cfg, indent=2), encoding="utf-8")
-
-    max_slot = 1
-    model_types: list[str] = []
-    model_colors: list[str] = []
-    if model_3mf is not None and model_3mf.suffix.lower() == ".3mf":
-        max_slot, model_types, model_colors = _inspect_3mf_filament_hints(model_3mf)
-
-    profile_slots = (
-        {s.slot: (s.material_id, s.color_hex) for s in profile.ams_slots}
-        if profile is not None and profile.ams_slots
-        else {i + 1: pair for i, pair in enumerate(_DEFAULT_AMS_SLOTS)}
-    )
-    slot_count = max(max_slot, len(model_types), len(profile_slots), 1)
-
-    filament_paths: list[str] = []
-    for slot_idx in range(1, slot_count + 1):
-        default_mat, default_col = profile_slots.get(slot_idx, ("PLA", "#94A3B8"))
-        mat_label = (
-            model_types[slot_idx - 1]
-            if slot_idx - 1 < len(model_types) and model_types[slot_idx - 1]
-            else default_mat
-        )
-        raw_col = (
-            model_colors[slot_idx - 1]
-            if slot_idx - 1 < len(model_colors) and model_colors[slot_idx - 1]
-            else default_col
-        )
-        norm_col = _normalize_hex_color(raw_col) or default_col
-
-        fil_filename = _select_bambu_filament_profile(profiles_root, mat_label)
-        fil_cfg = _resolve_bambu_profile_chain(profiles_root, "filament", fil_filename)
-        base_name = str(fil_cfg.get("name") or Path(fil_filename).stem)
-        # Distinct name per slot prevents Bambu Studio CLI rc=156 duplicate-preset error
-        fil_cfg["name"] = f"{base_name} [Slot {slot_idx}]"
-        fil_cfg["filament_colour"] = [norm_col]
-        fil_cfg["default_filament_colour"] = [norm_col]
-
-        fil_path = out_dir / f"p2s_filament_slot_{slot_idx}.json"
-        fil_path.write_text(json.dumps(fil_cfg, indent=2), encoding="utf-8")
-        filament_paths.append(str(fil_path))
-
-    return [
-        "--load-settings",
-        f"{machine_path};{process_path}",
-        "--load-filaments",
-        ";".join(filament_paths),
-    ]
-
-
-# ---------------------------------------------------------------------------
 # Subprocess result.json structured error parsing & CLI execution
 # ---------------------------------------------------------------------------
 def _parse_cli_failure_warnings(
@@ -2068,6 +2135,8 @@ def run_slicer_qa(
     profile: CalibrationProfile | None = None,
     print_sequence: str = "by layer",
     arrange: bool = False,
+    preset: SlicerPreset = "standard",
+    overrides: SlicerProfileOverrides | None = None,
 ) -> SlicerQAReport:
     """Run headless Bambu Studio CLI slicing and return a validated ``SlicerQAReport``.
 
@@ -2075,6 +2144,10 @@ def run_slicer_qa(
     ``BambuStudio.app`` is not installed on the host.
     """
     seq_mode = _normalize_print_sequence(print_sequence)
+    if preset not in VALID_SLICER_PRESETS:
+        raise ValueError(
+            f"Invalid slicer preset {preset!r}; expected one of {sorted(VALID_SLICER_PRESETS)}"
+        )
     m_path = Path(model_path)
     if not m_path.is_file():
         raise FileNotFoundError(f"Model file not found: {m_path}")
@@ -2116,13 +2189,20 @@ def run_slicer_qa(
         # Build flattened P2S profile args BEFORE stripping embedded project_settings.config
         # so slot colors/types from model.3mf still flow into --load-filaments.
         profile_args: list[str] = []
-        if profiles_root is not None and (not use_template or seq_mode == "by object"):
+        if profiles_root is not None and (
+            not use_template
+            or seq_mode == "by object"
+            or preset != "standard"
+            or overrides is not None
+        ):
             profile_args = _prepare_bambu_p2s_profile_args(
                 profiles_root,
                 tmp_root / "profiles",
                 model_3mf=staged_input if staged_input.suffix.lower() == ".3mf" else None,
                 profile=profile,
                 print_sequence=seq_mode,
+                preset=preset,
+                overrides=overrides,
             )
 
         # Auto-translate canonical centered [-128, +128] CAD 3MF into Bambu [0, 256] plate coords
@@ -2216,13 +2296,27 @@ def run_slicer_qa(
 
         _atomic_copy_file(tmp_plate_out, plate_out)
 
-    return parse_sliced_3mf(plate_out, model_sha256=model_sha256, profile=profile)
+    return parse_sliced_3mf(
+        plate_out,
+        model_sha256=model_sha256,
+        profile=profile,
+        preset=preset,
+    )
 
 
 __all__ = [
+    "SlicerPreset",
+    "SlicerProfileOverrides",
+    "_find_bambu_profiles_dir",
+    "_inspect_3mf_filament_hints",
+    "_prepare_bambu_p2s_profile_args",
+    "_resolve_bambu_profile_chain",
+    "_select_bambu_filament_profile",
+    "_set_profile_value",
     "detect_bambu_studio_cli",
     "extract_plate_objects_from_3mf",
     "inject_model_into_template",
     "parse_sliced_3mf",
+    "recompute_plate_gcode_md5",
     "run_slicer_qa",
 ]

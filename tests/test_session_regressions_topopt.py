@@ -140,6 +140,7 @@ class TestPostprocessConditioningRegressions:
     def test_langelaar_field_with_gray_base_and_top_crest_passes_tier1_qa(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("mcubes")
         spec_dict = _symmetric_bridge_spec(
             domain_mm=(48.0, 24.0, 20.0),
             voxel_size_mm=2.4,
@@ -259,6 +260,7 @@ class TestSolverSpeedupAndEtaRegressions:
     def test_perturbation_rhs_channels_use_looser_cg_rtol(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("pyamg")
         import harness.topopt.solver as solver_mod
 
         real_cg = solver_mod.scipy_cg
@@ -433,6 +435,7 @@ class TestTrueSymmetryDomainFEM:
     def test_half_and_quarter_domain_fem_match_full_reference_with_reduced_dofs(
         self, pert: bool
     ) -> None:
+        pytest.importorskip("pyamg")
         out_full = solve_topology_optimization(
             TopOptSpec.model_validate(
                 _symmetric_bridge_spec(
@@ -494,6 +497,7 @@ class TestTrueSymmetryDomainFEM:
             assert float(np.mean(np.abs(reduced.xi - out_full.xi))) < 1e-3
 
     def test_symmetry_voxel_relief_and_incompatible_bc_safe_fallback(self) -> None:
+        pytest.importorskip("pyamg")
         # 1. Voxel-cap relief: 16x16x10 = 2,560 > 2,000, but half-X = 1,280 <= 2,000
         with pytest.raises(Exception, match="exceeds max_voxels"):
             TopOptSpec.model_validate(
@@ -574,6 +578,7 @@ class TestMeshRegionAndHybridPipeline:
     def test_mesh_region_supports_stl_3mf_step_and_preserves_cold_import_hygiene(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
         # 1. Generate real build123d STEP, binary STL, and 3MF region fixtures
         # Fixed mount block at X in [0, 4], Y in [0, 12], Z in [0, 10] -> 3MF
         fixed_box = trimesh.creation.box(extents=(4.0, 12.0, 10.0))
@@ -670,6 +675,8 @@ class TestMeshRegionAndHybridPipeline:
     def test_mcp_tool_wires_keep_in_keep_out_non_design_step_and_blocks_escape(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         proj_dir = create_project(
             slug="hybrid-wiring",
             goal="Hybrid CAD + TopOpt bracket",

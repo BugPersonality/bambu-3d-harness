@@ -26,7 +26,11 @@ from harness.printer.keychain import InMemoryCredentialStore, PrinterCredentials
 from harness.printer.local_auth import CallbackLocalAuthVerifier, LocalAuthResult
 from harness.printer.mock_adapter import MockP2SAdapter
 from harness.project import read_ledger, sha256_file
-from tests.factories import setup_staged_print_project, valid_png_bytes
+from tests.factories import (
+    log_valid_pass_review,
+    setup_staged_print_project,
+    valid_png_bytes,
+)
 
 
 def test_printer_setup_forbids_access_code_cli_flag_and_redacts_secrets(
@@ -226,7 +230,8 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
 ) -> None:
     parser = _build_parser()
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
-    ticket = stage_print_job(proj_dir, "v001", require_tier3_pass=False, repo_root=tmp_path)
+    log_valid_pass_review(proj_dir, iter_dir)
+    ticket = stage_print_job(proj_dir, "v001", repo_root=tmp_path)
     plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
     orig_plate_bytes = plate_path.read_bytes()
     expected_sha = sha256_file(plate_path)
@@ -376,8 +381,9 @@ def test_printer_execute_live_lan_requires_credentials_and_waits_for_pushall(
     # Ensure default HARNESS_PRINTER_MODE ("mock" / unset) NEVER silently falls back to Mock
     monkeypatch.delenv("HARNESS_PRINTER_MODE", raising=False)
 
-    pid, proj_dir, _iter_dir = setup_staged_print_project(tmp_path)
-    ticket = stage_print_job(proj_dir, "v001", require_tier3_pass=False, repo_root=tmp_path)
+    pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
+    log_valid_pass_review(proj_dir, iter_dir)
+    ticket = stage_print_job(proj_dir, "v001", repo_root=tmp_path)
     staged_path = proj_dir / ProjectFiles.PRINTS_DIR / ticket.ticket_id / PrintFiles.STAGED_JSON
     parser = _build_parser()
 

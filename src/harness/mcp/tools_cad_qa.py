@@ -2239,6 +2239,12 @@ def handle_log_critic_review(
     part_tag: str | None = None,
 ) -> types.CallToolResult:
     """Persist a Tier 3 ``CriticReviewRecord`` via fail-closed SHA-256 proof verification."""
+    if not server.is_tool_allowed_for_role("log_critic_review"):
+        return error_result(
+            f"log_critic_review is forbidden under MCP server role {server.server_role!r}.",
+            error_code="role_tool_forbidden",
+            details={"tool": "log_critic_review", "server_role": server.server_role},
+        )
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
     except (AssetSecurityError, FileNotFoundError) as exc:
@@ -2252,10 +2258,13 @@ def handle_log_critic_review(
     except ValueError as exc:
         return error_result(str(exc), error_code="review_invalid")
 
+    reviewer_role_stamp = f"critic-reviewer (mcp_role={server.server_role})"
+    review_actor = f"critic-reviewer:{server.server_role}"
     try:
         record = CriticReviewRecord.model_validate(
             {
                 "iteration": iteration,
+                "reviewer_role": reviewer_role_stamp,
                 "verdict": verdict,
                 "summary": summary,
                 "blind_read_description": blind_read_description,
@@ -2269,7 +2278,7 @@ def handle_log_critic_review(
         saved = log_review(
             proj_dir,
             record,
-            actor="critic-reviewer",
+            actor=review_actor,
             required_renders=RENDER_SHEET_NAMES,
         )
     except ReviewGuardError as exc:
@@ -2315,6 +2324,7 @@ def handle_log_critic_review(
     res_payload: dict[str, Any] = {
         "ok": True,
         "project_id": proj_dir.name,
+        "server_role": server.server_role,
         "review": saved.model_dump(mode="json"),
         "circuit_breaker": cb_dict,
     }

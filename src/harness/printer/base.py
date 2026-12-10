@@ -21,6 +21,7 @@ from typing import Final, final
 from harness.contracts import (
     AmsTrayInfo,
     CalibrationProfile,
+    CeremonyTier,
     HmsAlert,
     PrintChecklistAck,
     PrinterRunState,
@@ -30,6 +31,7 @@ from harness.contracts import (
 )
 from harness.guards.print_guard import (
     PrintGuardError,
+    Tier3ReviewWaiver,
     validate_ams_drying,
     verify_print_execution,
 )
@@ -189,6 +191,8 @@ class PrinterAdapter(ABC):
         use_ams: bool = True,
         ams_mapping: list[int] | None = None,
         raise_on_block: bool = False,
+        tier3_waiver: Tier3ReviewWaiver | None = None,
+        project_tier: CeremonyTier | None = None,
     ) -> SafetyGateResult:
         """Verify Pre-Flight safety gate (zero-TOCTOU), upload plate, and start the print job."""
         # Read bytes once BEFORE lock/gate to eliminate TOCTOU swaps between verify and upload
@@ -207,6 +211,8 @@ class PrinterAdapter(ABC):
                 checklist_ack,
                 telemetry,
                 plate_bytes=plate_bytes,
+                tier3_waiver=tier3_waiver,
+                project_tier=project_tier,
             )
             if not gate.allowed:
                 self._on_start_print_blocked(staged_ticket, gate)

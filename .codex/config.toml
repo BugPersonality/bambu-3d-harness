@@ -23,8 +23,5 @@ description = "Read-only scout for reusable 3D model analogs, verified mating sp
 config_file = ".agents/roles/research-scout.toml"
 
 [mcp_servers."3d-harness"]
-command = "/Users/danildubov/.local/bin/uv"
-args = ["--directory", "/Users/danildubov/Code/3d-harness", "run", "harness-mcp"]
-
-[mcp_servers."3d-harness".env]
-HARNESS_REPO_ROOT = "/Users/danildubov/Code/3d-harness"
+command = "uv"
+args = ["run", "harness-mcp"]

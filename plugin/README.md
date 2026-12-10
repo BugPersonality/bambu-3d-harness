@@ -17,15 +17,17 @@
   - `visual-critic-review` — независимый `fresh-context` критик (`Model="inherit"`), проверка `## Original User Request`, быстрые сечения `slices_only=True` и Circuit Breaker.
   - `print-postmortem-retro` — разбор фото, штангенциркуля и телеметрии P5 → `v+1` или подтверждённые человеком обновления `workshop/`.
 - **4 канонические роли (`agents/`)** — `research-scout`, `design-architect`, `cad-worker`, `critic-reviewer` с минимально необходимыми правами.
-- **MCP-сервер и 3D Studio App (`mcp_config.json` → `3d-harness_harness`)** — `17` модельных инструментов для CAD/QA/TopOpt/рендера/мониторинга и `13` аппаратных `app`-only инструментов (**30 всего**).
+- **MCP-сервер и 3D Studio App (`mcp_config.json` → `3d-harness_harness`)** — `17` модельных инструментов для CAD/QA/TopOpt/рендера/мониторинга и `14` аппаратных `app`-only инструментов (**31 всего**).
 - **Защитный хук `PreToolUse` (`hooks.json` + `hooks/pre_tool_guard.py`)** — механически блокирует правки в `LOCKED`-итерациях и `workshop/`, прямой обход по MQTT `:8883` / FTPS `:990` и ручное редактирование `~/.gemini/config/config.json`.
 
 ## Синхронизация и установка
 
-Из корня репозитория `/Users/danildubov/Code/3d-harness`:
+Из корня клонированного репозитория `bambu-3d-harness`:
 
 ```bash
 make sync-adapters
 make install-plugin
 make check
 ```
+
+Конфиги в репозитории не содержат персональных путей: `make install-plugin` сам записывает локальный путь к репозиторию в `~/.gemini/config/plugins/3d-harness/.repo_root` (при необходимости его можно переопределить через `HARNESS_REPO_ROOT`).

@@ -37,6 +37,7 @@ from harness.contracts import (
     StagedAmsDryTicket,
     StagedPrintTicket,
 )
+from harness.guards.print_guard import Tier3ReviewWaiver
 from harness.printer.edge_cv import EdgeDefectDetector, create_edge_defect_detector
 from harness.printer.keychain import MacOSKeychainStore
 from harness.printer.p2s_adapter import BambuP2SLanAdapter, MockP2SAdapter, PrinterAdapter
@@ -83,6 +84,9 @@ MODEL_VISIBLE_TOOL_NAMES: Final[tuple[str, ...]] = (
     "get_print_monitor_status",
     "pause_print",
     "open_studio",
+    "search_cad_library",
+    "get_cad_component",
+    "search_workshop_memory",
 )
 
 APP_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
@@ -100,6 +104,7 @@ APP_ONLY_TOOL_NAMES: Final[tuple[str, ...]] = (
     "app_skip_objects",
     "app_set_chamber_light",
     "app_acknowledge_watchdog_alert",
+    "app_waive_tier3_review",
 )
 APP_ONLY_TOOL_NAME_SET: Final[frozenset[str]] = frozenset(APP_ONLY_TOOL_NAMES)
 PHYSICAL_ACTUATION_TOOL_NAMES: Final[frozenset[str]] = frozenset(
@@ -110,7 +115,14 @@ PHYSICAL_ACTUATION_TOOL_NAMES: Final[frozenset[str]] = frozenset(
         "app_resume_print",
         "app_stop_print",
         "app_skip_objects",
+        "app_waive_tier3_review",
     }
+)
+ServerRole = Literal["all", "builder", "critic"]
+VALID_SERVER_ROLES: Final[tuple[ServerRole, ...]] = ("all", "builder", "critic")
+BUILDER_DISALLOWED_TOOL_NAMES: Final[frozenset[str]] = frozenset({"log_critic_review"})
+CRITIC_ALLOWED_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    {"get_iteration_evidence", "log_critic_review"}
 )
 _HEAD_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
 _HTML_TAG_RE: Final[re.Pattern[str]] = re.compile(r"<html(?:\s[^>]*)?>", re.IGNORECASE)
@@ -443,13 +455,19 @@ class HarnessFastMCP(FastMCP):
         adapter: PrinterAdapter,
         studio_html_path: Path | None,
         allow_missing_studio_html: bool,
+        server_role: ServerRole = "all",
     ) -> None:
+        if server_role not in VALID_SERVER_ROLES:
+            raise ValueError(
+                f"Invalid server_role {server_role!r}; expected one of {VALID_SERVER_ROLES}"
+            )
         super().__init__(name)
         self.repo_root: Path = repo_root
         self.asset_server: LoopbackAssetServer = asset_server
         self.adapter: PrinterAdapter = adapter
         self.studio_html_path: Path | None = studio_html_path
         self.allow_missing_studio_html: bool = allow_missing_studio_html
+        self.server_role: ServerRole = server_role
         self._startup_git_head, self._startup_src_mtime = capture_source_fingerprint(repo_root)
         self._staged_ams_dry_lock = threading.Lock()
         self._staged_ams_dry_by_project: dict[str | None, StagedAmsDryTicket] = {}
@@ -461,6 +479,30 @@ class HarnessFastMCP(FastMCP):
             weakref.WeakKeyDictionary()
         )
         self._app_tool_handlers: dict[str, Callable[..., types.CallToolResult]] = {}
+        self._tier3_waivers_lock = threading.Lock()
+        self._tier3_waivers: dict[tuple[str, str], Tier3ReviewWaiver] = {}
+
+    def is_tool_allowed_for_role(self, tool_name: str) -> bool:
+        """Return True iff ``tool_name`` is permitted under ``self.server_role``."""
+        if self.server_role == "all":
+            return True
+        if self.server_role == "builder":
+            return tool_name not in BUILDER_DISALLOWED_TOOL_NAMES
+        if self.server_role == "critic":
+            return tool_name in CRITIC_ALLOWED_TOOL_NAMES
+        return False
+
+    def register_tier3_waiver(self, waiver: Tier3ReviewWaiver) -> None:
+        """Record an authenticated in-memory ``Tier3ReviewWaiver`` (unforgeable on disk)."""
+        if waiver.ui_authenticated is not True or waiver.issued_by_tool != "app_waive_tier3_review":
+            raise PermissionError("Refusing to register unauthenticated Tier3ReviewWaiver")
+        with self._tier3_waivers_lock:
+            self._tier3_waivers[(waiver.project_id, waiver.ticket_id)] = waiver
+
+    def get_tier3_waiver(self, project_id: str, ticket_id: str) -> Tier3ReviewWaiver | None:
+        """Return authenticated ``Tier3ReviewWaiver`` for ``(project_id, ticket_id)``, if any."""
+        with self._tier3_waivers_lock:
+            return self._tier3_waivers.get((project_id, ticket_id))
 
     def _current_mcp_session(self) -> Any | None:
         """Return active MCP ``ServerSession`` for the current request, or ``None``."""
@@ -544,6 +586,12 @@ class HarnessFastMCP(FastMCP):
         arguments: Mapping[str, Any] | None = None,
     ) -> types.CallToolResult:
         """Dispatch an allowlisted ``app_*`` handler for authenticated standalone HTTP calls."""
+        if not self.is_tool_allowed_for_role(tool_name):
+            return error_result(
+                f"Tool {tool_name!r} is disabled under server_role={self.server_role!r}.",
+                error_code="role_tool_forbidden",
+                details={"tool": tool_name, "server_role": self.server_role},
+            )
         if tool_name not in APP_ONLY_TOOL_NAME_SET:
             return error_result(
                 f"Tool {tool_name!r} is not an allowlisted 3D Studio UI action.",
@@ -583,15 +631,21 @@ class HarnessFastMCP(FastMCP):
         return handler(*bound.args, **bound.kwargs)
 
     async def list_tools(self) -> list[types.Tool]:
-        """List MCP tools; omit all ``APP_ONLY_TOOL_NAMES`` for non-UI clients."""
-        tools = await super().list_tools()
+        """List MCP tools filtered by ``server_role`` and MCP UI capability."""
+        tools = [t for t in await super().list_tools() if self.is_tool_allowed_for_role(t.name)]
         session = self._current_mcp_session()
         if not self.is_ui_capable_session(session):
             return [t for t in tools if t.name not in APP_ONLY_TOOL_NAME_SET]
         return tools
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
-        """Execute an MCP tool with strict capability + UI session token gating on ``app_*``."""
+        """Execute an MCP tool with strict ``server_role`` and UI session token gating."""
+        if not self.is_tool_allowed_for_role(name):
+            return error_result(
+                f"Tool {name!r} is not permitted under MCP server role {self.server_role!r}.",
+                error_code="role_tool_forbidden",
+                details={"tool": name, "server_role": self.server_role},
+            )
         if name in APP_ONLY_TOOL_NAME_SET:
             session = self._current_mcp_session()
             if not self.is_ui_capable_session(session):
@@ -856,6 +910,8 @@ __all__ = [
     "APP_ONLY_META",
     "APP_ONLY_TOOL_NAMES",
     "APP_ONLY_TOOL_NAME_SET",
+    "BUILDER_DISALLOWED_TOOL_NAMES",
+    "CRITIC_ALLOWED_TOOL_NAMES",
     "FALLBACK_STUDIO_HTML",
     "MAX_ARTIFACT_B64_RAW_BYTES",
     "MAX_MODEL_TOOL_RESULT_BYTES",
@@ -865,7 +921,9 @@ __all__ = [
     "STUDIO_PANE_META",
     "UI_TOKEN_ARG_KEY",
     "UI_TOKEN_META_NAME",
+    "VALID_SERVER_ROLES",
     "HarnessFastMCP",
+    "ServerRole",
     "build_default_adapter",
     "capture_source_fingerprint",
     "check_server_staleness",

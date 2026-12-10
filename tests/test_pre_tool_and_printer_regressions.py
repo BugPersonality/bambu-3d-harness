@@ -279,6 +279,7 @@ def test_printer_adapter_template_method_enforces_print_and_ams_gates(tmp_path: 
         total_weight_g=10.0,
         tier1_qa_ok=True,
         tier2_slice_ok=True,
+        tier3_review_verdict=ReviewVerdict.PASS,
         air_quality_advisory="PLA Basic in 15 m² study.",
     )
     full_ack = PrintChecklistAck(

@@ -26,6 +26,7 @@ from harness.contracts import (
     PrintChecklistAck,
     PrinterConnectionMode,
     PrinterRunState,
+    ReviewVerdict,
     Severity,
     StagedPrintTicket,
 )
@@ -65,6 +66,7 @@ def _make_ticket(plate_path: Path) -> StagedPrintTicket:
         total_weight_g=14.2,
         tier1_qa_ok=True,
         tier2_slice_ok=True,
+        tier3_review_verdict=ReviewVerdict.PASS,
         air_quality_advisory="PLA Basic in 15 m² study: run HEPA H13 purifier.",
     )
 

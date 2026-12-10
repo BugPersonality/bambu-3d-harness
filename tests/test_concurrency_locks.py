@@ -43,6 +43,7 @@ from harness.project import (
 from harness.studio_state import read_feedback_pins
 from tests.factories import (
     full_checklist_ack_dict,
+    log_valid_pass_review,
     setup_isolated_workspace,
     setup_staged_print_project,
     write_dummy_studio_html,
@@ -147,8 +148,9 @@ def test_concurrent_print_double_start_and_stage_phase_race(tmp_path: Path) -> N
     adapter = MockP2SAdapter()
 
     with create_mcp_server(repo_root=repo, adapter=adapter, studio_html_path=html) as srv:
-        pid, proj_dir, _iter_dir = setup_staged_print_project(repo)
-        st = tools_printer.handle_stage_print_job(srv, pid, "v001", require_tier3_pass=False)
+        pid, proj_dir, iter_dir = setup_staged_print_project(repo)
+        log_valid_pass_review(proj_dir, iter_dir)
+        st = tools_printer.handle_stage_print_job(srv, pid, "v001")
         assert not st.isError and st.structuredContent is not None
         print_id = st.structuredContent["ticket"]["ticket_id"]
 
@@ -164,7 +166,7 @@ def test_concurrent_print_double_start_and_stage_phase_race(tmp_path: Path) -> N
 
         def _stage() -> None:
             barrier.wait()
-            tools_printer.handle_stage_print_job(srv, pid, "v001", require_tier3_pass=False)
+            tools_printer.handle_stage_print_job(srv, pid, "v001")
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             start_futs = [pool.submit(_start) for _ in range(4)]
@@ -366,6 +368,7 @@ def test_lan_adapter_actuation_lock_serializes_print_and_drying(
         required_ams_slots=[1],
         tier1_qa_ok=True,
         tier2_slice_ok=True,
+        tier3_review_verdict=ReviewVerdict.PASS,
         air_quality_advisory="PLA Basic in 15 m² study.",
     )
     ack = PrintChecklistAck(

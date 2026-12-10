@@ -29,6 +29,7 @@ from harness.project import read_ledger, sha256_file
 from harness.validators.slicer_qa import parse_sliced_3mf
 from tests.factories import (
     full_checklist_ack_dict,
+    log_valid_pass_review,
     mcp_session,
     setup_staged_print_project,
 )
@@ -237,6 +238,7 @@ async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
     monkeypatch.setenv("HARNESS_WATCHDOG_ADVISORY_ONLY", "0")
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
     _inject_multi_object_plate(iter_dir, proj_dir)
+    log_valid_pass_review(proj_dir, iter_dir)
     adapter = MockP2SAdapter()
 
     with create_mcp_server(
@@ -248,7 +250,7 @@ async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
             # Stage multi-object print -> StagedPrintTicket carries plate_objects!
             stage_res = await session.call_tool(
                 "stage_print_job",
-                {"project_id": pid, "iteration": "v001", "require_tier3_pass": False},
+                {"project_id": pid, "iteration": "v001"},
             )
             assert not stage_res.isError and stage_res.structuredContent is not None
             ticket_dict = stage_res.structuredContent["ticket"]
@@ -645,6 +647,7 @@ async def test_app_skip_objects_pre_skipped_union_back_to_back_and_project_misma
     """MEDIUM #6 & LOW #11: pre-skipped objects, stale telemetry union, & ticket mismatch."""
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
     _inject_multi_object_plate(iter_dir, proj_dir)
+    log_valid_pass_review(proj_dir, iter_dir)
 
     # Custom adapter simulating LAN where skip_objects does NOT immediately echo s_obj in telemetry
     class _StaleSkipEchoAdapter(MockP2SAdapter):
@@ -665,7 +668,7 @@ async def test_app_skip_objects_pre_skipped_union_back_to_back_and_project_misma
         async with mcp_session(server) as session:
             stage_res = await session.call_tool(
                 "stage_print_job",
-                {"project_id": pid, "iteration": "v001", "require_tier3_pass": False},
+                {"project_id": pid, "iteration": "v001"},
             )
             assert not stage_res.isError and stage_res.structuredContent is not None
             print_id = str(stage_res.structuredContent["ticket"]["ticket_id"])

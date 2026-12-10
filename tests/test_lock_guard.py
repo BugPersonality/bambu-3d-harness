@@ -80,7 +80,7 @@ def test_lock_guard_blocks_parent_delete_apfs_case_and_outbound_escape_symlinks(
     tmp_path: Path,
     locked_project_fixture: tuple[Path, Path, Path],
 ) -> None:
-    proj_dir, v1, _v2 = locked_project_fixture
+    proj_dir, _v1, _v2 = locked_project_fixture
 
     # 7. Parent deletion check (for_delete=True) blocks deleting iterations/ -> DENIED
     res_del_parent = check_path_lock(proj_dir / ProjectFiles.ITERATIONS_DIR, for_delete=True)
@@ -95,19 +95,30 @@ def test_lock_guard_blocks_parent_delete_apfs_case_and_outbound_escape_symlinks(
     assert res_proj_rel.allowed is False and res_proj_rel.locked is True
 
     # 7d. B6: Symlink INSIDE locked v001 pointing OUTSIDE project (relative + project_dir) -> DENIED
+    # (Create outbound symlinks on a fresh project before OS 0o555 lock seals the directory.)
+    sym_proj = create_project(
+        slug="lock-symlink-escape",
+        goal="Verify lock_guard blocks outbound symlinks inside locked iteration",
+        projects_dir=tmp_path / "sym_projects",
+        date_str="2026-12-09",
+    )
+    sym_v1 = next_iteration(sym_proj, summary="With symlinks", repo_root=tmp_path)
+    (sym_v1 / IterationFiles.MODEL_PY).write_text("print('v1')\n", encoding="utf-8")
     outside_file = tmp_path / "outside_target.py"
     outside_file.write_text("# external\n", encoding="utf-8")
-    escape_file_link = v1 / "escape.py"
+    escape_file_link = sym_v1 / "escape.py"
     escape_file_link.symlink_to(outside_file)
-    res_escape_rel = check_path_lock("iterations/v001/escape.py", project_dir=proj_dir)
-    assert res_escape_rel.allowed is False and res_escape_rel.locked is True
 
     # 7e. B6: Directory symlink INSIDE locked v001 pointing OUTSIDE, targeting child -> DENIED
     outside_dir = tmp_path / "outside_dir"
     outside_dir.mkdir()
-    escape_dir_link = v1 / "sub"
+    escape_dir_link = sym_v1 / "sub"
     escape_dir_link.symlink_to(outside_dir)
-    res_escape_child = check_path_lock(v1 / "sub" / "child.py")
+
+    lock_iteration(sym_proj, "v001", reason="Freeze with symlinks")
+    res_escape_rel = check_path_lock("iterations/v001/escape.py", project_dir=sym_proj)
+    assert res_escape_rel.allowed is False and res_escape_rel.locked is True
+    res_escape_child = check_path_lock(sym_v1 / "sub" / "child.py")
     assert res_escape_child.allowed is False and res_escape_child.locked is True
 
 

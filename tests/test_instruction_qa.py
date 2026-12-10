@@ -16,8 +16,11 @@ from harness.cad_lib.coupons import build_fit_test_coupon
 from harness.cad_lib.joints import apply_bottom_chamfer
 from harness.config import AGENTS_MD_MAX_LINES, SKILL_MD_MAX_LINES
 from harness.contracts import VqaCheckItem
+from harness.mcp.runtime import APP_ONLY_TOOL_NAMES
 from harness.memory.retro_harvest import _DEFECT_TO_CAL_RULE
 from harness.validators.instruction_qa import (
+    _HUMAN_ONLY_TOOL_MARKERS,
+    AGENTS_MD_MAX_BYTES,
     ALLOWED_PLUGIN_JSON_KEYS,
     EXPECTED_ROLES,
     EXPECTED_SKILLS,
@@ -46,7 +49,10 @@ def test_instruction_qa_passes_on_repo() -> None:
     assert report.ok, f"instruction_qa errors: {report.errors}"
     assert report.errors == []
     assert report.line_counts["AGENTS.md"] <= AGENTS_MD_MAX_LINES
-    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 4_800
+    assert AGENTS_MD_MAX_BYTES == 4_800
+    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= AGENTS_MD_MAX_BYTES
+    assert set(_HUMAN_ONLY_TOOL_MARKERS) == set(APP_ONLY_TOOL_NAMES)
+    assert len(_HUMAN_ONLY_TOOL_MARKERS) == 15
     assert report.line_counts["CLAUDE.md"] == 1
 
     for skill in EXPECTED_SKILLS:
@@ -189,15 +195,18 @@ def test_instruction_qa_rejects_orphan_reference_and_agents_violations(tmp_path:
     assert not res_hardcoded.ok
     assert any("portable kebab-case" in e for e in res_hardcoded.errors)
 
-    # 3. Over-budget AGENTS.md (> 100 lines) must fail
+    # 3. Over-budget AGENTS.md (> 100 lines / > 4,800 bytes) must fail
     agents_file.write_text(original_agents + ("\n- extra line" * 80) + "\n", encoding="utf-8")
     sync_adapters(repo_copy, check=False)
     res_len = run_instruction_qa(repo_copy)
     assert not res_len.ok
     assert any("100-line budget" in e for e in res_len.errors)
+    assert any("4800-byte size cap" in e for e in res_len.errors)
 
 
-def test_instruction_qa_rejects_unknown_plugin_key_and_calibration_drift(tmp_path: Path) -> None:
+def test_instruction_qa_rejects_unknown_plugin_key_calibration_ssot_and_personal_paths(
+    tmp_path: Path,
+) -> None:
     repo_copy = _copy_instruction_tree(tmp_path / "repo_cal")
 
     # 1. Unknown top-level key in plugin/plugin.json must fail
@@ -215,7 +224,8 @@ def test_instruction_qa_rejects_unknown_plugin_key_and_calibration_drift(tmp_pat
     pjson.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     assert run_instruction_qa(repo_copy).ok
 
-    # 2. SSOT: recalibrating PLA clearance in JSON does NOT break docs that don't cache numbers
+    # 2. SSOT JSON checks: recalibrating PLA clearance passes, but breaking xy_hole_compensation
+    #    or ams_pla_max_dry_temp_c > 50 C fails structurally!
     cal_path = repo_copy / "workshop" / "printer-calibration.json"
     orig_cal_text = cal_path.read_text(encoding="utf-8")
     cal_data = json.loads(orig_cal_text)
@@ -223,31 +233,43 @@ def test_instruction_qa_rejects_unknown_plugin_key_and_calibration_drift(tmp_pat
     cal_path.write_text(json.dumps(cal_data, indent=2) + "\n", encoding="utf-8")
     assert run_instruction_qa(repo_copy).ok
 
-    # 3. Safety guardrail drift (48 °C PLA-melt interlock) + stale cached clearance ARE caught
-    cal_data["ams_pla_max_dry_temp_c"] = 46.0
+    cal_data["xy_hole_compensation_mm"] = 0.15
     cal_path.write_text(json.dumps(cal_data, indent=2) + "\n", encoding="utf-8")
-    dfam_md = repo_copy / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
-    orig_dfam = dfam_md.read_text(encoding="utf-8")
-    dfam_md.write_text(
-        orig_dfam + "\nNote: PLA snug 0.18 mm clearance.\n",
+    res_cal = run_instruction_qa(repo_copy)
+    assert not res_cal.ok
+    assert any("xy_hole_compensation_mm must be 0.0" in e for e in res_cal.errors)
+
+    cal_data["xy_hole_compensation_mm"] = 0.0
+    cal_data["ams_pla_max_dry_temp_c"] = 55.0
+    cal_path.write_text(json.dumps(cal_data, indent=2) + "\n", encoding="utf-8")
+    res_dry = run_instruction_qa(repo_copy)
+    assert not res_dry.ok
+    assert any("ams_pla_max_dry_temp_c" in e for e in res_dry.errors)
+    cal_path.write_text(orig_cal_text, encoding="utf-8")
+    assert run_instruction_qa(repo_copy).ok
+
+    # 3. Hardcoded personal home path in tracked client config must fail
+    mcp_path = repo_copy / ".mcp.json"
+    orig_mcp = mcp_path.read_text(encoding="utf-8")
+    mcp_path.write_text(
+        orig_mcp.replace('"uv"', '"/Users/alice/.local/bin/uv"'),
         encoding="utf-8",
     )
     sync_adapters(repo_copy, check=False)
+    res_path = run_instruction_qa(repo_copy)
+    assert not res_path.ok
+    assert any("hardcoded personal home path" in e for e in res_path.errors)
+    mcp_path.write_text(orig_mcp, encoding="utf-8")
+    sync_adapters(repo_copy, check=False)
+    assert run_instruction_qa(repo_copy).ok
 
-    res_drift = run_instruction_qa(repo_copy)
-    assert not res_drift.ok
-    assert any("46 °C" in e for e in res_drift.errors)
-    assert any("0.24 mm" in e for e in res_drift.errors)
-
-    # Restore and verify role security checks (least-privilege MCP & zero human-only app tools)
-    cal_path.write_text(orig_cal_text, encoding="utf-8")
-    dfam_md.write_text(orig_dfam, encoding="utf-8")
+    # 4. Role security checks (least-privilege MCP & zero human-only app_* tools)
     scout_toml = repo_copy / ".agents" / "roles" / "research-scout.toml"
     orig_scout = scout_toml.read_text(encoding="utf-8")
     scout_toml.write_text(
         orig_scout.replace(
             '"mcp__3d-harness__get_print_monitor_status",',
-            '"mcp__3d-harness__app_start_print",',
+            '"mcp__3d-harness__app_pause_print",',
         ),
         encoding="utf-8",
     )
@@ -271,6 +293,20 @@ def test_installed_antigravity_plugin_bundle_is_valid() -> None:
     assert manifest.get("disabled", False) is False
     assert (installed_dir / manifest["logo"]).is_file()
     assert len(manifest["suggestedPrompts"]) == 3
+
+    # Enforce cross-checkout byte parity only when installed from this primary checkout
+    linked_root_file = installed_dir / ".repo_root"
+    is_same_checkout = (
+        Path(linked_root_file.read_text(encoding="utf-8").strip()).resolve() == REPO_ROOT.resolve()
+        if linked_root_file.is_file()
+        else (REPO_ROOT / ".git").is_dir()
+    )
+    if not is_same_checkout:
+        assert (installed_dir / "hooks.json").is_file()
+        assert (installed_dir / "hooks" / "pre_tool_guard.py").is_file()
+        assert (installed_dir / "mcp_config.json").is_file()
+        assert (installed_dir / "rules" / "AGENTS.md").is_file()
+        return
 
     assert (installed_dir / "hooks.json").read_bytes() == (
         REPO_ROOT / "plugin" / "hooks.json"
@@ -366,41 +402,10 @@ def test_documented_cad_vqa_and_defect_contracts_match_live_code() -> None:
         assert f"[{cal_id}]" in triage_doc, f"Missing [{cal_id}] in defect-triage.md"
 
 
-def test_instruction_qa_ssot_hole_compensation_and_no_shell_role_guard(tmp_path: Path) -> None:
-    """SSOT hole compensation lives in AGENTS.md + dfam-bambu-p2s; no-shell roles cannot uv run."""
+def test_instruction_qa_no_shell_role_guard(tmp_path: Path) -> None:
+    """Roles with antigravity_command_policy = 'off' cannot instruct themselves to run `uv run`."""
     repo_copy = _copy_instruction_tree(tmp_path / "repo_ssot_roles")
 
-    # 1. Contradicting xy_hole_compensation_mm in non-owner skill still fails non-contradiction
-    cad_md = repo_copy / ".agents" / "skills" / "parametric-cad-build123d" / "SKILL.md"
-    orig_cad = cad_md.read_text(encoding="utf-8")
-    cad_md.write_text(orig_cad + "\nOverride: xy_hole_compensation_mm = 0.15\n", encoding="utf-8")
-    sync_adapters(repo_copy, check=False)
-    res_contra = run_instruction_qa(repo_copy)
-    assert not res_contra.ok
-    assert any("contradicts xy_hole_compensation_mm = 0.0" in e for e in res_contra.errors)
-    # Sentence-final trailing period after 0.0 must NOT false-trigger contradiction
-    cad_md.write_text(orig_cad + "\nKeep xy_hole_compensation_mm = 0.0.\n", encoding="utf-8")
-    sync_adapters(repo_copy, check=False)
-    assert run_instruction_qa(repo_copy).ok
-    cad_md.write_text(orig_cad, encoding="utf-8")
-
-    # 2. Removing xy_hole_compensation_mm = 0.0 from SSOT owner dfam-bambu-p2s fails
-    dfam_md = repo_copy / ".agents" / "skills" / "dfam-bambu-p2s" / "SKILL.md"
-    orig_dfam = dfam_md.read_text(encoding="utf-8")
-    dfam_md.write_text(
-        orig_dfam.replace("xy_hole_compensation_mm = 0.0", "zero comp"),
-        encoding="utf-8",
-    )
-    sync_adapters(repo_copy, check=False)
-    res_owner = run_instruction_qa(repo_copy)
-    assert not res_owner.ok
-    assert any(
-        "dfam-bambu-p2s/SKILL.md must explicitly state xy_hole_compensation_mm = 0.0" in e
-        for e in res_owner.errors
-    )
-    dfam_md.write_text(orig_dfam, encoding="utf-8")
-
-    # 3. Role with antigravity_command_policy = "off" instructing itself to run `uv run` fails
     scout_toml = repo_copy / ".agents" / "roles" / "research-scout.toml"
     orig_scout = scout_toml.read_text(encoding="utf-8")
     scout_toml.write_text(

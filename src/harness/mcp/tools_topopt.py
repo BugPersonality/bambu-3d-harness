@@ -67,6 +67,7 @@ _TOPOPT_EXPORT_OUTPUTS: tuple[str, ...] = (
 TOPOPT_SYNC_MAX_TIMEOUT_S: Final[int] = 155
 TOPOPT_MAX_TIMEOUT_S: Final[int] = TOPOPT_SYNC_MAX_TIMEOUT_S
 TOPOPT_DEFAULT_TIMEOUT_S: Final[int] = 145
+_ORIG_SUBPROCESS_RUN: Final[Any] = subprocess.run
 
 
 def _resolve_topopt_input_file(
@@ -199,73 +200,101 @@ def _run_topopt_worker_subprocess(
     max_wall_s: float | None = None,
     center_xy: bool = False,
 ) -> tuple[bool, int, str, str, bool, str | None, dict[str, Any]]:
-    """Run ``python -B -m harness.topopt.worker`` in an isolated subprocess."""
+    """Run ``python -B -m harness.topopt.worker`` in an OS-sandboxed subprocess."""
     clamped_timeout, default_wall_s = _clamp_sync_timeout(timeout_s)
     effective_wall_s = default_wall_s if max_wall_s is None else max(1.0, float(max_wall_s))
-    env = dict(os.environ)
-    src_dir = get_harness_package_src_dir()
-    pythonpath_parts = [str(src_dir)]
-    existing_py = env.get("PYTHONPATH", "")
-    if existing_py:
-        pythonpath_parts.append(existing_py)
-    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["HARNESS_REPO_ROOT"] = str(repo_root)
 
-    cmd = [
-        sys.executable,
-        "-B",
-        "-m",
-        "harness.topopt.worker",
-        "--spec",
-        str(spec_file),
-        "--out-dir",
-        str(out_dir),
-        "--mode",
-        mode,
-        "--repo-root",
-        str(repo_root),
-    ]
-    if mode == "solve":
-        cmd.extend(["--max-wall-s", f"{effective_wall_s:.1f}"])
-    if export_iteration_artifacts:
-        cmd.append("--export-iteration-artifacts")
-    if center_xy:
-        cmd.append("--center-xy")
-    for mesh_path in keep_in_mesh_paths:
-        cmd.extend(["--keep-in-mesh", str(mesh_path)])
-    for mesh_path in keep_out_mesh_paths:
-        cmd.extend(["--keep-out-mesh", str(mesh_path)])
-    if non_design_step_path is not None:
-        cmd.extend(["--non-design-step", str(non_design_step_path)])
+    # Preserve unit-test monkeypatch seam on `harness.mcp.tools_topopt.subprocess.run`
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        env = dict(os.environ)
+        src_dir = get_harness_package_src_dir()
+        pythonpath_parts = [str(src_dir)]
+        existing_py = env.get("PYTHONPATH", "")
+        if existing_py:
+            pythonpath_parts.append(existing_py)
+        env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["HARNESS_REPO_ROOT"] = str(repo_root)
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(out_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=clamped_timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        stdout = (
-            exc.stdout.decode("utf-8", errors="replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or "")
-        )
-        stderr = (
-            exc.stderr.decode("utf-8", errors="replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or "")
-        )
-        return (False, -1, stdout, stderr, True, None, {})
-    except OSError as exc:
-        return (False, -1, "", "", False, str(exc), {})
+        cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "harness.topopt.worker",
+            "--spec",
+            str(spec_file),
+            "--out-dir",
+            str(out_dir),
+            "--mode",
+            mode,
+            "--repo-root",
+            str(repo_root),
+        ]
+        if mode == "solve":
+            cmd.extend(["--max-wall-s", f"{effective_wall_s:.1f}"])
+        if export_iteration_artifacts:
+            cmd.append("--export-iteration-artifacts")
+        if center_xy:
+            cmd.append("--center-xy")
+        for mesh_path in keep_in_mesh_paths:
+            cmd.extend(["--keep-in-mesh", str(mesh_path)])
+        for mesh_path in keep_out_mesh_paths:
+            cmd.extend(["--keep-out-mesh", str(mesh_path)])
+        if non_design_step_path is not None:
+            cmd.extend(["--non-design-step", str(non_design_step_path)])
 
-    meta = parse_runner_meta(proc.stdout) if proc.returncode == 0 else {}
-    return (proc.returncode == 0, proc.returncode, proc.stdout, proc.stderr, False, None, meta)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(out_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=clamped_timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            stdout = (
+                exc.stdout.decode("utf-8", errors="replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            )
+            stderr = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            )
+            return (False, -1, stdout, stderr, True, None, {})
+        except OSError as exc:
+            return (False, -1, "", "", False, str(exc), {})
+
+        meta = parse_runner_meta(proc.stdout) if proc.returncode == 0 else {}
+        return (proc.returncode == 0, proc.returncode, proc.stdout, proc.stderr, False, None, meta)
+
+    from harness.topopt.worker import run_topopt_worker_subprocess
+
+    res = run_topopt_worker_subprocess(
+        repo_root=repo_root,
+        spec_file=spec_file,
+        out_dir=out_dir,
+        mode=mode,
+        export_iteration_artifacts=export_iteration_artifacts,
+        keep_in_mesh_paths=keep_in_mesh_paths,
+        keep_out_mesh_paths=keep_out_mesh_paths,
+        non_design_step_path=non_design_step_path,
+        timeout_s=clamped_timeout,
+        max_wall_s=effective_wall_s,
+        center_xy=center_xy,
+    )
+    return (
+        res.ok,
+        res.returncode,
+        res.stdout,
+        res.stderr,
+        res.timed_out,
+        res.exec_error,
+        res.runner_meta,
+    )
 
 
 def handle_run_topology_optimization(

@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import zipfile
 from pathlib import Path
@@ -53,7 +54,7 @@ from tests.factories import (
 )
 
 
-def _write_multispool_plate_3mf(plate_path: Path, expected_md5: str) -> None:
+def _write_multispool_plate_3mf(plate_path: Path) -> str:
     """Create a realistic ``.gcode.3mf`` using non-contiguous 1-based slots 2 and 4."""
     slice_info_xml = (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -76,19 +77,19 @@ def _write_multispool_plate_3mf(plate_path: Path, expected_md5: str) -> None:
         "G1 X20 Y20 E1.2 F1800\n"
         "M620 S255\n"
     )
+    expected_md5 = hashlib.md5(gcode.encode("utf-8")).hexdigest().upper()
     plate_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(plate_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", "<Types/>")
         zf.writestr("Metadata/slice_info.config", slice_info_xml)
         zf.writestr("Metadata/plate_1.gcode", gcode)
         zf.writestr("Metadata/plate_1.gcode.md5", f"{expected_md5}\n")
+    return expected_md5
 
 
 def _setup_lan_project_for_slots_2_and_4(
     repo: Path,
-    *,
-    expected_md5: str,
-) -> tuple[str, Path, Path]:
+) -> tuple[str, Path, Path, str]:
     """Create a fully verified project whose ``qa-slice.json`` carries ``filament_slots=[2, 4]``."""
     proj_dir = create_project(
         slug="p0-seam-multispool",
@@ -121,7 +122,7 @@ def _setup_lan_project_for_slots_2_and_4(
     render_sha = write_real_png(render_path)
 
     plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
-    _write_multispool_plate_3mf(plate_path, expected_md5)
+    expected_md5 = _write_multispool_plate_3mf(plate_path)
     plate_sha = sha256_file(plate_path)
 
     slice_report = parse_sliced_3mf(
@@ -148,7 +149,7 @@ def _setup_lan_project_for_slots_2_and_4(
     (iter_dir / IterationFiles.REVIEW_JSON).write_text(
         review.model_dump_json(indent=2), encoding="utf-8"
     )
-    return proj_dir.name, proj_dir, iter_dir
+    return proj_dir.name, proj_dir, iter_dir, expected_md5
 
 
 def _build_lan_adapter(
@@ -187,10 +188,7 @@ async def test_p0_seam_stage_print_job_filament_slots_to_lan_positional_ams_mapp
     """
     repo = setup_isolated_workspace(tmp_path)
     studio_html = write_dummy_studio_html(tmp_path / "studio.html")
-    expected_md5 = "0123456789ABCDEF0123456789ABCDEF"
-    pid, proj_dir, _iter_dir = _setup_lan_project_for_slots_2_and_4(
-        repo, expected_md5=expected_md5
-    )
+    pid, proj_dir, _iter_dir, expected_md5 = _setup_lan_project_for_slots_2_and_4(repo)
 
     adapter, published, uploaded_names = _build_lan_adapter(monkeypatch)
     # Ingest live pushall with AMS unit id=1 (primary_ams_id=1) and empty plate_type in IDLE

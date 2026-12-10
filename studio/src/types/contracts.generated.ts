@@ -117,6 +117,12 @@ export interface CalibrationProfile {
   build_volume_mm: Vec3;
   safe_ams_envelope_mm: Vec3;
   cutter_exclusion_zone_mm: [number, number];
+  purge_exclusion_y_mm: number;
+  wrapping_exclude_rect_mm: [number, number, number, number] | null;
+  extruder_clearance_radius_mm: number;
+  extruder_clearance_height_to_rod_mm: number;
+  extruder_clearance_dist_to_rod_mm: number;
+  extruder_clearance_height_to_lid_mm: number;
   xy_hole_compensation_mm: number;
   xy_contour_compensation_mm: number;
   elefant_foot_compensation_mm: number;
@@ -380,6 +386,7 @@ export interface LedgerEntry {
     | "slicer_qa"
     | "render_pack"
     | "critic_review"
+    | "tier3_waived"
     | "feedback_pin"
     | "opened_in_bambu_studio"
     | "bed_snapshot_captured"
@@ -436,7 +443,19 @@ export interface MaterialCalibration {
   requires_drying_before_print: boolean;
   softening_temp_vicat_c: number | null;
   ams_compatible: boolean;
+  pressure_advance_k: number | null;
+  flow_ratio: number | null;
+  mechanics: MaterialMechanicsSpec | null;
   notes: string;
+}
+
+export interface MaterialMechanicsSpec {
+  e_xy_mpa: number;
+  e_z_mpa: number;
+  sigma_xy_allow_mpa: number;
+  sigma_z_allow_mpa: number;
+  tau_xz_allow_mpa: number;
+  max_strain_pct: number;
 }
 
 export interface OverhangSummary {

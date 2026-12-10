@@ -66,6 +66,17 @@ CUTTER_EXCLUSION_ZONE_MM: Final[tuple[float, float]] = (
     CUTTER_EXCLUSION_Y_MM,
 )
 
+# Front purge / nozzle load line strip (bed Y in [0, 12] mm; centered Y in [-128, -116] mm)
+PURGE_EXCLUSION_Y_MM: Final[float] = 12.0
+
+# Rear-right P2S wrapping_exclude_area (bed [x0, y0, x1, y1] = [153, 235, 216, 256] mm)
+WRAPPING_EXCLUDE_RECT_MM: Final[tuple[float, float, float, float]] = (
+    153.0,
+    235.0,
+    216.0,
+    256.0,
+)
+
 # Print-by-object toolhead clearance envelope from Bambu Lab P2S 0.4 nozzle profile (mm)
 EXTRUDER_CLEARANCE_RADIUS_MM: Final[float] = 72.0
 EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM: Final[float] = 32.5

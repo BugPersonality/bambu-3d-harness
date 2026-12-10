@@ -670,7 +670,10 @@ async def test_log_critic_review_json_strings_quoted_keys_and_fail_closed_pass(
             verdict="PASS",
             summary="Attempted PASS without evidence.",
             evidence=None,
-            blind_read_description="A rectangular 36x28x14 mm calibration block sitting flat.",
+            blind_read_description=(
+                "A rectangular 36x28x14 mm calibration block sitting flat on the P2S build plate "
+                "with crisp vertical walls and zero unsupported overhangs."
+            ),
             vqa_checks=vqa_json_str,
             slicer_unavailable_acknowledged=True,
         )
@@ -687,7 +690,10 @@ async def test_log_critic_review_json_strings_quoted_keys_and_fail_closed_pass(
             verdict="PASS",
             summary="Attempted PASS with tampered hash.",
             evidence=json.dumps(tampered),
-            blind_read_description="A rectangular 36x28x14 mm calibration block sitting flat.",
+            blind_read_description=(
+                "A rectangular 36x28x14 mm calibration block sitting flat on the P2S build plate "
+                "with crisp vertical walls and zero unsupported overhangs."
+            ),
             vqa_checks=vqa_json_str,
             slicer_unavailable_acknowledged=True,
         )
@@ -717,7 +723,8 @@ async def test_log_critic_review_json_strings_quoted_keys_and_fail_closed_pass(
                     "summary": "Clean block matches dimensions and bed contact.",
                     "evidence": quoted_ev_str,
                     "blind_read_description": (
-                        "Solid rectangular 36x28x14 mm block resting flat on build plate."
+                        "Solid rectangular 36x28x14 mm calibration block resting flat on the P2S "
+                        "build plate with crisp vertical walls and even bed contact."
                     ),
                     "vqa_checks": vqa_json_str,
                     "slicer_unavailable_acknowledged": True,

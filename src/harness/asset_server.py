@@ -141,6 +141,7 @@ STANDALONE_ALLOWED_UI_ACTIONS: Final[frozenset[str]] = frozenset(
         "app_skip_objects",
         "app_set_chamber_light",
         "app_acknowledge_watchdog_alert",
+        "app_waive_tier3_review",
     }
 )
 STANDALONE_PHYSICAL_ACTUATION_ACTIONS: Final[frozenset[str]] = frozenset(
@@ -151,6 +152,7 @@ STANDALONE_PHYSICAL_ACTUATION_ACTIONS: Final[frozenset[str]] = frozenset(
         "app_resume_print",
         "app_stop_print",
         "app_skip_objects",
+        "app_waive_tier3_review",
     }
 )
 
@@ -1273,6 +1275,21 @@ class LoopbackAssetServer:
                 project_id=project_id,
                 ticket_id=print_id,
                 summary=f"Skip objects {obj_ids}",
+            )
+
+        if tool_name == "app_waive_tier3_review":
+            iteration = arguments.get("iteration")
+            clean_iter = iteration.strip() if isinstance(iteration, str) else ""
+            reason = arguments.get("reason")
+            clean_reason = reason.strip() if isinstance(reason, str) else ""
+            summary = f"Waive Tier 3 critic review ({clean_iter or 'iteration'})"
+            if clean_reason:
+                summary += f": {clean_reason}"
+            return LocalAuthContext(
+                action=tool_name,
+                project_id=project_id,
+                ticket_id=print_id,
+                summary=summary,
             )
 
         return LocalAuthContext(action=tool_name, project_id=project_id, ticket_id=print_id)

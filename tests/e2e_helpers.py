@@ -377,6 +377,16 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
                             ),
                             "status": "PASS",
                         },
+                        {
+                            "question": (
+                                "Is the part centered on the P2S bed outside the cutter zone?"
+                            ),
+                            "expected": "Footprint centered at (0,0) with full bed contact",
+                            "observed": (
+                                "Sheet 4 bed footprint confirms clean centering and Z_min=0."
+                            ),
+                            "status": "PASS",
+                        },
                     ],
                     "evidence": v1_evidence,
                 },
@@ -584,7 +594,23 @@ async def run_stage2_lock_and_v2_revision(
                             "expected": "7.2 mm slots with >=6.6 mm structural webs and Z_min=0",
                             "observed": "Confirmed on Sheet 2 ortho dims and Sheet 3 sections.",
                             "status": "PASS",
-                        }
+                        },
+                        {
+                            "question": (
+                                "Are all overhangs and bottom chamfers printable without supports?"
+                            ),
+                            "expected": "45-deg bottom chamfer and 0 unsupported overhangs",
+                            "observed": "Sheet 4 overhang map shows zero steep overhangs.",
+                            "status": "PASS",
+                        },
+                        {
+                            "question": (
+                                "Does the 4.0 mm spine anchor hole clear the jaw walls cleanly?"
+                            ),
+                            "expected": "Centered 4.0 mm bore with >=2.0 mm surrounding wall",
+                            "observed": "Confirmed on Sheet 1 beauty view and Sheet 3 Z-slices.",
+                            "status": "PASS",
+                        },
                     ],
                     "evidence": {
                         "model_sha256": v2_model_sha,

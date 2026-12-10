@@ -34,6 +34,7 @@ from harness.project import read_ledger, sha256_file
 from tests.factories import (
     extract_ui_session_token_from_html,
     full_checklist_ack_dict,
+    log_valid_pass_review,
     mcp_session,
     setup_staged_print_project,
 )
@@ -51,7 +52,8 @@ def _stage_ready_print(tmp_path: Path, adapter: MockP2SAdapter) -> tuple[str, Pa
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
     from harness.guards.print_guard import stage_print_job
 
-    ticket = stage_print_job(proj_dir, "v001", require_tier3_pass=False, repo_root=tmp_path)
+    log_valid_pass_review(proj_dir, iter_dir)
+    ticket = stage_print_job(proj_dir, "v001", repo_root=tmp_path)
     assert adapter.get_telemetry().state is PrinterRunState.IDLE
     return pid, proj_dir, iter_dir, ticket.ticket_id
 
@@ -164,6 +166,11 @@ async def test_non_ui_client_omits_and_rejects_all_app_tools_and_never_receives_
                     "project_id": pid,
                     "print_id": print_id,
                     "event_id": "e1",
+                },
+                "app_waive_tier3_review": {
+                    "project_id": pid,
+                    "iteration": "v001",
+                    "reason": "non-ui bypass test",
                 },
             }
             for app_name in APP_ONLY_TOOL_NAMES:

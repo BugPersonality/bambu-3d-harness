@@ -1,11 +1,17 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { Canvas } from "@react-three/fiber";
 import { ContactShadows, GizmoHelper, OrbitControls } from "@react-three/drei";
+import { AlertTriangle, Layers, Maximize2, X } from "lucide-react";
 import type { RenderPackView, ScalePropId, Vec3 } from "../../types/studio";
 import { applySectionToPlane, cadToThreeMm } from "../../lib/coords";
 import { useStudio } from "../../state/StudioContext";
 import { BuildPlateP2S } from "./BuildPlateP2S";
+import {
+  hasQaFindingCode,
+  resolveStage1TopOptPreview,
+  type TopOptReportSummaryJson,
+} from "./plateZones";
 import { ScaleProps } from "./ScaleProps";
 import { ModelMesh } from "./ModelMesh";
 import { CaliperOverlay } from "./CaliperOverlay";
@@ -18,18 +24,87 @@ export function StudioViewport() {
   const {
     payload,
     model,
+    modelLoading,
     queryConfig,
     renderPackMode,
     localPins,
     nextPinNumber,
     outOfBounds,
     cutterWarning,
+    resolveAssetUrl,
     viewport,
     dispatch,
     htmlPortalRef,
     focusPin,
     applyRenderPackView,
   } = useStudio();
+
+  const [topoptReport, setTopoptReport] = useState<TopOptReportSummaryJson | null>(null);
+  const [selectedTopoptSheet, setSelectedTopoptSheet] = useState<
+    "bc_preview" | "topopt_preview" | null
+  >(null);
+  const [topoptZoomed, setTopoptZoomed] = useState(false);
+
+  const purgeWarning = useMemo(
+    () => hasQaFindingCode(payload?.qa_geometry, "PURGE_EXCLUSION_ZONE"),
+    [payload?.qa_geometry]
+  );
+  const wrappingWarning = useMemo(
+    () => hasQaFindingCode(payload?.qa_geometry, "WRAPPING_EXCLUSION_ZONE"),
+    [payload?.qa_geometry]
+  );
+
+  const stage1Preview = useMemo(
+    () =>
+      !model && !renderPackMode
+        ? resolveStage1TopOptPreview(payload, resolveAssetUrl, topoptReport)
+        : null,
+    [model, renderPackMode, payload, resolveAssetUrl, topoptReport]
+  );
+
+  const stage1ReportUrl = stage1Preview?.reportUrl ?? null;
+
+  useEffect(() => {
+    setSelectedTopoptSheet(null);
+    setTopoptZoomed(false);
+    if (!stage1ReportUrl) {
+      setTopoptReport(null);
+      return;
+    }
+    const controller = new AbortController();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch(stage1ReportUrl, {
+          signal: controller.signal,
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          if (!cancelled) setTopoptReport(null);
+          return;
+        }
+        const data = (await res.json()) as TopOptReportSummaryJson;
+        if (!cancelled && data && typeof data === "object") {
+          setTopoptReport(data);
+        }
+      } catch {
+        if (!cancelled) setTopoptReport(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [stage1ReportUrl]);
+
+  useEffect(() => {
+    if (!topoptZoomed) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setTopoptZoomed(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [topoptZoomed]);
 
   const {
     filamentPreset,
@@ -189,6 +264,201 @@ export function StudioViewport() {
   const effectiveShowEdges = renderPackMode ? true : showEdges;
   const bgColor = darkViewport ? "#0F1117" : "#F4F5F7";
 
+  const showStage1Hero = Boolean(!model && !modelLoading && !renderPackMode && stage1Preview);
+  if (showStage1Hero && stage1Preview) {
+    const activeKind =
+      selectedTopoptSheet === "topopt_preview" && stage1Preview.topoptPreviewUrl
+        ? "topopt_preview"
+        : selectedTopoptSheet === "bc_preview" && stage1Preview.bcPreviewUrl
+          ? "bc_preview"
+          : stage1Preview.primaryKind;
+    const activeUrl =
+      activeKind === "bc_preview"
+        ? (stage1Preview.bcPreviewUrl ?? stage1Preview.primaryUrl)
+        : (stage1Preview.topoptPreviewUrl ?? stage1Preview.primaryUrl);
+    const activeTitle =
+      activeKind === "bc_preview"
+        ? "TopOpt Stage 1 · Boundary Condition Preview"
+        : "TopOpt Result Diagnostic Preview";
+    const activeFile = activeKind === "bc_preview" ? "bc_preview.png" : "topopt_preview.png";
+    const passiveFrac = stage1Preview.passiveSolidFraction;
+    const passivePctStr = passiveFrac !== null ? `${(passiveFrac * 100).toFixed(1)}%` : null;
+    const grid = topoptReport?.grid;
+    const gridLabel =
+      grid?.nx && grid?.ny && grid?.nz ? `${grid.nx}×${grid.ny}×${grid.nz} voxels` : null;
+    const solveEstLabel =
+      typeof topoptReport?.estimated_solve_s === "number" &&
+      Number.isFinite(topoptReport.estimated_solve_s)
+        ? `~${topoptReport.estimated_solve_s.toFixed(0)}s est. solve`
+        : null;
+    const reportWarnings = Array.isArray(topoptReport?.warnings) ? topoptReport.warnings : [];
+
+    return (
+      <div
+        data-testid="topopt-stage1-hero-card"
+        className={`relative z-[15] w-full h-full flex flex-col items-center justify-center p-6 pb-20 select-none ${
+          darkViewport ? "bg-[#0F1117] text-slate-100" : "bg-[#F4F5F7] text-slate-900"
+        }`}
+      >
+        <div
+          className={`w-full max-w-4xl max-h-full flex flex-col rounded-2xl border shadow-2xl overflow-hidden ${
+            darkViewport
+              ? "bg-slate-950/95 border-slate-700/80"
+              : "bg-white/95 border-slate-300"
+          }`}
+        >
+          {/* Card Header */}
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b ${
+              darkViewport ? "border-slate-800 bg-slate-900/80" : "border-slate-200 bg-slate-50"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <Layers className="w-4 h-4 text-sky-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-sm font-semibold truncate">{activeTitle}</div>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-400">
+                  {payload?.active_iteration && <span>{payload.active_iteration}</span>}
+                  <span>{activeFile}</span>
+                  {gridLabel && <span>· {gridLabel}</span>}
+                  {solveEstLabel && <span>· {solveEstLabel}</span>}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {passivePctStr !== null && (
+                <span
+                  data-testid="topopt-passive-solid-badge"
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-mono font-semibold ${
+                    stage1Preview.passiveSolidHighWarning
+                      ? "bg-amber-500/20 border-amber-400/70 text-amber-300"
+                      : "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                  }`}
+                >
+                  {stage1Preview.passiveSolidHighWarning && (
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  )}
+                  <span>
+                    Keep-In Solid: {passivePctStr}
+                    {stage1Preview.passiveSolidHighWarning ? " (>30%!)" : ""}
+                  </span>
+                </span>
+              )}
+
+              {stage1Preview.bcPreviewUrl && stage1Preview.topoptPreviewUrl && (
+                <div className="inline-flex rounded-lg border border-slate-700/80 overflow-hidden text-[11px] font-mono">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTopoptSheet("bc_preview")}
+                    className={`px-2 py-1 cursor-pointer transition ${
+                      activeKind === "bc_preview"
+                        ? "bg-sky-600 text-white"
+                        : "bg-slate-900/70 text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    BC Preview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedTopoptSheet("topopt_preview")}
+                    className={`px-2 py-1 cursor-pointer transition ${
+                      activeKind === "topopt_preview"
+                        ? "bg-sky-600 text-white"
+                        : "bg-slate-900/70 text-slate-400 hover:text-slate-200"
+                    }`}
+                  >
+                    Result Sheet
+                  </button>
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setTopoptZoomed(true)}
+                title="Expand preview full screen"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700/80 bg-slate-900/80 hover:bg-slate-800 px-2 py-1 text-[11px] text-slate-200 cursor-pointer transition"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+                <span>Zoom</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive Preview Image */}
+          <button
+            type="button"
+            onClick={() => setTopoptZoomed(true)}
+            className="group relative flex-1 min-h-0 flex items-center justify-center bg-slate-950 p-3 cursor-zoom-in overflow-hidden"
+          >
+            <img
+              src={activeUrl}
+              alt={activeFile}
+              className="max-w-full max-h-[62vh] w-auto h-auto object-contain rounded-lg border border-slate-800/80 shadow-lg group-hover:scale-[1.01] transition-transform"
+            />
+            <span className="pointer-events-none absolute bottom-4 right-5 rounded-md bg-slate-950/85 border border-slate-700/70 px-2 py-0.5 text-[10px] font-mono text-slate-300 opacity-0 group-hover:opacity-100 transition-opacity">
+              Click to expand
+            </span>
+          </button>
+
+          {/* Footer Advisory & Warnings */}
+          <div
+            className={`px-4 py-2.5 border-t text-xs space-y-1 ${
+              darkViewport
+                ? "border-slate-800 bg-slate-900/70 text-slate-300"
+                : "border-slate-200 bg-slate-50 text-slate-700"
+            }`}
+          >
+            {stage1Preview.passiveSolidHighWarning && (
+              <div className="flex items-center gap-1.5 text-amber-300 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  High passive keep-in fraction ({passivePctStr} &gt; 30%): shrink keep-in collars
+                  or widen the design box so the solver has room to form load-bearing ribs.
+                </span>
+              </div>
+            )}
+            {reportWarnings
+              .filter((w) => !w.toLowerCase().includes("passive_solid_fraction"))
+              .slice(0, 2)
+              .map((warn, idx) => (
+                <div key={idx} className="text-[11px] text-amber-300/90 font-mono">
+                  • {warn}
+                </div>
+              ))}
+            <p className="text-[11px] text-slate-400">
+              Stage 1 BC Gate: verify green fixed supports, red load vectors, and blue keep-in
+              mounts before approving Stage 2 FEM solve.
+            </p>
+          </div>
+        </div>
+
+        {/* Full-resolution Zoom Lightbox */}
+        {topoptZoomed && (
+          <div
+            className="fixed inset-0 z-50 bg-black/90 flex items-center justify-center p-6 cursor-zoom-out"
+            onClick={() => setTopoptZoomed(false)}
+          >
+            <button
+              type="button"
+              onClick={() => setTopoptZoomed(false)}
+              aria-label="Close full-screen preview"
+              className="absolute top-4 right-4 p-2 rounded-lg bg-slate-900/90 border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img
+              src={activeUrl}
+              alt={activeFile}
+              className="max-w-full max-h-full rounded-lg border border-slate-700 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className="relative w-full h-full select-none"
@@ -219,6 +489,8 @@ export function StudioViewport() {
           darkViewport={darkViewport}
           outOfBounds={outOfBounds}
           cutterWarning={cutterWarning}
+          purgeWarning={purgeWarning}
+          wrappingWarning={wrappingWarning}
           calibration={payload?.calibration ?? null}
           showLabels={!renderPackMode}
           htmlPortal={renderPackMode ? undefined : htmlPortalRef}

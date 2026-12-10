@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-full:
+    name: Python 3.12 (Full + TopOpt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies (with topopt extra)
+        run: uv sync --frozen --extra topopt
+
+      - name: Lint with ruff
+        run: uv run --no-sync ruff check src tests scripts plugin/hooks
+
+      - name: Typecheck with mypy
+        run: uv run --no-sync mypy src tests scripts plugin/hooks
+
+      - name: Validate instructions, skills, roles, and plugin manifests
+        run: uv run --no-sync python -m harness.validators.instruction_qa
+
+      - name: Check TypeScript contract parity
+        run: uv run --no-sync python scripts/sync_studio_types.py --check
+
+      - name: Check cross-client adapter parity
+        run: uv run --no-sync python scripts/sync_adapters.py --check
+
+      - name: Run full pytest suite (excluding macOS BambuStudio.app & Metal Playwright E2E)
+        run: uv run --no-sync pytest -m "not live_bambu and not e2e"
+
+  python-clean-no-topopt:
+    name: Python 3.12 (Clean Start without TopOpt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install base dependencies only (without --extra topopt)
+        run: uv sync --frozen
+
+      - name: Verify clean-start dependency boundary
+        run: >-
+          uv run --no-sync python -c "import importlib.util, networkx;
+          assert importlib.util.find_spec('pyamg') is None;
+          assert importlib.util.find_spec('mcubes') is None;
+          print('clean-start OK; networkx', networkx.__version__)"
+
+      - name: Run pytest without TopOpt extras
+        run: uv run --no-sync pytest -m "not live_bambu and not e2e"
+
+  studio:
+    name: 3D Studio (Node 22 + pnpm)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: studio/pnpm-lock.yaml
+
+      - name: Install Studio dependencies
+        run: pnpm --dir studio install --frozen-lockfile
+
+      - name: Run Studio unit tests
+        run: pnpm --dir studio test
+
+      - name: Build single-file 3D Studio bundle
+        run: pnpm --dir studio build

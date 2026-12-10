@@ -17,13 +17,13 @@ Build deterministic, `watertight`, `manifold` functional B-Rep parts inside an u
 - **Coordinate Contract:** Right-handed **Z-up, millimeters**, resting flat at **`Z_min = 0.0`**, **XY-centered on `(0, 0)` within `[-128, +128] mm`** (clear of the front-left cutter zone). `export_iteration_artifacts` centers by default (`center_xy=True`) and converts to Y-up meters for `preview.glb`; `run_slicer_qa` shifts centered coordinates into Bambu Studio's `[0, 256]` bed frame automatically.
 - **Single-Source Tolerances:** Query clearances, minimum walls, overhang angles, and bridge limits dynamically from `harness.cad_lib.profiles` (`get_clearance`, `get_min_wall_mm`, `get_overhang_thresholds`, `get_bridge_limit_mm`) backed by `workshop/printer-calibration.json` (slicer hole compensation stays zero per `dfam-bambu-p2s`).
 - **Parametric Entry Point & `params.json`:** Expose `def build_part(material: str = "pla_basic") -> bd.Part | bd.Compound | manifold3d.Manifold:` (or `build_bundle()` for multi-plate/assembly builds — see [cad-lib-api.md](./references/cad-lib-api.md)). Pass `parameters=...` explicitly to `build_cad_iteration` so `params.json` stays current (`build_cad_iteration` does not auto-read a `PARAMS` global).
-- **Reusable Primitives:** Import verified joints, closures, mounts, plate packers, heat-set inserts, magnet pockets, and coupons from `harness.cad_lib` instead of hand-coding clearance geometry.
+- **Search Reusable Library First:** Before inventing any fastener bore/counterbore/nut trap, thread, bearing pocket, hinge/visor pivot, cable ear, bracket, clamp, closure, insert boss, or magnet pocket from scratch, call `search_cad_library` (EN or RU) and `get_cad_component` to reuse verified P2S-calibrated primitives from `harness.cad_lib` / `library`.
 
 ## 2. Monolithic-by-Default DfAM Rule
 
 Default to a **single monolithic print** unless build envelope, incompatible materials (`PLA` vs `PETG-CF`), AMS flush waste (`dfam-bambu-p2s`), or real mechanical/overhang limits justify separation:
 
-- **Interlayer Stress Check:** Before splitting over Z-layer weakness, estimate bending stress ($\sigma_z = M / S$) against printed Z-axis tensile strength (`~20–35 MPa`) — light holders rarely require multi-part re-orientation.
+- **Interlayer Stress & Structural Mechanics Check:** Estimate bending, shear, snap strain, insert pull-out, and bolt tear-out with `harness.cad_lib.mechanics` (`check_cantilever_ear`, `check_snap_fit`, `check_insert_boss`, `check_bolt_bearing_and_tearout`, `check_magnet_hold`, `check_living_hinge`) against conservative P2S Z-layer allowables (**PLA Basic `14 MPa`**, **PETG-CF `11 MPa`**, backed by `workshop/printer-calibration.json`). Never leave sharp 90° roots (`K_t = 2.2`) on load-bearing protrusions — add root fillets (`r >= 1.5–2.0 mm`) or `gusset_rib` / `cable_winding_ear` geometry, and only split a monolithic part when real FoS `< 2.0`, overhang, or material limits require it.
 - **Self-Supporting Openings:** Use `teardrop_bore`, `gothic_vault_profile`, `keyhole_mount_cutter`, or chamfered roofs before splitting to avoid internal supports.
 
 ## 3. Closures, Movable Parts & Anti-Reward-Hacking

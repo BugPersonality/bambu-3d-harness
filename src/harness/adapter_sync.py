@@ -25,6 +25,21 @@ ROOT_MCP_SERVER_KEY: Final[str] = "3d-harness"
 IGNORED_MIRROR_NAMES: Final[frozenset[str]] = frozenset({".DS_Store", "__pycache__"})
 KEBAB_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
+_PORTABLE_UV_MCP_LAUNCHER_SH: Final[str] = (
+    'ROOT="$1"; shift; '
+    'case "$ROOT" in ""|\\$*) ROOT="$PLUGIN_ROOT"; [ -n "$ROOT" ] || ROOT="$PWD" ;; esac; '
+    'REPO="$HARNESS_REPO_ROOT"; '
+    'if [ -z "$REPO" ] && [ -f "$ROOT/.repo_root" ]; then REPO=$(cat "$ROOT/.repo_root"); fi; '
+    'if [ -z "$REPO" ] && [ -f "$ROOT/../pyproject.toml" ]; then REPO="$ROOT/.."; fi; '
+    '[ -n "$REPO" ] || REPO="$PWD"; '
+    'export HARNESS_REPO_ROOT="$REPO"; '
+    'UV=$(command -v uv 2>/dev/null || true); '
+    'for p in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv /usr/local/bin/uv; do '
+    '[ -z "$UV" ] && [ -x "$p" ] && UV="$p"; '
+    'done; '
+    '[ -n "$UV" ] || { echo "3d-harness: uv not found on PATH or ~/.local/bin" >&2; exit 127; }; '
+    'exec "$UV" --directory "$REPO" "$@"'
+)
 
 
 @dataclass(frozen=True)
@@ -218,16 +233,36 @@ def load_canonical_mcp_server(repo_root: Path) -> tuple[dict[str, Any] | None, l
 
 
 def render_plugin_mcp_config(server_spec: dict[str, Any]) -> str:
-    """Deterministically render ``plugin/mcp_config.json`` from canonical MCP spec."""
-    payload = {
-        "mcpServers": {
-            PLUGIN_MCP_SERVER_KEY: {
-                "command": server_spec["command"],
-                "args": list(server_spec["args"]),
-                "env": dict(server_spec["env"]),
-            }
+    """Deterministically render ``plugin/mcp_config.json`` from canonical MCP spec.
+
+    When canonical ``.mcp.json`` uses portable ``command = "uv"`` (without an
+    explicit ``--directory``), wraps it in a portable POSIX shell launcher that
+    resolves ``uv`` (including GUI launchd sessions without ``~/.local/bin`` on
+    ``PATH``) and locates the repository via ``HARNESS_REPO_ROOT``, the
+    install-time ``${PLUGIN_ROOT}/.repo_root`` pointer, or ``${PLUGIN_ROOT}/..``.
+    """
+    cmd = str(server_spec["command"])
+    args = list(server_spec["args"])
+    env = dict(server_spec["env"])
+    if cmd == "uv" and "--directory" not in args:
+        entry: dict[str, Any] = {
+            "command": "/bin/sh",
+            "args": [
+                "-c",
+                _PORTABLE_UV_MCP_LAUNCHER_SH,
+                "harness-mcp-launcher",
+                "${PLUGIN_ROOT}",
+                *args,
+            ],
+            "env": env,
         }
-    }
+    else:
+        entry = {
+            "command": cmd,
+            "args": args,
+            "env": env,
+        }
+    payload = {"mcpServers": {PLUGIN_MCP_SERVER_KEY: entry}}
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -262,12 +297,12 @@ def render_codex_config_toml(
             f"[mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}]",
             f'command = {_toml_quote(server_spec["command"])}',
             f"args = [{args_literal}]",
-            "",
-            f"[mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}.env]",
         ]
     )
-    for env_key, env_val in sorted(server_spec["env"].items()):
-        lines.append(f"{_toml_key(env_key)} = {_toml_quote(env_val)}")
+    if server_spec["env"]:
+        lines.extend(["", f"[mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}.env]"])
+        for env_key, env_val in sorted(server_spec["env"].items()):
+            lines.append(f"{_toml_key(env_key)} = {_toml_quote(env_val)}")
     lines.append("")
     return "\n".join(lines)
 

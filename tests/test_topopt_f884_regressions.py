@@ -275,6 +275,7 @@ class TestSolverStabilityAndActiveDofSpeedup:
     """Verify active-DOF elimination, symmetric GS SA-AMG, FGMRES Tier-2, and wall-clock budget."""
 
     def test_f884_l583_and_l233_specs_converge_with_massive_dof_reduction(self) -> None:
+        pytest.importorskip("pyamg")
         # L583: asymmetric 6-load spec with ~62% passive_void (previously crashed iter 0)
         spec_l583 = TopOptSpec.model_validate(
             _f884_organizer_spec(
@@ -314,6 +315,7 @@ class TestSolverStabilityAndActiveDofSpeedup:
         assert dt_l233 < 25.0
 
     def test_sa_amg_scalar_gs_preconditioner_is_machine_symmetric_and_rbm_zeroed(self) -> None:
+        pytest.importorskip("pyamg")
         spec = TopOptSpec.model_validate(
             _compact_cantilever(domain_mm=(20.0, 12.0, 10.0), voxel_size_mm=2.0, max_iterations=2)
         )
@@ -352,6 +354,7 @@ class TestSolverStabilityAndActiveDofSpeedup:
     def test_tier2_fgmres_fallback_recovers_iter0_cg_failure(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("pyamg")
         import harness.topopt.solver as solver_mod
 
         real_cg = solver_mod.scipy_cg
@@ -381,6 +384,8 @@ class TestSolverStabilityAndActiveDofSpeedup:
     def test_wall_clock_budget_stops_gracefully_and_projects_crisp_valid_mesh(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         spec = TopOptSpec.model_validate(
             _compact_cantilever(
                 domain_mm=(24.0, 14.0, 12.0),
@@ -517,6 +522,8 @@ class TestStageFirstMcpStateAndTextSummary:
     def test_failed_worker_leaves_zero_state_and_zero_ledger_entries(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         proj_dir = create_project(
             slug="stage-first-topopt",
             goal="Verify zero orphaned ledger entries on worker failure",
@@ -564,6 +571,8 @@ class TestStageFirstMcpStateAndTextSummary:
     def test_mcp_text_content_topopt_preview_and_optional_xy_centering(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("pyamg")
+        pytest.importorskip("mcubes")
         proj_dir = create_project(
             slug="topopt-preview-and-center",
             goal="Verify rich TextContent, topopt_preview.png, and XY centering",
@@ -654,6 +663,7 @@ class TestMaskAwarePostprocessAndComponentRetention:
     def test_void_mask_prevents_bleed_and_solid_mask_protects_thin_wall(
         self, tmp_path: Path
     ) -> None:
+        pytest.importorskip("mcubes")
         sp_dict = _compact_cantilever(domain_mm=(24.0, 16.0, 12.0), voxel_size_mm=2.0)
         spec = TopOptSpec.model_validate(sp_dict)
         grid = compute_voxel_grid(spec)
@@ -711,6 +721,7 @@ class TestMaskAwarePostprocessAndComponentRetention:
         assert validate_png_bytes(out_png.read_bytes()) == (1600, 1000)
 
     def test_bc_anchored_component_retention_and_disconnected_load_warning(self) -> None:
+        pytest.importorskip("mcubes")
         sp_dict = _compact_cantilever(domain_mm=(32.0, 16.0, 12.0), voxel_size_mm=2.0)
 
         # Case A: Connected beam touching both fixed (X=0) & load (X=30..32) + large floating island
@@ -759,6 +770,7 @@ class TestMaskAwarePostprocessAndComponentRetention:
         assert any("disconnected from all fixed supports" in w for w in diag_b["warnings"])
 
     def test_base_trim_mm_and_taubin_void_pinning(self) -> None:
+        pytest.importorskip("mcubes")
         sp_dict = _compact_cantilever(domain_mm=(20.0, 16.0, 12.0), voxel_size_mm=2.0)
         sp_dict["passive_void"] = [
             {

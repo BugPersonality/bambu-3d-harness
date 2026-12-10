@@ -10,7 +10,9 @@ Provides:
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -411,6 +413,49 @@ def next_iteration(
     return iter_dir
 
 
+_LOCKED_FILE_MODE: Final[int] = 0o444
+_LOCKED_DIR_MODE: Final[int] = 0o555
+
+
+def _apply_readonly_permissions(root: Path) -> None:
+    """Recursively enforce OS read-only modes (``0o444`` files / ``0o555`` dirs) bottom-up.
+
+    Strictly skips symlinks (``followlinks=False`` + ``is_symlink()`` guard) so OS
+    permission hardening can never alter targets outside the locked iteration directory.
+    """
+    if not root.exists() or root.is_symlink():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False, followlinks=False):
+        dp = Path(dirpath)
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                os.chmod(fp, _LOCKED_FILE_MODE)
+        if not dp.is_symlink():
+            os.chmod(dp, _LOCKED_DIR_MODE)
+
+
+def rmtree_readonly(path: Path) -> None:
+    """Remove a directory tree that may contain OS read-only (``0o444``/``0o555``) entries.
+
+    Intended strictly for temporary workspace / test teardown (never mutates ``state.json``).
+    """
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+        return
+    for dirpath, _dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        if not dp.is_symlink():
+            os.chmod(dp, 0o755)
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                os.chmod(fp, 0o644)
+    shutil.rmtree(path)
+
+
 def lock_iteration(
     project_dir: Path,
     version: str,
@@ -451,6 +496,7 @@ def lock_iteration(
             None,
         )
         if existing_lock is not None:
+            _apply_readonly_permissions(iter_dir)
             return existing_lock
 
         for candidate_name in (
@@ -490,6 +536,7 @@ def lock_iteration(
             project_dir / ProjectFiles.STATE,
             updated_state.model_dump_json(indent=2) + "\n",
         )
+        _apply_readonly_permissions(iter_dir)
         project_id = updated_state.project_id
         newly_locked = True
 
@@ -764,6 +811,7 @@ __all__ = [
     "read_decisions",
     "read_ledger",
     "resolve_project_dir",
+    "rmtree_readonly",
     "save_project_state",
     "set_project_phase",
     "sha256_bytes",

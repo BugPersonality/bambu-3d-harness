@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -24,6 +25,7 @@ from harness.config import (
 from harness.contracts import Severity
 from harness.io_atomic import sha256_file
 from harness.validators.slicer_qa import (
+    SlicerProfileOverrides,
     _inspect_3mf_xy_bounds,
     _prepare_bambu_p2s_profile_args,
     _resolve_bambu_profile_chain,
@@ -32,6 +34,7 @@ from harness.validators.slicer_qa import (
     extract_plate_objects_from_3mf,
     inject_model_into_template,
     parse_sliced_3mf,
+    recompute_plate_gcode_md5,
     run_slicer_qa,
 )
 
@@ -1146,3 +1149,392 @@ def test_marked_live_bambu_skips_cli_isolation() -> None:
     """Explicit @pytest.mark.live_bambu disables the autouse NoBambuStudioCLI isolation."""
     assert not os.environ.get("HARNESS_BAMBU_STUDIO_CLI", "").endswith("NoBambuStudioCLI")
     assert not os.environ.get("HARNESS_BAMBU_STUDIO_APP", "").endswith("NoBambuStudio.app")
+
+
+def _write_real_style_p2s_archive(
+    out_path: Path,
+    *,
+    gcode: str,
+    md5_value: str | None = "AUTO",
+    prediction_s: int = 600,
+    weight_g: float = 8.0,
+    xml_flush_g: float | None = None,
+    include_plate_png: bool = True,
+) -> Path:
+    """Create a realistic Bambu Studio 02.09 style .gcode.3mf fixture for P1-A checks."""
+    flush_attr = f' flush_g="{xml_flush_g:.2f}"' if xml_flush_g is not None else ""
+    slice_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<config>"
+        '<header><header_item key="X-BBL-Client-Version" value="02.09.02.62"/></header>'
+        "<plate>"
+        f'<metadata key="prediction" value="{prediction_s}"/>'
+        f'<metadata key="weight" value="{weight_g:.2f}"/>'
+        f'<filament id="1" type="PLA" color="#F4D03F" used_m="2.65" '
+        f'used_g="{weight_g:.2f}"{flush_attr}/>'
+        "</plate></config>"
+    )
+    proj_cfg = {
+        "printer_model": "Bambu Lab P2S",
+        "printer_settings_id": "Bambu Lab P2S 0.4 nozzle",
+        "printable_area": ["0x0", "256x0", "256x256", "0x256"],
+        "curr_bed_type": "Textured PEI Plate",
+        "xy_hole_compensation": "0",
+        "sparse_infill_pattern": "gyroid",
+    }
+    gcode_bytes = gcode.encode("utf-8")
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("Metadata/slice_info.config", slice_xml)
+        zf.writestr("Metadata/project_settings.config", json.dumps(proj_cfg))
+        zf.writestr("Metadata/plate_1.gcode", gcode_bytes)
+        if include_plate_png:
+            zf.writestr("Metadata/plate_1.png", b"\x89PNG\r\n\x1a\n")
+        if md5_value == "AUTO":
+            digest = hashlib.md5(gcode_bytes, usedforsecurity=False).hexdigest().upper()
+            zf.writestr("Metadata/plate_1.gcode.md5", digest)
+        elif md5_value is not None:
+            zf.writestr("Metadata/plate_1.gcode.md5", md5_value)
+    return out_path
+
+
+def test_plate_gcode_md5_verification_mismatch_missing_and_recompute(tmp_path: Path) -> None:
+    """Verify GCODE_MD5_MISMATCH hard-fail, GCODE_MD5_MISSING warn, and recompute helper."""
+    valid_p2s_gcode = (
+        "; HEADER_BLOCK_START\n"
+        "; BambuStudio 02.09.02.62\n"
+        "; total layer number: 30\n"
+        "; HEADER_BLOCK_END\n"
+        "; CONFIG_BLOCK_START\n"
+        "; layer_height = 0.2\n"
+        "; CONFIG_BLOCK_END\n"
+        "; EXECUTABLE_BLOCK_START\n"
+        ";======== P2S start gcode==========\n"
+        "  M140 S55 ; heat heatbed first\n"
+        "  M109 S220\n"
+        "M620 S0A\n"
+        "G1 X128 Y128 E1.5\n"
+        "M140 S0 ; turn off bed\n"
+    )
+
+    # 1. Valid real P2S slice with matching MD5 -> PASS
+    ok_plate = _write_real_style_p2s_archive(tmp_path / "ok.gcode.3mf", gcode=valid_p2s_gcode)
+    rep_ok = parse_sliced_3mf(ok_plate)
+    assert rep_ok.ok is True
+    assert rep_ok.status == "pass"
+    assert rep_ok.warnings == []
+
+    # 2. Mismatched MD5 -> hard-fail GCODE_MD5_MISMATCH
+    bad_md5_plate = _write_real_style_p2s_archive(
+        tmp_path / "bad_md5.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        md5_value="00000000000000000000000000000000",
+    )
+    rep_bad = parse_sliced_3mf(bad_md5_plate)
+    assert rep_bad.ok is False
+    assert rep_bad.status == "fail"
+    assert any(
+        w.code == "GCODE_MD5_MISMATCH" and w.is_hard_fail and w.severity is Severity.CRITICAL
+        for w in rep_bad.warnings
+    )
+
+    # 3. Malformed MD5 string -> hard-fail GCODE_MD5_MISMATCH
+    malformed_plate = _write_real_style_p2s_archive(
+        tmp_path / "malformed_md5.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        md5_value="not-a-valid-md5",
+    )
+    rep_mal = parse_sliced_3mf(malformed_plate)
+    assert rep_mal.ok is False
+    assert any(w.code == "GCODE_MD5_MISMATCH" and w.is_hard_fail for w in rep_mal.warnings)
+
+    # 4. recompute_plate_gcode_md5 fixes out_path (leaving source untouched) AND in-place
+    fixed_copy = tmp_path / "fixed_copy.gcode.3mf"
+    orig_bad_sha = sha256_file(bad_md5_plate)
+    digests = recompute_plate_gcode_md5(bad_md5_plate, out_path=fixed_copy)
+    expected_digest = (
+        hashlib.md5(valid_p2s_gcode.encode("utf-8"), usedforsecurity=False).hexdigest().upper()
+    )
+    assert digests == {"Metadata/plate_1.gcode": expected_digest}
+    assert sha256_file(bad_md5_plate) == orig_bad_sha
+    assert parse_sliced_3mf(fixed_copy).ok is True
+
+    # In-place recompute restores clean PASS
+    digests_inplace = recompute_plate_gcode_md5(bad_md5_plate)
+    assert digests_inplace == {"Metadata/plate_1.gcode": expected_digest}
+    rep_fixed = parse_sliced_3mf(bad_md5_plate)
+    assert rep_fixed.ok is True
+    assert rep_fixed.status == "pass"
+
+    # 5. Missing MD5 on real slicer archive -> GCODE_MD5_MISSING warning
+    missing_md5_plate = _write_real_style_p2s_archive(
+        tmp_path / "missing_md5.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        md5_value=None,
+    )
+    rep_missing = parse_sliced_3mf(missing_md5_plate)
+    assert rep_missing.ok is True
+    assert rep_missing.status == "warn"
+    assert any(w.code == "GCODE_MD5_MISSING" for w in rep_missing.warnings)
+
+    # recompute_plate_gcode_md5 adds missing sidecars for multi-plate archives too
+    multi_plate = tmp_path / "multi_plate.gcode.3mf"
+    with zipfile.ZipFile(multi_plate, "w") as zf:
+        zf.writestr("Metadata/plate_1.gcode", "; total layer number: 5\nG1 X1 E1\n")
+        zf.writestr("Metadata/plate_2.gcode", "; total layer number: 6\nG1 X2 E2\n")
+    multi_digests = recompute_plate_gcode_md5(multi_plate)
+    assert set(multi_digests) == {"Metadata/plate_1.gcode", "Metadata/plate_2.gcode"}
+    with zipfile.ZipFile(multi_plate, "r") as zf:
+        assert zf.read("Metadata/plate_1.gcode.md5").decode("ascii") == multi_digests[
+            "Metadata/plate_1.gcode"
+        ]
+        assert zf.read("Metadata/plate_2.gcode.md5").decode("ascii") == multi_digests[
+            "Metadata/plate_2.gcode"
+        ]
+
+    # Archive with no plate G-code raises ValueError fail-closed
+    no_gcode = tmp_path / "no_gcode.3mf"
+    with zipfile.ZipFile(no_gcode, "w") as zf:
+        zf.writestr("Metadata/slice_info.config", "<config/>")
+    with pytest.raises(ValueError, match="no Metadata/plate_\\*\\.gcode"):
+        recompute_plate_gcode_md5(no_gcode)
+
+
+def test_strict_p2s_start_gcode_and_heating_verification(tmp_path: Path) -> None:
+    """Real P2S slices without ';======== P2S start gcode' or M140/M109 hard-fail."""
+    # 1. Spoofed P2S banner inside CONFIG_BLOCK only, while executable block uses X1 start gcode
+    spoofed_x1_gcode = (
+        "; HEADER_BLOCK_START\n"
+        "; BambuStudio 02.09.02.62\n"
+        "; total layer number: 25\n"
+        "; HEADER_BLOCK_END\n"
+        "; CONFIG_BLOCK_START\n"
+        "; machine_start_gcode = ;======== P2S start gcode==========\\nM140 S55\\nM109 S220\n"
+        "; CONFIG_BLOCK_END\n"
+        "; EXECUTABLE_BLOCK_START\n"
+        ";===== machine: X1-0.4 ====================\n"
+        "M140 S55\n"
+        "M109 S220\n"
+        "G1 X128 Y128 E1.0\n"
+    )
+    x1_plate = _write_real_style_p2s_archive(
+        tmp_path / "x1_spoof.gcode.3mf", gcode=spoofed_x1_gcode
+    )
+    rep_x1 = parse_sliced_3mf(x1_plate)
+    assert rep_x1.ok is False
+    assert rep_x1.status == "fail"
+    assert any(
+        w.code == "MACHINE_START_GCODE_MISMATCH"
+        and w.is_hard_fail
+        and "P2S start gcode" in w.message
+        for w in rep_x1.warnings
+    )
+
+    # 2. Has P2S banner but missing M140 heating (only end-of-print M140 S0) & missing M109
+    no_heat_gcode = (
+        "; HEADER_BLOCK_START\n"
+        "; BambuStudio 02.09.02.62\n"
+        "; total layer number: 25\n"
+        "; HEADER_BLOCK_END\n"
+        "; EXECUTABLE_BLOCK_START\n"
+        ";======== P2S start gcode==========\n"
+        "G28\n"
+        "G1 X128 Y128 E1.0\n"
+        "M140 S0 ; turn off bed\n"
+    )
+    no_heat_plate = _write_real_style_p2s_archive(
+        tmp_path / "no_heat.gcode.3mf", gcode=no_heat_gcode
+    )
+    rep_nh = parse_sliced_3mf(no_heat_plate)
+    assert rep_nh.ok is False
+    assert rep_nh.status == "fail"
+    mismatch_warnings = [w for w in rep_nh.warnings if w.code == "MACHINE_START_GCODE_MISMATCH"]
+    assert len(mismatch_warnings) == 1
+    assert "M140" in mismatch_warnings[0].message and "M109" in mismatch_warnings[0].message
+
+    # 3. Explicit strict_p2s_checks=True enforces P2S checks even on minimal synthetic fixtures
+    rep_strict = parse_sliced_3mf(
+        FIXTURES_DIR / "normal_pla_p2s.gcode.3mf", strict_p2s_checks=True
+    )
+    assert rep_strict.ok is False
+    codes = {w.code for w in rep_strict.warnings}
+    assert "MACHINE_START_GCODE_MISMATCH" in codes
+    assert "GCODE_MD5_MISSING" in codes
+
+
+def test_fit_coupon_rd_budget_warning_and_flush_priority_inversion(tmp_path: Path) -> None:
+    """Verify COUPON_BUDGET_EXCEEDED boundaries and real G-code flush beating XML flush_g."""
+    valid_p2s_gcode = (
+        "; HEADER_BLOCK_START\n"
+        "; BambuStudio 02.09.02.62\n"
+        "; total layer number: 30\n"
+        "; HEADER_BLOCK_END\n"
+        "; EXECUTABLE_BLOCK_START\n"
+        ";======== P2S start gcode==========\n"
+        "M140 S55\n"
+        "M109 S220\n"
+        "M620 S0A\n"
+        "G1 X128 Y128 E1.0\n"
+    )
+
+    # 1. Exactly at coupon budget (900 s, 15.0 g) -> PASS (no warning)
+    at_limit = _write_real_style_p2s_archive(
+        tmp_path / "coupon_ok.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        prediction_s=900,
+        weight_g=15.0,
+    )
+    rep_lim = parse_sliced_3mf(at_limit, preset="fit_coupon_rd")
+    assert rep_lim.ok is True
+    assert rep_lim.status == "pass"
+    assert not any(w.code == "COUPON_BUDGET_EXCEEDED" for w in rep_lim.warnings)
+
+    # 2. Over time budget (901 s) -> COUPON_BUDGET_EXCEEDED warning
+    over_time = _write_real_style_p2s_archive(
+        tmp_path / "coupon_slow.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        prediction_s=901,
+        weight_g=8.0,
+    )
+    rep_slow = parse_sliced_3mf(over_time, preset="fit_coupon_rd")
+    assert rep_slow.ok is True
+    assert rep_slow.status == "warn"
+    assert any(
+        w.code == "COUPON_BUDGET_EXCEEDED" and not w.is_hard_fail for w in rep_slow.warnings
+    )
+
+    # 3. Over mass budget (15.1 g) -> COUPON_BUDGET_EXCEEDED warning
+    over_mass = _write_real_style_p2s_archive(
+        tmp_path / "coupon_heavy.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        prediction_s=600,
+        weight_g=15.1,
+    )
+    rep_heavy = parse_sliced_3mf(over_mass, preset="fit_coupon_rd")
+    assert rep_heavy.ok is True
+    assert rep_heavy.status == "warn"
+    assert any(w.code == "COUPON_BUDGET_EXCEEDED" for w in rep_heavy.warnings)
+
+    # 4. Real G-code FLUSH_START / Prime tower overrides fabricated XML flush_g="0.10"
+    real_flush_gcode = (
+        valid_p2s_gcode
+        + "; flush weight [g] = 0.20\n"
+        + "M83\n"
+        + "; FLUSH_START\n"
+        + "G1 E2500.0 F500\n"
+        + "; FLUSH_END\n"
+        + "; FEATURE: Prime tower\n"
+        + "G1 X30 Y220 E500.0\n"
+    )
+    flush_priority_plate = _write_real_style_p2s_archive(
+        tmp_path / "flush_priority.gcode.3mf",
+        gcode=real_flush_gcode,
+        prediction_s=1800,
+        weight_g=20.0,
+        xml_flush_g=0.10,
+    )
+    rep_fp = parse_sliced_3mf(flush_priority_plate)
+    # 3000 mm @ ~3.02 mg/mm ~= 9.06 g (> 45% of 20 g) MUST beat fabricated XML flush_g=0.10!
+    assert rep_fp.total_flush_g > 8.0
+    assert rep_fp.flush_warning is True
+    assert any(w.code == "AMS_FLUSH_HIGH" for w in rep_fp.warnings)
+
+    # 5. Legacy XML flush_g still works as last-resort fallback when G-code has zero flush markers
+    xml_only_plate = _write_real_style_p2s_archive(
+        tmp_path / "xml_flush_fallback.gcode.3mf",
+        gcode=valid_p2s_gcode,
+        prediction_s=600,
+        weight_g=12.0,
+        xml_flush_g=1.25,
+    )
+    rep_xml = parse_sliced_3mf(xml_only_plate)
+    assert rep_xml.total_flush_g == pytest.approx(1.25)
+
+    # 6. Invalid preset raises ValueError
+    with pytest.raises(ValueError, match="Invalid slicer preset"):
+        parse_sliced_3mf(at_limit, preset="bogus_preset")  # type: ignore[arg-type]
+
+
+@pytest.mark.live_bambu
+@pytest.mark.skipif(
+    detect_bambu_studio_cli() is None,
+    reason="BambuStudio.app CLI not installed on this host",
+)
+def test_live_bambu_p2s_start_gcode_md5_and_fit_coupon_rd(tmp_path: Path) -> None:
+    """Live BambuStudio 02.09.02.62 check: P2S start G-code, MD5 recompute, and fit_coupon_rd."""
+    cal = default_calibration_profile()
+    repo_result_json = resolve_repo_root() / "result.json"
+    assert not repo_result_json.exists()
+
+    # 1. Small fast fit coupon with fit_coupon_rd + overrides (temps, flow, PA M900 K)
+    coupon = bd.Box(24.0, 16.0, 6.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    exp_coupon = export_iteration_artifacts(coupon, tmp_path / "coupon", material="pla_basic")
+    plate_coupon = tmp_path / "coupon" / "plate.gcode.3mf"
+    rep_coupon = run_slicer_qa(
+        exp_coupon.threemf_path,
+        out_plate_path=plate_coupon,
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+        preset="fit_coupon_rd",
+        overrides=SlicerProfileOverrides(
+            nozzle_temp_c=215,
+            bed_temp_c=60,
+            flow_ratio=0.96,
+            pressure_advance_k=0.025,
+        ),
+    )
+    assert rep_coupon.ok is True
+    assert rep_coupon.status == "pass"
+    assert rep_coupon.warnings == []
+    assert rep_coupon.estimated_time_s <= 900
+    assert rep_coupon.total_weight_g <= 15.0
+    assert not repo_result_json.exists()
+
+    with zipfile.ZipFile(plate_coupon, "r") as zf:
+        assert "Metadata/plate_1.gcode.md5" in zf.namelist()
+        gcode_txt = zf.read("Metadata/plate_1.gcode").decode("utf-8")
+        ps_cfg = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert ";======== P2S start gcode" in gcode_txt
+        assert "M140 S60" in gcode_txt
+        assert "M109 S215" in gcode_txt
+        assert "M900 K0.025" in gcode_txt
+        assert ps_cfg["wall_loops"] == "2"
+        assert ps_cfg["sparse_infill_density"] == "10%"
+        assert ps_cfg["sparse_infill_pattern"] == "gyroid"
+        assert ps_cfg["top_shell_layers"] == "3"
+        assert ps_cfg["bottom_shell_layers"] == "2"
+        assert ps_cfg["xy_hole_compensation"] == "0"
+
+    # 2. Tamper plate_1.gcode -> GCODE_MD5_MISMATCH hard-fail -> recompute restores PASS
+    tampered = tmp_path / "coupon_tampered.gcode.3mf"
+    with zipfile.ZipFile(plate_coupon, "r") as zin, zipfile.ZipFile(
+        tampered, "w", compression=zipfile.ZIP_DEFLATED
+    ) as zout:
+        for name in zin.namelist():
+            payload = zin.read(name)
+            if name == "Metadata/plate_1.gcode":
+                payload += b"\n; post-process comment\n"
+            zout.writestr(name, payload)
+
+    rep_tampered = parse_sliced_3mf(tampered, profile=cal, preset="fit_coupon_rd")
+    assert rep_tampered.ok is False
+    assert any(w.code == "GCODE_MD5_MISMATCH" and w.is_hard_fail for w in rep_tampered.warnings)
+
+    recompute_plate_gcode_md5(tampered)
+    rep_recomputed = parse_sliced_3mf(tampered, profile=cal, preset="fit_coupon_rd")
+    assert rep_recomputed.ok is True
+    assert rep_recomputed.status == "pass"
+
+    # 3. Oversized block under fit_coupon_rd emits COUPON_BUDGET_EXCEEDED warning
+    huge = bd.Box(90.0, 90.0, 20.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    exp_huge = export_iteration_artifacts(huge, tmp_path / "huge_coupon", material="pla_basic")
+    rep_huge = run_slicer_qa(
+        exp_huge.threemf_path,
+        out_plate_path=tmp_path / "huge_coupon" / "plate.gcode.3mf",
+        template_path=tmp_path / "no_tpl.3mf",
+        profile=cal,
+        preset="fit_coupon_rd",
+    )
+    assert rep_huge.ok is True
+    assert rep_huge.status == "warn"
+    assert any(w.code == "COUPON_BUDGET_EXCEEDED" for w in rep_huge.warnings)
+    assert not repo_result_json.exists()

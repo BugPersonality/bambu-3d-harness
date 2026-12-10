@@ -25,6 +25,7 @@ from harness.contracts import (
     MaterialId,
     PrinterRunState,
     PrinterTelemetrySnapshot,
+    ReviewVerdict,
     SlicerQAReport,
 )
 from harness.guards.print_guard import (
@@ -402,8 +403,14 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     assert any("glue-stick" in w for w in ticket.warnings)
 
     # Downstream verify_print_execution still emits >25% PETG-CF humidity warning
+    pass_ticket = ticket.model_copy(
+        update={
+            "expected_plate_type": "textured_pei",
+            "tier3_review_verdict": ReviewVerdict.PASS,
+        }
+    )
     hum_gate = verify_print_execution(
-        ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+        pass_ticket,
         art["plate_path"],
         full_checklist_ack(),
         idle_telemetry(ams_humidity_pct=30),
@@ -413,7 +420,7 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
 
     # 2. Missing nozzle_diameter_mm (None) FAILS CLOSED in verify_print_execution & MockP2SAdapter
     no_nozzle_gate = verify_print_execution(
-        ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+        pass_ticket,
         art["plate_path"],
         full_checklist_ack(),
         idle_telemetry(nozzle_diameter_mm=None),
@@ -424,7 +431,7 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     mock_no_nozzle = MockP2SAdapter(nozzle_diameter_mm=None)
     assert (
         mock_no_nozzle.start_print(
-            ticket.model_copy(update={"expected_plate_type": "textured_pei"}),
+            pass_ticket,
             art["plate_path"],
             full_checklist_ack(),
         ).allowed

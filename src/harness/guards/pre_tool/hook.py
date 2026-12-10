@@ -24,11 +24,11 @@ _SHELL_CMD_ARG_KEYS: Final[tuple[str, ...]] = ("CommandLine", "command", "cmd", 
 
 
 def evaluate_hook_payload(payload: Any) -> dict[str, str]:
-    """Evaluate a parsed Antigravity ``PreToolUse`` payload -> camelCase decision dict."""
+    """Evaluate a parsed Antigravity ``PreToolUse`` payload -> fail-closed camelCase decision."""
     if not isinstance(payload, dict):
         return {
-            "decision": "allow",
-            "reason": "Non-object hook payload ignored safely.",
+            "decision": "deny",
+            "reason": "Fail-closed: PreToolUse hook payload must be a JSON object.",
         }
 
     agent_cwd = resolve_agent_cwd(payload)
@@ -42,10 +42,21 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
         tool_name = str(payload.get("tool_name", "")).strip()
         tool_args = payload.get("tool_input")
 
-    if not isinstance(tool_args, dict):
-        return {"decision": "allow", "reason": "No actionable tool arguments."}
-
     norm_tool = tool_name.lower()
+
+    if not isinstance(tool_args, dict):
+        if norm_tool in READ_ONLY_TOOLS:
+            return {
+                "decision": "allow",
+                "reason": f"Read-only tool {tool_name!r} permitted without object arguments.",
+            }
+        return {
+            "decision": "deny",
+            "reason": (
+                f"Fail-closed: PreToolUse tool arguments for {tool_name or '<unknown>'!r} "
+                "must be a JSON object."
+            ),
+        }
 
     # 1. File mutation / delete / patch tools
     has_non_read_path_arg = (
@@ -88,18 +99,21 @@ def evaluate_hook_payload(payload: Any) -> dict[str, str]:
 
 
 def main(evaluator: Callable[[Any], dict[str, str]] | None = None) -> int:
-    """Read a PreToolUse JSON payload from stdin and emit a camelCase decision JSON line."""
+    """Read a PreToolUse JSON payload from stdin and emit a fail-closed decision JSON line."""
     eval_fn = evaluate_hook_payload if evaluator is None else evaluator
     raw_stdin = sys.stdin.read()
     if not raw_stdin.strip():
-        result = {"decision": "allow", "reason": "Empty hook payload ignored safely."}
+        result = {
+            "decision": "deny",
+            "reason": "Fail-closed: empty PreToolUse stdin payload.",
+        }
     else:
         try:
             payload = json.loads(raw_stdin)
         except json.JSONDecodeError:
             result = {
-                "decision": "allow",
-                "reason": "Malformed JSON hook payload ignored safely.",
+                "decision": "deny",
+                "reason": "Fail-closed: malformed JSON in PreToolUse stdin payload.",
             }
         else:
             try:

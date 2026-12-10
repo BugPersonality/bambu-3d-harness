@@ -10,6 +10,7 @@ import pytest
 from harness.config import IterationFiles
 from harness.contracts import (
     AmsTrayInfo,
+    CeremonyTier,
     CriticReviewRecord,
     GeometryQAReport,
     HmsAlert,
@@ -30,9 +31,16 @@ from harness.guards import (
     verify_app_pause_print,
     verify_print_execution,
 )
+from harness.guards.print_guard import Tier3ReviewWaiver
+from harness.guards.review_guard import CANONICAL_RENDER_SHEETS
 from harness.printer import MockP2SAdapter, default_p2s_ams_trays
 from harness.project import create_project, next_iteration
-from tests.factories import full_checklist_ack, idle_telemetry, populate_valid_iteration
+from tests.factories import (
+    full_checklist_ack,
+    idle_telemetry,
+    populate_valid_iteration,
+    write_real_png,
+)
 
 
 @pytest.fixture
@@ -46,6 +54,8 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
     )
     v1 = next_iteration(proj_dir, summary="Verified print", repo_root=tmp_path)
     art = populate_valid_iteration(proj_dir, v1, include_slice=True, material=MaterialId.PETG_CF)
+    renders_dir = v1 / IterationFiles.RENDERS_DIR
+    all_renders = {name: write_real_png(renders_dir / name) for name in CANONICAL_RENDER_SHEETS}
 
     log_review(
         proj_dir,
@@ -53,7 +63,10 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
             iteration="v001",
             verdict=ReviewVerdict.PASS,
             summary="Verified PETG-CF bracket",
-            blind_read_description="40x30x20 mm PETG-CF bracket resting flat at Z=0.",
+            blind_read_description=(
+                "40x30x20 mm matte black PETG-CF structural bracket resting flat at Z=0 "
+                "with uniform >=1.6 mm perimeter walls and zero unsupported overhangs."
+            ),
             vqa_checks=[
                 VqaCheckItem(
                     question="Is the PETG-CF bracket flat on the bed with valid walls?",
@@ -67,7 +80,7 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
                 qa_geometry_sha256=art["geom_sha"],
                 qa_slice_sha256=art["slice_sha"],
                 plate_sha256=art["plate_sha"],
-                render_sha256={IterationFiles.SHEET1_ISO: art["render_sha"]},
+                render_sha256=all_renders,
             ),
         ),
         slicer_available=True,
@@ -663,3 +676,122 @@ def test_print_guard_plate_aliases_explicit_mismatch_primary_ams_and_app_pause(
         ).allowed
         is False
     )
+
+
+def test_verify_print_execution_requires_strict_pass_or_verified_t1_waiver(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    """verify_print_execution rejects None/CONCERNS/FAIL unless valid UI T1_express waiver."""
+    _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
+    ack = full_checklist_ack()
+    tel = idle_telemetry()
+
+    # 1. None, CONCERNS, FAIL all rejected without waiver
+    for bad_verdict in (None, ReviewVerdict.CONCERNS, ReviewVerdict.FAIL):
+        t_bad = ticket.model_copy(update={"tier3_review_verdict": bad_verdict})
+        gate = verify_print_execution(t_bad, art["plate_path"], ack, tel)
+        assert gate.allowed is False, f"Expected block for verdict={bad_verdict!r}"
+
+    valid_waiver = Tier3ReviewWaiver(
+        project_id=ticket.project_id,
+        iteration=ticket.iteration,
+        ticket_id=ticket.ticket_id,
+        plate_sha256=ticket.plate_sha256,
+        tier=CeremonyTier.T1_EXPRESS,
+        reason="Simple quick-fit coupon inspected visually in 3D Studio.",
+        ui_authenticated=True,
+    )
+
+    # 2. Valid UI-authenticated T1_express waiver allows None and CONCERNS with warning
+    for waivable in (None, ReviewVerdict.CONCERNS):
+        t_waive = ticket.model_copy(update={"tier3_review_verdict": waivable})
+        ok_gate = verify_print_execution(
+            t_waive, art["plate_path"], ack, tel, tier3_waiver=valid_waiver
+        )
+        assert ok_gate.allowed is True, ok_gate.reasons
+        assert any("app_waive_tier3_review" in w for w in ok_gate.warnings)
+
+    # 3. FAIL verdict is NEVER waivable even with valid T1 waiver
+    t_fail = ticket.model_copy(update={"tier3_review_verdict": ReviewVerdict.FAIL})
+    fail_gate = verify_print_execution(
+        t_fail, art["plate_path"], ack, tel, tier3_waiver=valid_waiver
+    )
+    assert fail_gate.allowed is False
+    assert any("cannot be waived" in r for r in fail_gate.reasons)
+
+    # 4. Invalid waivers MUST fail closed: T2_studio, unauthenticated, wrong tool, wrong hash/id
+    t_none = ticket.model_copy(update={"tier3_review_verdict": None})
+    bad_waivers = [
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            plate_sha256=ticket.plate_sha256,
+            tier=CeremonyTier.T2_STUDIO,
+            reason="T2 must never be waived",
+            ui_authenticated=True,
+        ),
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            plate_sha256=ticket.plate_sha256,
+            tier=CeremonyTier.T1_EXPRESS,
+            reason="Missing UI auth",
+            ui_authenticated=False,
+        ),
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            plate_sha256=ticket.plate_sha256,
+            tier=CeremonyTier.T1_EXPRESS,
+            reason="Spoofed tool",
+            ui_authenticated=True,
+            issued_by_tool="stage_print_job",
+        ),
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            plate_sha256="0" * 64,
+            tier=CeremonyTier.T1_EXPRESS,
+            reason="Wrong plate hash",
+            ui_authenticated=True,
+        ),
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id="p999",
+            plate_sha256=ticket.plate_sha256,
+            tier=CeremonyTier.T1_EXPRESS,
+            reason="Wrong ticket id",
+            ui_authenticated=True,
+        ),
+        Tier3ReviewWaiver(
+            project_id=ticket.project_id,
+            iteration=ticket.iteration,
+            ticket_id=ticket.ticket_id,
+            plate_sha256=ticket.plate_sha256,
+            tier=CeremonyTier.T1_EXPRESS,
+            reason="   ",
+            ui_authenticated=True,
+        ),
+    ]
+    for bad_w in bad_waivers:
+        bad_gate = verify_print_execution(
+            t_none, art["plate_path"], ack, tel, tier3_waiver=bad_w
+        )
+        assert bad_gate.allowed is False, f"Invalid waiver unexpectedly allowed: {bad_w}"
+
+    # 5. Authoritative project_tier=T2_STUDIO rejects even a waiver claiming T1_express
+    forged_tier_gate = verify_print_execution(
+        t_none,
+        art["plate_path"],
+        ack,
+        tel,
+        tier3_waiver=valid_waiver,
+        project_tier=CeremonyTier.T2_STUDIO,
+    )
+    assert forged_tier_gate.allowed is False
+    assert any("T1_express" in r for r in forged_tier_gate.reasons)

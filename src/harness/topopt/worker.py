@@ -18,13 +18,29 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import sys
+import tempfile
 import time
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
 from harness.cad_lib.profiles import load_calibration_profile
+from harness.cad_sandbox import (
+    SEATBELT_EXECUTABLE,
+    WORKER_MAX_RSS_MIB,
+    apply_worker_rlimits,
+    build_sandbox_env,
+    build_seatbelt_profile,
+    collect_python_runtime_read_roots,
+    get_harness_package_src_dir,
+    is_seatbelt_available,
+    parse_runner_meta,
+    run_monitored_subprocess,
+    stage_readonly_calibration_root,
+)
 from harness.config import IterationFiles
 from harness.io_atomic import atomic_write_bytes, atomic_write_text, sha256_file
 from harness.topopt.spec import (
@@ -42,6 +58,213 @@ TOPOPT_RESULT_PREVIEW_PNG = "topopt_preview.png"
 TOPOPT_DENSITY_NPZ = "density_field.npz"
 TOPOPT_ORGANIC_STL = "topopt_organic.stl"
 TOPOPT_REPORT_JSON = "topopt_report.json"
+
+
+@dataclass(frozen=True)
+class TopOptSubprocessResult:
+    """Outcome of running ``harness.topopt.worker`` inside the OS-sandboxed subprocess."""
+
+    ok: bool
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    rss_exceeded: bool = False
+    peak_rss_mib: float | None = None
+    sandbox_backend: str = "audit_hook"
+    exec_error: str | None = None
+    runner_meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _extract_spec_mesh_files(spec_file: Path) -> list[Path]:
+    """Collect any existing ``MeshRegion.mesh_path`` files referenced in ``spec_file``."""
+    out: list[Path] = []
+    try:
+        raw = json.loads(spec_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    if not isinstance(raw, dict):
+        return out
+    for key in ("fixed_regions", "load_cases", "passive_solid", "passive_void"):
+        entries = raw.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            region = entry.get("region")
+            if (
+                isinstance(region, dict)
+                and region.get("kind") == "mesh"
+                and isinstance(region.get("mesh_path"), str)
+                and region["mesh_path"].strip()
+            ):
+                p = Path(os.path.realpath(region["mesh_path"].strip()))
+                if p not in out:
+                    out.append(p)
+    return out
+
+
+def run_topopt_worker_subprocess(
+    *,
+    repo_root: Path,
+    spec_file: Path,
+    out_dir: Path,
+    mode: Literal["preview", "solve"],
+    export_iteration_artifacts: bool = False,
+    keep_in_mesh_paths: Sequence[Path] = (),
+    keep_out_mesh_paths: Sequence[Path] = (),
+    non_design_step_path: Path | None = None,
+    timeout_s: int = 145,
+    max_wall_s: float | None = None,
+    center_xy: bool = False,
+    max_rss_mib: int = WORKER_MAX_RSS_MIB,
+    use_seatbelt: bool | None = None,
+) -> TopOptSubprocessResult:
+    """Execute ``python -B -m harness.topopt.worker`` under Seatbelt, minimal env & RSS cap."""
+    clamped_timeout = max(10, min(int(timeout_s), 300))
+    effective_wall_s = (
+        float(max(15, clamped_timeout - 15))
+        if max_wall_s is None
+        else max(1.0, float(max_wall_s))
+    )
+    src_dir = get_harness_package_src_dir()
+    repo_lib_dir = src_dir.parent / "library"
+    real_out_dir = Path(os.path.realpath(out_dir))
+    real_out_dir.mkdir(parents=True, exist_ok=True)
+    real_spec_file = Path(os.path.realpath(spec_file))
+
+    extra_read_files: list[Path] = [real_spec_file]
+    for p in (*keep_in_mesh_paths, *keep_out_mesh_paths):
+        rp = Path(os.path.realpath(p))
+        if rp not in extra_read_files:
+            extra_read_files.append(rp)
+    if non_design_step_path is not None:
+        rp = Path(os.path.realpath(non_design_step_path))
+        if rp not in extra_read_files:
+            extra_read_files.append(rp)
+    for mp in _extract_spec_mesh_files(real_spec_file):
+        if mp not in extra_read_files:
+            extra_read_files.append(mp)
+
+    seatbelt_enabled = (
+        is_seatbelt_available()
+        if use_seatbelt is None
+        else (bool(use_seatbelt) and is_seatbelt_available())
+    )
+
+    with (
+        tempfile.TemporaryDirectory(prefix="harness-topopt-tmp-") as work_tmp_raw,
+        tempfile.TemporaryDirectory(prefix="harness-topopt-sb-") as sb_dir_raw,
+    ):
+        work_tmp = Path(os.path.realpath(work_tmp_raw))
+        sb_dir = Path(os.path.realpath(sb_dir_raw))
+        staged_root = stage_readonly_calibration_root(repo_root, sb_dir)
+
+        pythonpath_parts = [os.path.realpath(src_dir)]
+        read_dirs: list[Path | str] = [
+            src_dir,
+            real_out_dir,
+            out_dir,
+            work_tmp,
+            staged_root,
+        ]
+        if repo_lib_dir.is_dir():
+            lib_shim_root = work_tmp / "_library_pkg"
+            lib_shim_root.mkdir(parents=True, exist_ok=True)
+            (lib_shim_root / "library").symlink_to(
+                os.path.realpath(repo_lib_dir), target_is_directory=True
+            )
+            pythonpath_parts.append(str(lib_shim_root))
+            read_dirs.append(repo_lib_dir)
+
+        all_read_roots = list(
+            dict.fromkeys(
+                [
+                    *collect_python_runtime_read_roots(),
+                    *(os.path.realpath(str(d)) for d in read_dirs),
+                ]
+            )
+        )
+        all_read_files = [os.path.realpath(str(f)) for f in extra_read_files]
+
+        env = build_sandbox_env(
+            work_tmp=work_tmp,
+            pythonpath_parts=pythonpath_parts,
+            staged_repo_root=staged_root,
+            read_roots=all_read_roots,
+            read_files=all_read_files,
+            rlimit_cpu_s=clamped_timeout + 15,
+        )
+
+        worker_cmd = [
+            sys.executable,
+            "-B",
+            "-m",
+            "harness.topopt.worker",
+            "--spec",
+            str(real_spec_file),
+            "--out-dir",
+            str(real_out_dir),
+            "--mode",
+            mode,
+            "--repo-root",
+            str(staged_root),
+        ]
+        if mode == "solve":
+            worker_cmd.extend(["--max-wall-s", f"{effective_wall_s:.1f}"])
+        if export_iteration_artifacts:
+            worker_cmd.append("--export-iteration-artifacts")
+        if center_xy:
+            worker_cmd.append("--center-xy")
+        for mesh_path in keep_in_mesh_paths:
+            worker_cmd.extend(["--keep-in-mesh", os.path.realpath(mesh_path)])
+        for mesh_path in keep_out_mesh_paths:
+            worker_cmd.extend(["--keep-out-mesh", os.path.realpath(mesh_path)])
+        if non_design_step_path is not None:
+            worker_cmd.extend(["--non-design-step", os.path.realpath(non_design_step_path)])
+
+        sandbox_backend = "audit_hook"
+        if seatbelt_enabled:
+            sb_profile = build_seatbelt_profile(
+                write_dirs=(real_out_dir, out_dir, work_tmp),
+                read_dirs=read_dirs,
+                read_files=extra_read_files,
+                deny_write_dirs=(staged_root,),
+                executable=sys.executable,
+            )
+            sb_path = Path(sb_dir_raw) / "topopt_worker.sb"
+            sb_path.write_text(sb_profile, encoding="utf-8")
+            cmd = [str(SEATBELT_EXECUTABLE), "-f", str(sb_path), *worker_cmd]
+            sandbox_backend = "seatbelt+audit_hook"
+        else:
+            cmd = worker_cmd
+
+        mon = run_monitored_subprocess(
+            cmd,
+            cwd=real_out_dir,
+            env=env,
+            timeout_s=clamped_timeout,
+            max_rss_mib=max_rss_mib,
+        )
+
+    meta = (
+        parse_runner_meta(mon.stdout)
+        if mon.returncode == 0 and not mon.timed_out and not mon.rss_exceeded
+        else {}
+    )
+    return TopOptSubprocessResult(
+        ok=mon.returncode == 0 and not mon.timed_out and not mon.rss_exceeded,
+        returncode=mon.returncode,
+        stdout=mon.stdout,
+        stderr=mon.stderr,
+        timed_out=mon.timed_out,
+        rss_exceeded=mon.rss_exceeded,
+        peak_rss_mib=mon.peak_rss_mib,
+        sandbox_backend=sandbox_backend,
+        exec_error=mon.exec_error,
+        runner_meta=meta,
+    )
 
 
 def run_topopt_job(
@@ -302,12 +525,49 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    cpu_s = int(os.environ.get("HARNESS_RLIMIT_CPU_S", "180"))
+    apply_worker_rlimits(cpu_seconds=cpu_s)
+
+    out_dir_real = Path(os.path.realpath(args.out_dir))
+    work_tmp_real = Path(
+        os.path.realpath(os.environ.get("HARNESS_CAD_TMPDIR") or tempfile.gettempdir())
+    )
+    tempfile.tempdir = str(work_tmp_real)
+
+    # Install defense-in-depth audit hook (strict writes + optional read allowlist)
+    from harness.cad_subprocess_worker import make_cad_audit_hook
+
+    read_roots: list[str] | None = None
+    raw_read_roots = os.environ.get("HARNESS_SANDBOX_READ_ROOTS")
+    if raw_read_roots:
+        parsed_rr = json.loads(raw_read_roots)
+        if isinstance(parsed_rr, list):
+            read_roots = [os.path.realpath(str(r)) for r in parsed_rr if isinstance(r, str)]
+    read_files: list[str] = [os.path.realpath(args.spec)]
+    raw_read_files = os.environ.get("HARNESS_SANDBOX_READ_FILES")
+    if raw_read_files:
+        parsed_rf = json.loads(raw_read_files)
+        if isinstance(parsed_rf, list):
+            read_files.extend(os.path.realpath(str(f)) for f in parsed_rf if isinstance(f, str))
+    for p in (*args.keep_in_mesh, *args.keep_out_mesh):
+        read_files.append(os.path.realpath(p))
+    if args.non_design_step is not None:
+        read_files.append(os.path.realpath(args.non_design_step))
+
+    sys.addaudithook(
+        make_cad_audit_hook(
+            allowed_roots=(out_dir_real, work_tmp_real),
+            allowed_read_roots=read_roots,
+            allowed_read_files=read_files,
+        )
+    )
+
     try:
         raw_spec = json.loads(args.spec.read_text(encoding="utf-8"))
         spec = TopOptSpec.model_validate(raw_spec)
         report = run_topopt_job(
             spec=spec,
-            out_dir=args.out_dir.resolve(),
+            out_dir=out_dir_real,
             mode=args.mode,
             repo_root=args.repo_root.resolve() if args.repo_root is not None else None,
             export_iteration_artifacts=bool(args.export_iteration_artifacts),
@@ -345,8 +605,10 @@ __all__ = [
     "TOPOPT_REPORT_JSON",
     "TOPOPT_RESULT_PREVIEW_PNG",
     "TOPOPT_SPEC_JSON",
+    "TopOptSubprocessResult",
     "main",
     "run_topopt_job",
+    "run_topopt_worker_subprocess",
 ]
 
 if __name__ == "__main__":

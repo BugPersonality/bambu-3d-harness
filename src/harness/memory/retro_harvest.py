@@ -52,9 +52,32 @@ _DEFECT_TO_CAL_RULE: Final[dict[str, tuple[str, str]]] = {
     "first_layer_lift": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "spaghetti": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
     "build_plate_marker": ("CAL-08", "Textured PEI Plate Hygiene & Release"),
-    "overhang_droop": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
-    "thin_wall": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
-    "infill_strike": ("CAL-05", "Wall Thickness, Overhangs & Gyroid Infill"),
+    "overhang_droop": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "thin_wall": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "infill_strike": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "fragile_protrusion": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "z_delamination_risk": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "missing_root_fillet": (
+        "CAL-05",
+        "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill",
+    ),
+    "snapped_ear": ("CAL-05", "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill"),
+    "snapped_tab": ("CAL-05", "Wall Thickness, Overhangs, Structural Allowables & Gyroid Infill"),
     "stringing": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "wet_filament": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
     "nozzle_clog": ("CAL-07", "PETG-CF Nozzle, Drying & Post-Processing Hygiene"),
@@ -75,6 +98,17 @@ _SNAPSHOT_SUFFIXES: Final[frozenset[str]] = frozenset({".jpg", ".jpeg", ".png", 
 _CLEARANCE_STEP_MM: Final[float] = 0.03
 _MIN_CLEARANCE_MM: Final[float] = 0.05
 _MAX_CLEARANCE_MM: Final[float] = 0.50
+_STRUCTURAL_FAILURE_DEFECTS: Final[frozenset[str]] = frozenset(
+    {
+        "fragile_protrusion",
+        "z_delamination_risk",
+        "missing_root_fillet",
+        "snapped_ear",
+        "snapped_tab",
+    }
+)
+_MIN_SIGMA_Z_ALLOW_MPA: Final[float] = 6.0
+_SIGMA_Z_DERATE_FACTOR: Final[float] = 0.90
 
 
 class PostmortemMeasurement(HarnessModel):
@@ -114,6 +148,19 @@ class CalibrationPatchProposal(HarnessModel):
     evidence_sources: list[str] = Field(default_factory=list)
 
 
+class MechanicsPatchProposal(HarnessModel):
+    """Proposed structural allowable update for ``workshop/printer-calibration.json``."""
+
+    material_id: str
+    field_path: str
+    current_value_mpa: float
+    proposed_value_mpa: float
+    delta_mpa: float
+    trigger_defects: list[str] = Field(default_factory=list)
+    rationale: str
+    evidence_sources: list[str] = Field(default_factory=list)
+
+
 class AceBulletProposal(HarnessModel):
     """Proposed ACE playbook delta for ``workshop/printer-profile.md``."""
 
@@ -140,6 +187,7 @@ class RetroHarvestPacket(HarnessModel):
     print_snapshot_paths: list[str] = Field(default_factory=list)
     watchdog_summary: list[dict[str, Any]] = Field(default_factory=list)
     calibration_proposals: list[CalibrationPatchProposal] = Field(default_factory=list)
+    mechanics_proposals: list[MechanicsPatchProposal] = Field(default_factory=list)
     ace_proposals: list[AceBulletProposal] = Field(default_factory=list)
     summary_markdown: str = ""
 
@@ -325,6 +373,61 @@ def _propose_calibration_patches(
     return proposals
 
 
+def _propose_mechanics_patches(
+    postmortems: list[tuple[str, PrintPostmortemRecord]],
+    calibration: CalibrationProfile | None,
+) -> list[MechanicsPatchProposal]:
+    """Propose conservative Z-layer allowable derating when physical prints snap/delaminate."""
+    if calibration is None:
+        return []
+
+    hits_by_mat: dict[str, tuple[set[str], list[str]]] = {}
+    for rel_src, record in postmortems:
+        mat_id = record.material_id
+        if mat_id not in calibration.materials:
+            continue
+        matched = {
+            d.strip().lower()
+            for d in record.defects
+            if d.strip().lower() in _STRUCTURAL_FAILURE_DEFECTS
+        }
+        if not matched:
+            continue
+        defects_set, sources_list = hits_by_mat.setdefault(mat_id, (set(), []))
+        defects_set.update(matched)
+        sources_list.append(rel_src)
+
+    proposals: list[MechanicsPatchProposal] = []
+    for mat_id, (defects_set, sources_list) in sorted(hits_by_mat.items()):
+        mat_cal = calibration.materials[mat_id]
+        mech = mat_cal.mechanics
+        if mech is None:
+            continue
+        current = float(mech.sigma_z_allow_mpa)
+        proposed = round(max(_MIN_SIGMA_Z_ALLOW_MPA, current * _SIGMA_Z_DERATE_FACTOR), 2)
+        if proposed >= current:
+            continue
+        sorted_defects = sorted(defects_set)
+        proposals.append(
+            MechanicsPatchProposal(
+                material_id=mat_id,
+                field_path=f"materials.{mat_id}.mechanics.sigma_z_allow_mpa",
+                current_value_mpa=current,
+                proposed_value_mpa=proposed,
+                delta_mpa=round(proposed - current, 2),
+                trigger_defects=sorted_defects,
+                rationale=(
+                    f"Physical postmortem reported structural failure(s) "
+                    f"({', '.join(sorted_defects)}) in {mat_id}; propose 10% conservative "
+                    f"sigma_z_allow_mpa derating and enforce root fillets/gussets via "
+                    f"cad_lib.mechanics."
+                ),
+                evidence_sources=sorted(set(sources_list)),
+            )
+        )
+    return proposals
+
+
 def _propose_ace_deltas(
     postmortems: list[tuple[str, PrintPostmortemRecord]],
     reviews: list[tuple[str, CriticReviewRecord]],
@@ -442,6 +545,7 @@ def _render_retro_markdown(
     ace_proposals: list[AceBulletProposal],
     watchdog_summary: list[dict[str, Any]] | None = None,
     snapshot_paths: list[str] | None = None,
+    mechanics_proposals: list[MechanicsPatchProposal] | None = None,
 ) -> str:
     lines = [
         f"# P6 Physical Retro Harvest — `{project_id}`",
@@ -470,6 +574,17 @@ def _render_retro_markdown(
                 f"- `{patch.field_path}`: `{patch.current_value_mm} mm` -> "
                 f"`{patch.proposed_value_mm} mm` (delta `{patch.delta_mm:+.3f} mm`) — "
                 f"{patch.rationale}"
+            )
+
+    if mechanics_proposals:
+        lines.extend(
+            ["", "## Proposed Mechanics Allowables Updates (`workshop/printer-calibration.json`)"]
+        )
+        for mpatch in mechanics_proposals:
+            lines.append(
+                f"- `{mpatch.field_path}`: `{mpatch.current_value_mpa} MPa` -> "
+                f"`{mpatch.proposed_value_mpa} MPa` (delta `{mpatch.delta_mpa:+.2f} MPa`, "
+                f"defects={mpatch.trigger_defects}) — {mpatch.rationale}"
             )
 
     lines.extend(["", "## Proposed ACE Playbook Updates (`workshop/printer-profile.md`)"])
@@ -571,6 +686,7 @@ def harvest_retro(
     existing_rules = _parse_existing_cal_rules(ws_dir / "printer-profile.md")
 
     cal_proposals = _propose_calibration_patches(postmortems, calibration)
+    mech_proposals = _propose_mechanics_patches(postmortems, calibration)
     ace_proposals = _propose_ace_deltas(
         postmortems, reviews, telemetry_logs, existing_rules, date_tag
     )
@@ -583,6 +699,7 @@ def harvest_retro(
         ace_proposals,
         watchdog_summary=watchdog_summary,
         snapshot_paths=snapshot_paths,
+        mechanics_proposals=mech_proposals,
     )
 
     return RetroHarvestPacket(
@@ -595,6 +712,7 @@ def harvest_retro(
         print_snapshot_paths=snapshot_paths,
         watchdog_summary=watchdog_summary,
         calibration_proposals=cal_proposals,
+        mechanics_proposals=mech_proposals,
         ace_proposals=ace_proposals,
         summary_markdown=summary_md,
     )
@@ -603,6 +721,7 @@ def harvest_retro(
 __all__ = [
     "AceBulletProposal",
     "CalibrationPatchProposal",
+    "MechanicsPatchProposal",
     "PostmortemMeasurement",
     "PrintPostmortemRecord",
     "RetroHarvestPacket",

@@ -154,10 +154,11 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
 
             full_ack = full_checklist_ack_dict()
 
-            # Tamper 1 byte in plate.gcode.3mf -> app_start_print MUST REJECT
+            # Tamper 1 byte in plate.gcode.3mf (even past OS read-only auto-lock) -> MUST REJECT
             original_plate_bytes = v2_plate.read_bytes()
             tampered_bytes = bytearray(original_plate_bytes)
             tampered_bytes[-1] ^= 0x01
+            v2_plate.chmod(0o644)
             v2_plate.write_bytes(bytes(tampered_bytes))
 
             tamper_res = await session.call_tool(
@@ -172,6 +173,7 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
 
             # Restore untampered plate -> app_start_print SUCCEEDS
             v2_plate.write_bytes(original_plate_bytes)
+            v2_plate.chmod(0o444)
             start_res = await session.call_tool(
                 "app_start_print",
                 {"project_id": E2E_PID, "print_id": print_id, "checklist_ack": full_ack},

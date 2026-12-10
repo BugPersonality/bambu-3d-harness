@@ -28,6 +28,13 @@ def locked_hook_project(tmp_path_factory: pytest.TempPathFactory) -> dict[str, P
     )
     v1 = next_iteration(proj_dir, summary="initial", repo_root=root)
     (v1 / "model.py").write_text("# v1\n", encoding="utf-8")
+
+    # Symlink placed inside v001 BEFORE OS read-only lock pointing outside
+    outside_target = root / "outside.py"
+    outside_target.write_text("# outside\n", encoding="utf-8")
+    inner_symlink = v1 / "escape.py"
+    inner_symlink.symlink_to(outside_target)
+
     lock_iteration(proj_dir, "v001", reason="approved baseline")
 
     v2 = next_iteration(proj_dir, summary="revision", repo_root=root)
@@ -37,12 +44,6 @@ def locked_hook_project(tmp_path_factory: pytest.TempPathFactory) -> dict[str, P
     # External symlink pointing into LOCKED v001/model.py
     ext_symlink = root / "sneaky_link.py"
     ext_symlink.symlink_to(v1 / "model.py")
-
-    # Symlink placed inside LOCKED v001 pointing outside
-    outside_target = root / "outside.py"
-    outside_target.write_text("# outside\n", encoding="utf-8")
-    inner_symlink = v1 / "escape.py"
-    inner_symlink.symlink_to(outside_target)
 
     return {
         "root": root,
@@ -348,6 +349,13 @@ def test_pre_tool_guard_main_fails_closed_on_unexpected_exception() -> None:
         "rm -rf ~/.gemini/config",
         "echo '{}' > workshop/printer-calibration.json",
         "rm -rf workshop",
+        "printf 'rm -rf %s\\n' workshop/maker.md | sh",
+        "chflags nouchg workshop/printer-calibration.json",
+        "python3 -c \"import os as x; x.open('~/.gemini/config/config.json', 1)\"",
+        "python3 -c \"import os as x; x.replace('a', '~/.gemini/config/config.json')\"",
+        "python3 -c \"from os import open as o; o('~/.gemini/config/config.json', 1)\"",
+        "python3 -c \"from os import replace as r; r('a', '~/.gemini/config/config.json')\"",
+        "python3 -c \"import shutil as sh; sh.rmtree('workshop')\"",
     ],
 )
 def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str) -> None:
@@ -379,6 +387,10 @@ def test_pre_tool_guard_blocks_printer_bypass_and_gemini_config(blocked_cmd: str
         "git status -sb",
         "make check",
         "uv run harness project list",
+        "echo 'P2S uses MQTT :8883 and FTPS :990 via BambuP2SLanAdapter'",
+        "printf 'ftps://192.168.1.50:990 mosquitto_pub\\n'",
+        "echo 'Do not edit workshop/printer-calibration.json directly'",
+        "python3 -c \"s = 'workshop/maker.md'; print(s.replace('maker', 'notes'))\"",
     ],
 )
 def test_pre_tool_guard_allows_safe_commands(safe_cmd: str) -> None:
@@ -434,10 +446,43 @@ def test_pre_tool_guard_blocks_gemini_config_write_and_handles_malformed_json() 
     )
     assert res_ws_read["decision"] == "allow"
 
-    # Malformed / empty stdin fails safely without crashing
-    assert invoke_pre_tool_hook("{not valid json")["decision"] == "allow"
-    assert invoke_pre_tool_hook("")["decision"] == "allow"
-    assert invoke_pre_tool_hook("[]")["decision"] == "allow"
+    # Malformed / empty / non-object stdin and non-dict tool_args FAIL CLOSED (deny)!
+    assert invoke_pre_tool_hook("{not valid json")["decision"] == "deny"
+    assert invoke_pre_tool_hook("")["decision"] == "deny"
+    assert invoke_pre_tool_hook("   \n")["decision"] == "deny"
+    assert invoke_pre_tool_hook("[]")["decision"] == "deny"
+    assert invoke_pre_tool_hook('"just-a-string"')["decision"] == "deny"
+    assert (
+        invoke_pre_tool_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(REPO_ROOT),
+                "toolCall": {"id": "call_bad_args", "name": "run_command", "args": "rm -rf /"},
+            }
+        )["decision"]
+        == "deny"
+    )
+    assert (
+        invoke_pre_tool_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(REPO_ROOT),
+                "toolCall": {"id": "call_bad_write", "name": "write_file", "args": None},
+            }
+        )["decision"]
+        == "deny"
+    )
+    # Read-only tool without dict args remains allowed
+    assert (
+        invoke_pre_tool_hook(
+            {
+                "hookEventName": "PreToolUse",
+                "cwd": str(REPO_ROOT),
+                "toolCall": {"id": "call_ro_null", "name": "read_file", "args": None},
+            }
+        )["decision"]
+        == "allow"
+    )
 
 
 def test_hooks_json_command_runs_cleanly_from_plugin_root() -> None:

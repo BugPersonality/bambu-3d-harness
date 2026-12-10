@@ -7,6 +7,7 @@ All domain models use ``extra="forbid"`` to catch field-name drift early.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -21,6 +22,10 @@ from harness.config import (
     BUILD_VOLUME_MM,
     CUTTER_EXCLUSION_ZONE_MM,
     DEFAULT_PLATE_TYPE,
+    EXTRUDER_CLEARANCE_DIST_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM,
+    EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM,
+    EXTRUDER_CLEARANCE_RADIUS_MM,
     GLB_UNITS,
     GLB_UP_AXIS,
     INCOMPATIBLE_MONOLITHIC_PAIRS,
@@ -29,8 +34,10 @@ from harness.config import (
     OVERHANG_PLA_WARN_MAX_DEG,
     PLA_SENSITIVE_MATERIALS,
     PRINTER_MODEL,
+    PURGE_EXCLUSION_Y_MM,
     SAFE_AMS_ENVELOPE_MM,
     WALL_TARGET_PLA_MM,
+    WRAPPING_EXCLUDE_RECT_MM,
 )
 
 
@@ -300,6 +307,17 @@ class ClearanceProfile(HarnessModel):
         return self
 
 
+class MaterialMechanicsSpec(HarnessModel):
+    """Conservative orthotropic FDM structural allowables for a filament material."""
+
+    e_xy_mpa: float = Field(gt=0.0, allow_inf_nan=False)
+    e_z_mpa: float = Field(gt=0.0, allow_inf_nan=False)
+    sigma_xy_allow_mpa: float = Field(gt=0.0, allow_inf_nan=False)
+    sigma_z_allow_mpa: float = Field(gt=0.0, allow_inf_nan=False)
+    tau_xz_allow_mpa: float = Field(gt=0.0, allow_inf_nan=False)
+    max_strain_pct: float = Field(gt=0.0, le=100.0, allow_inf_nan=False)
+
+
 class MaterialCalibration(HarnessModel):
     """Per-material DfAM, thermal, and tolerance calibration."""
 
@@ -318,6 +336,9 @@ class MaterialCalibration(HarnessModel):
     requires_drying_before_print: bool = False
     softening_temp_vicat_c: float | None = Field(default=None, gt=0.0)
     ams_compatible: bool = True
+    pressure_advance_k: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    flow_ratio: float | None = Field(default=None, ge=0.5, le=1.5, allow_inf_nan=False)
+    mechanics: MaterialMechanicsSpec | None = None
     notes: str = ""
 
     @model_validator(mode="after")
@@ -354,6 +375,20 @@ class CalibrationProfile(HarnessModel):
     build_volume_mm: Vec3 = BUILD_VOLUME_MM
     safe_ams_envelope_mm: Vec3 = SAFE_AMS_ENVELOPE_MM
     cutter_exclusion_zone_mm: tuple[float, float] = CUTTER_EXCLUSION_ZONE_MM
+    purge_exclusion_y_mm: float = Field(default=PURGE_EXCLUSION_Y_MM, ge=0.0, allow_inf_nan=False)
+    wrapping_exclude_rect_mm: tuple[float, float, float, float] | None = WRAPPING_EXCLUDE_RECT_MM
+    extruder_clearance_radius_mm: float = Field(
+        default=EXTRUDER_CLEARANCE_RADIUS_MM, gt=0.0, allow_inf_nan=False
+    )
+    extruder_clearance_height_to_rod_mm: float = Field(
+        default=EXTRUDER_CLEARANCE_HEIGHT_TO_ROD_MM, gt=0.0, allow_inf_nan=False
+    )
+    extruder_clearance_dist_to_rod_mm: float = Field(
+        default=EXTRUDER_CLEARANCE_DIST_TO_ROD_MM, gt=0.0, allow_inf_nan=False
+    )
+    extruder_clearance_height_to_lid_mm: float = Field(
+        default=EXTRUDER_CLEARANCE_HEIGHT_TO_LID_MM, gt=0.0, allow_inf_nan=False
+    )
     xy_hole_compensation_mm: float = 0.0
     xy_contour_compensation_mm: float = 0.0
     elefant_foot_compensation_mm: float = Field(default=0.15, ge=0.0, le=1.0)
@@ -384,6 +419,15 @@ class CalibrationProfile(HarnessModel):
         seen_slots = [s.slot for s in self.ams_slots]
         if len(seen_slots) != len(set(seen_slots)):
             raise ValueError("ams_slots contains duplicate slot indices")
+        if self.wrapping_exclude_rect_mm is not None:
+            x0, y0, x1, y1 = self.wrapping_exclude_rect_mm
+            if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+                raise ValueError("wrapping_exclude_rect_mm coordinates must be finite")
+            if x1 <= x0 or y1 <= y0:
+                raise ValueError(
+                    "wrapping_exclude_rect_mm must satisfy x1 > x0 and y1 > y0; "
+                    f"got {self.wrapping_exclude_rect_mm}"
+                )
         return self
 
     def get_clearance(self, material_id: str, fit: FitClass | str) -> float:
@@ -1069,6 +1113,7 @@ class LedgerEntry(HarnessModel):
         "slicer_qa",
         "render_pack",
         "critic_review",
+        "tier3_waived",
         "feedback_pin",
         "opened_in_bambu_studio",
         "bed_snapshot_captured",
@@ -1399,6 +1444,7 @@ __all__ = [
     "LockedItem",
     "MaterialCalibration",
     "MaterialId",
+    "MaterialMechanicsSpec",
     "OverhangSummary",
     "PlateObjectInfo",
     "PrintChecklistAck",

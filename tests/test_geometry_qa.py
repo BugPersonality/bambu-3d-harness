@@ -461,10 +461,10 @@ def test_mesh_repair_cascade_and_fast_footprint_png(tmp_path: Path) -> None:
 
 def test_open_non_watertight_shell_and_multisolid_stl_without_networkx(tmp_path: Path) -> None:
     """Blocker 1: Open shell fails cleanly (no networkx crash), pinhole fills, STL solid_count=2."""
-    # 1A: Open box shell missing entire top face (2 triangles -> 4-edge open boundary)
+    # 1A: Open box missing top & +X faces (non-planar boundary unfillable even with networkx)
     box_tm = trimesh.creation.box(extents=(20.0, 20.0, 10.0))
     box_tm.apply_translation([0.0, 0.0, 5.0])
-    keep_mask = box_tm.face_normals[:, 2] < 0.9
+    keep_mask = (box_tm.face_normals[:, 2] < 0.9) & (box_tm.face_normals[:, 0] < 0.9)
     open_shell = trimesh.Trimesh(
         vertices=box_tm.vertices, faces=box_tm.faces[keep_mask], process=False
     )
@@ -701,3 +701,187 @@ def test_geometry_checks_pure_helper_unit_paths(tmp_path: Path) -> None:
     b_span2, cant2 = measure_bridges_and_cantilevers(stem, arm, 0.4, 45.0)
     assert b_span2 == pytest.approx(0.0)
     assert cant2 > 15.0
+
+
+def test_tall_part_over_200mm_never_skips_bridge_check_and_prioritizes_ceilings(
+    tmp_path: Path,
+) -> None:
+    """P1-C regression: >200 mm tall part maintains eff_step <= 1.0 mm and detects high bridge."""
+    from harness.validators.geometry_checks import build_slice_heights
+
+    # 220 mm tall dual-pillar frame with a 30 mm unsupported bridge roof at Z = 185..190 mm
+    with bd.BuildPart() as bp_tall:
+        with bd.Locations((-19.0, 0.0, 0.0)):
+            bd.Box(8.0, 24.0, 220.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((19.0, 0.0, 0.0)):
+            bd.Box(8.0, 24.0, 220.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 185.0)):
+            bd.Box(46.0, 24.0, 5.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        # Wide base tying both pillars together on the bed
+        bd.Box(54.0, 32.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+
+    tall_stl = _export_stl(bp_tall.part, tmp_path / "tall_220_bridge.stl")
+    tm = trimesh.load(str(tall_stl), force="mesh")
+    assert isinstance(tm, trimesh.Trimesh)
+
+    heights = build_slice_heights(tm, 0.0, 220.0, slice_step_mm=0.4)
+    diffs = np.diff(np.asarray(heights, dtype=np.float64))
+    assert float(diffs.max()) <= 1.05
+    # Downward ceiling at Z=185.0 must be straddled tightly (184.92 & 185.08)
+    assert any(abs(z - 184.92) < 0.05 for z in heights)
+    assert any(abs(z - 185.08) < 0.05 for z in heights)
+
+    qa_tall = run_geometry_qa(tall_stl, material="pla_basic", render_footprint=False)
+    assert qa_tall.max_bridge_span_mm == pytest.approx(30.0, abs=2.5)
+    assert any(f.code == "BRIDGE_SPAN_WARN" for f in qa_tall.findings)
+
+    # Even with coarse caller slice_step_mm=2.5, max_bridge_dz = max(2.0, 1.5*eff_step) catches it
+    qa_coarse = run_geometry_qa(
+        tall_stl, material="pla_basic", slice_step_mm=2.5, render_footprint=False
+    )
+    assert qa_coarse.max_bridge_span_mm == pytest.approx(30.0, abs=2.5)
+
+    # Downward ceilings (nz < -0.98) take priority over >100 upward ridges (cap raised 40 -> 120)
+    up_boxes = [
+        trimesh.creation.box(
+            extents=(10.0, 10.0, 0.5),
+            transform=trimesh.transformations.translation_matrix([0, 0, i * 2.0 + 0.25]),
+        )
+        for i in range(65)
+    ]
+    ceiling_slab = trimesh.creation.box(
+        extents=(40.0, 40.0, 2.0),
+        transform=trimesh.transformations.translation_matrix([0, 0, 191.0]),  # bottom at Z=190
+    )
+    stacked_mesh = trimesh.util.concatenate([*up_boxes, ceiling_slab])
+    assert isinstance(stacked_mesh, trimesh.Trimesh)
+    pri_heights = build_slice_heights(stacked_mesh, 0.0, 210.0, slice_step_mm=0.4)
+    assert any(abs(z - 189.92) < 0.05 for z in pri_heights)
+    assert any(abs(z - 190.08) < 0.05 for z in pri_heights)
+
+
+def test_estimate_min_wall_no_slice_truncation_and_deduplication(tmp_path: Path) -> None:
+    """P1-C regression: estimate_min_wall_mm never truncates at [:4] and finds thinnest slice."""
+    from shapely.geometry import box as shapely_box
+
+    from harness.validators.geometry_checks import estimate_min_wall_mm
+
+    # 1. Thinnest warn wall (0.52 mm) placed at index 10 (well past old [:4] truncation!)
+    warn_thick = shapely_box(0.0, 0.0, 0.78, 20.0)
+    warn_thin = shapely_box(0.0, 0.0, 0.52, 20.0)
+    warn_list = [warn_thick] * 10 + [warn_thin]
+    slices = [(float(i + 1), g) for i, g in enumerate(warn_list)]
+    est = estimate_min_wall_mm(slices, warn_geoms=warn_list)
+    assert est is not None
+    assert est == pytest.approx(0.52, abs=0.04)
+
+    # 2. All slices > target_mm (1.2 mm): 30 identical 20 mm slabs + 1 thin 1.5 mm rib
+    thick_slab = shapely_box(0.0, 0.0, 20.0, 20.0)
+    thin_rib_gt_target = shapely_box(0.0, 0.0, 1.50, 20.0)
+    gt_slices = [(float(i + 1), thick_slab) for i in range(30)] + [(31.0, thin_rib_gt_target)]
+    est_gt = estimate_min_wall_mm(gt_slices, target_mm=1.2)
+    assert est_gt is not None
+    assert est_gt == pytest.approx(1.50, abs=0.06)
+
+    # 3. End-to-end 3D part: tall 0.78 mm wall topped by a shorter 0.54 mm wall segment
+    with bd.BuildPart() as bp_stepped_wall:
+        bd.Box(25.0, 25.0, 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 4.0)):
+            bd.Box(0.78, 12.0, 5.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        with bd.Locations((0.0, 0.0, 9.0)):
+            bd.Box(0.54, 12.0, 1.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    qa_stepped = run_geometry_qa(
+        _export_stl(bp_stepped_wall.part, tmp_path / "stepped_warn_wall.stl"),
+        material="pla_basic",
+        render_footprint=False,
+        structural_exempt=True,
+    )
+    assert qa_stepped.walls is not None
+    assert qa_stepped.walls.min_detected_mm is not None
+    assert qa_stepped.walls.min_detected_mm == pytest.approx(0.54, abs=0.06)
+
+
+def test_p2s_purge_and_wrapping_exclude_zones_qa_and_sheet4(tmp_path: Path) -> None:
+    """P1-C: Front purge strip and rear-right wrapping zone emit WARN & render on Sheet 4."""
+    from harness.render.panels import render_bed_footprint_panel
+
+    # 1. Part placed inside front purge strip: centered Y in [-126, -118] (bed Y in [2, 10])
+    purge_hit = bd.Pos(0.0, -122.0, 0.0) * bd.Box(
+        30.0, 8.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_purge = run_geometry_qa(
+        _export_stl(purge_hit, tmp_path / "purge_hit.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    purge_findings = [f for f in qa_purge.findings if f.code == "PURGE_EXCLUSION_ZONE"]
+    assert len(purge_findings) == 1
+    assert purge_findings[0].severity is Severity.WARN
+    assert "+Y" in purge_findings[0].suggestion or "+10.0" in purge_findings[0].suggestion
+
+    # 2. Part placed in rear-right wrapping_exclude_area:
+    #    bed X in [153, 216], Y in [235, 256] -> centered X in [25, 88], Y in [107, 128]
+    wrap_hit = bd.Pos(56.0, 117.0, 0.0) * bd.Box(
+        30.0, 14.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_wrap = run_geometry_qa(
+        _export_stl(wrap_hit, tmp_path / "wrap_hit.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    wrap_findings = [f for f in qa_wrap.findings if f.code == "WRAPPING_EXCLUSION_ZONE"]
+    assert len(wrap_findings) == 1
+    assert wrap_findings[0].severity is Severity.WARN
+    assert "Shift placement" in wrap_findings[0].suggestion
+
+    # 3. Rear-left mirrored position (X=-56, Y=+117) does NOT hit wrapping or purge zones
+    rear_left = bd.Pos(-56.0, 117.0, 0.0) * bd.Box(
+        30.0, 14.0, 10.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+    )
+    qa_rl = run_geometry_qa(
+        _export_stl(rear_left, tmp_path / "rear_left.stl"),
+        material="pla_basic",
+        render_footprint=False,
+    )
+    assert not any(
+        f.code in {"PURGE_EXCLUSION_ZONE", "WRAPPING_EXCLUSION_ZONE"} for f in qa_rl.findings
+    )
+
+    # 4. Sheet 4 footprint panel & map visibly render both amber purge and violet wrapping zones
+    clean_box = bd.Box(30.0, 30.0, 15.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    clean_stl = _export_stl(clean_box, tmp_path / "sheet4_zones.stl")
+    fp_png = tmp_path / "sheet4_footprint.png"
+    qa_clean = run_geometry_qa(
+        clean_stl, material="pla_basic", render_footprint=True, footprint_out_path=fp_png
+    )
+    tm_clean = trimesh.load(str(clean_stl), force="mesh")
+    assert isinstance(tm_clean, trimesh.Trimesh)
+
+    panel_img = render_bed_footprint_panel(tm_clean, None, qa_clean, width=760, height=420)
+    panel_arr = np.asarray(panel_img.convert("RGB"), dtype=np.int16)
+    # Amber purge pixels (warm yellow-orange: R > 90, G > 55, B < 35)
+    amber_px = int(
+        ((panel_arr[:, :, 0] > 90) & (panel_arr[:, :, 1] > 55) & (panel_arr[:, :, 2] < 35)).sum()
+    )
+    # Violet wrapping pixels (R in [65..220], G < 150, B > 100 and B > G + 25)
+    violet_px = int(
+        (
+            (panel_arr[:, :, 0] > 65)
+            & (panel_arr[:, :, 2] > 100)
+            & (panel_arr[:, :, 2] > panel_arr[:, :, 1] + 25)
+        ).sum()
+    )
+    assert amber_px > 500, f"Expected visible amber front purge strip on Sheet 4, got {amber_px} px"
+    assert violet_px > 300, f"Expected visible violet wrapping zone on Sheet 4, got {violet_px} px"
+
+    fp_arr = np.asarray(Image.open(fp_png).convert("RGB"), dtype=np.int16)
+    fp_amber = int(((fp_arr[:, :, 0] > 90) & (fp_arr[:, :, 1] > 55) & (fp_arr[:, :, 2] < 45)).sum())
+    fp_violet = int(
+        (
+            (fp_arr[:, :, 0] > 60)
+            & (fp_arr[:, :, 2] > 100)
+            & (fp_arr[:, :, 2] > fp_arr[:, :, 1] + 25)
+        ).sum()
+    )
+    assert fp_amber > 1000
+    assert fp_violet > 500

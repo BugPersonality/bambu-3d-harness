@@ -10,6 +10,11 @@ Every standard tag below matches `src/harness/memory/retro_harvest.py` (`_DEFECT
 | Drooping undersides or curled curves | `overhang_droop` | `[CAL-05]` | Replace bottom fillets with `45°` chamfers, re-orient part, or add `45°` teardrop/roof geometry |
 | Weak, missing, or razor-thin walls | `thin_wall` | `[CAL-05]` | Thicken walls to calibrated material target in `printer-calibration.json` (`v+1`) |
 | Nozzle scrape or infill chatter | `infill_strike` | `[CAL-05]` | Enforce **Gyroid** infill (never Grid at CoreXY speeds) |
+| Slender protruding ear/hook/tab snaps under load | `fragile_protrusion` | `[CAL-05]` | Verify with `cad_lib.mechanics` (`check_cantilever_ear`), thicken root section, or add `gusset_rib` in `v+1`; consider `sigma_z_allow_mpa` derating via `harness memory retro` |
+| Layer-line peel or delamination on cantilevered bend | `z_delamination_risk` | `[CAL-05]` | Re-orient load path into XY layers or thicken section against conservative P2S Z allowables (`PLA 14 MPa` / `PETG-CF 11 MPa`) |
+| Fracture initiating at sharp 90° base corner | `missing_root_fillet` | `[CAL-05]` | Add generous root fillet (`r >= 1.5–2.0 mm`) or triangular `gusset_rib` to drop `K_t` from `2.2` toward `1.2` |
+| Cable-winding or mounting ear snapped off | `snapped_ear` | `[CAL-05]` | Replace with calibrated `cable_winding_ear` / `mounting_ear_tab`, add gusset, and review `sigma_z_allow_mpa` proposal from `harness memory retro` |
+| Retaining tab or snap lug sheared at root | `snapped_tab` | `[CAL-05]` | Check `check_cantilever_ear` / `check_snap_fit`, print flex arms flat in XY, and thicken root in `v+1` |
 | Excessive multi-color purge pile | `flush_waste` | `[CAL-06]` | Split by color with `alignment_pin` / `alignment_socket` or orient color bands along Z |
 | Split/delamination between colored layers | `material_delamination` | `[CAL-06]` | Never fuse PLA Basic + PETG-CF monolithically; separate into mechanically keyed parts |
 | Stringing or wisps on print | `stringing` | `[CAL-07]` | Dry filament per `printer-calibration.json` (enforce `> 48 °C` PLA-melt interlock before PETG-CF drying) |

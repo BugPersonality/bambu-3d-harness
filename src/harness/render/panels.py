@@ -40,6 +40,8 @@ from harness.mesh.slicing import (
 from harness.validators.geometry_checks import (
     OVERHANG_HIGH_RISK_MIN_AREA_MM2,
     OVERHANG_WARN_MIN_AREA_MM2,
+    resolve_purge_exclusion_y_mm,
+    resolve_wrapping_exclude_rect_mm,
 )
 
 # Dark engineering studio color palette
@@ -532,6 +534,8 @@ def render_bed_footprint_panel(
     bx, by, _ = cal.build_volume_mm
     sx, sy, _ = cal.safe_ams_envelope_mm
     cx, cy = cal.cutter_exclusion_zone_mm
+    purge_y = resolve_purge_exclusion_y_mm(cal)
+    wrap_rect = resolve_wrapping_exclude_rect_mm(cal)
 
     bmin = mesh.bounds[0]
     bmax = mesh.bounds[1]
@@ -599,6 +603,44 @@ def render_bed_footprint_panel(
     ax0, ay1 = plate_to_px(ams_mx, ams_my)
     ax1, ay0 = plate_to_px(ams_mx + sx, ams_my + sy)
     draw.rectangle([ax0, ay0, ax1, ay1], outline=(80, 125, 190), width=1)
+
+    # Front nozzle purge strip (bed Y in [0, purge_y], e.g. [0, 12] mm)
+    if purge_y > 0.0:
+        pz_x0, pz_y1 = plate_to_px(0.0, 0.0)
+        pz_x1, pz_y0 = plate_to_px(bx, min(purge_y, by))
+        draw.rectangle(
+            [pz_x0, pz_y0, pz_x1, pz_y1],
+            fill=(102, 68, 18),
+            outline=ACCENT_AMBER,
+            width=1,
+        )
+        if (pz_x1 - pz_x0) >= 84.0 and (pz_y1 - pz_y0) >= 9.0:
+            label_x = pz_x0 + max(18.0, cx * scale + 6.0)
+            draw.text(
+                (label_x, pz_y0 + 1.0),
+                f"PURGE Y<={purge_y:g}mm",
+                fill=ACCENT_AMBER,
+                font=load_font(9),
+            )
+
+    # Rear-right P2S wrapping exclude area (bed X in [153, 216], Y in [235, 256] mm)
+    if wrap_rect is not None:
+        wx0, wy0, wx1, wy1 = wrap_rect
+        wr_x0, wr_y1 = plate_to_px(wx0, wy0)
+        wr_x1, wr_y0 = plate_to_px(wx1, wy1)
+        draw.rectangle(
+            [wr_x0, wr_y0, wr_x1, wr_y1],
+            fill=(78, 34, 118),
+            outline=(192, 132, 252),
+            width=2,
+        )
+        if (wr_x1 - wr_x0) >= 42.0 and (wr_y1 - wr_y0) >= 11.0:
+            draw.text(
+                (wr_x0 + 4.0, wr_y0 + 2.0),
+                "WRAP EXCL",
+                fill=(233, 213, 255),
+                font=load_font(9),
+            )
 
     # Front-left filament cutter exclusion zone
     if cx > 0.0 and cy > 0.0:
@@ -687,8 +729,8 @@ def render_bed_footprint_panel(
 
     draw.text(
         (14, height - 22),
-        f"Plate [-{shift_x:g},+{shift_x:g}]×[-{shift_y:g},+{shift_y:g}] | AMS {sx:g}×{sy:g} | "
-        f"Red: Cutter/Off-Plate | Green: Bed | + CoM",
+        f"Plate [-{shift_x:g},+{shift_x:g}]×[-{shift_y:g},+{shift_y:g}] | "
+        "Red:Cutter/Off | Amber:Purge | Violet:Wrap | Green:Bed | + CoM",
         fill=TEXT_SECONDARY,
         font=font_sm,
     )
@@ -749,13 +791,21 @@ def render_qa_metrics_panel(
                 ACCENT_RED if qa_report.exceeds_build_volume else TEXT_PRIMARY,
             )
         )
-        ams_ok = not qa_report.exceeds_safe_ams_envelope and not qa_report.intersects_cutter_zone
+        zone_warn = any(
+            f.code in {"PURGE_EXCLUSION_ZONE", "WRAPPING_EXCLUSION_ZONE"}
+            for f in qa_report.findings
+        )
+        ams_ok = (
+            not qa_report.exceeds_safe_ams_envelope
+            and not qa_report.intersects_cutter_zone
+            and not zone_warn
+        )
         rows.append(
             (
-                "Envelope / Cutter",
+                "Envelope / Zones",
                 f"SAFE AMS (<={sx:g}×{sy:g}×{sz:g}mm)"
                 if ams_ok
-                else "CHECK ENVELOPE / CUTTER ZONE",
+                else "CHECK ENVELOPE / EXCLUDE ZONES",
                 ACCENT_EMERALD if ams_ok else ACCENT_AMBER,
             )
         )
@@ -1020,6 +1070,8 @@ def render_footprint_map(
     cal = profile or default_calibration_profile()
     bx, by, _ = cal.build_volume_mm
     cut_x, cut_y = cal.cutter_exclusion_zone_mm
+    purge_y = resolve_purge_exclusion_y_mm(cal)
+    wrap_rect = resolve_wrapping_exclude_rect_mm(cal)
     half_x = bx * 0.5
     half_y = by * 0.5
 
@@ -1080,7 +1132,7 @@ def render_footprint_map(
         color=(30, 41, 59, 255),
     )
 
-    # 0. Canonical centered build plate boundary [-bx/2, +bx/2] x [-by/2, +by/2] & cutter zone
+    # 0. Canonical centered build plate boundary [-bx/2, +bx/2] x [-by/2, +by/2] & keep-out zones
     pb_x0, pb_y1 = _to_px(-half_x, -half_y)
     pb_x1, pb_y0 = _to_px(half_x, half_y)
     draw.rectangle(
@@ -1089,6 +1141,35 @@ def render_footprint_map(
         outline=(239, 68, 68, 255) if is_off_plate else (148, 163, 184, 210),
         width=3 if is_off_plate else 2,
     )
+    if purge_y > 0.0:
+        pz_x0, pz_y1 = _to_px(-half_x, -half_y)
+        pz_x1, pz_y0 = _to_px(half_x, -half_y + min(purge_y, by))
+        draw.rectangle(
+            [(pz_x0, pz_y0), (pz_x1, pz_y1)],
+            fill=(180, 110, 20, 95),
+            outline=(245, 158, 11, 225),
+            width=2,
+        )
+        draw.text(
+            (pz_x0 + max(24.0, cut_x * scale + 8.0), pz_y0 + 3.0),
+            f"PURGE Y<={purge_y:g}mm",
+            fill=(253, 224, 71, 235),
+        )
+    if wrap_rect is not None:
+        wx0, wy0, wx1, wy1 = wrap_rect
+        wr_x0, wr_y1 = _to_px(wx0 - half_x, wy0 - half_y)
+        wr_x1, wr_y0 = _to_px(wx1 - half_x, wy1 - half_y)
+        draw.rectangle(
+            [(wr_x0, wr_y0), (wr_x1, wr_y1)],
+            fill=(126, 34, 206, 115),
+            outline=(192, 132, 252, 235),
+            width=2,
+        )
+        draw.text(
+            (wr_x0 + 6.0, wr_y0 + 4.0),
+            "WRAP EXCL",
+            fill=(243, 232, 255, 240),
+        )
     if cut_x > 0.0 and cut_y > 0.0:
         cz_x0, cz_y1 = _to_px(-half_x, -half_y)
         cz_x1, cz_y0 = _to_px(-half_x + cut_x, -half_y + cut_y)
@@ -1204,8 +1285,8 @@ def render_footprint_map(
     draw.text(
         (20, 36),
         (
-            f"Grid: {grid_step:.0f} mm  |  Emerald=Bed Footprint  "
-            "Cyan=Support Hull  Magenta=Thin Wall  Red=Island"
+            f"Grid: {grid_step:.0f} mm  |  Emerald=Bed  "
+            "Amber=Purge  Violet=Wrap  Red=Cutter/Island"
         ),
         fill=(226, 232, 240, 255),
     )

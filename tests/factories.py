@@ -34,6 +34,8 @@ from harness.config import (
     resolve_repo_root,
 )
 from harness.contracts import (
+    CeremonyTier,
+    CriticReviewRecord,
     FilamentUsage,
     GeometryQAReport,
     MaterialId,
@@ -41,8 +43,12 @@ from harness.contracts import (
     PrinterConnectionMode,
     PrinterRunState,
     PrinterTelemetrySnapshot,
+    ReviewEvidenceHashes,
+    ReviewVerdict,
     SlicerQAReport,
+    VqaCheckItem,
 )
+from harness.guards.review_guard import CANONICAL_RENDER_SHEETS, log_review
 from harness.mcp.runtime import (
     APP_ONLY_TOOL_NAME_SET,
     MCP_UI_EXTENSION_ID,
@@ -255,11 +261,17 @@ def populate_valid_iteration(
     }
 
 
-def setup_staged_print_project(repo_root: Path) -> tuple[str, Path, Path]:
+def setup_staged_print_project(
+    repo_root: Path,
+    *,
+    slug: str = "test-bracket",
+    tier: CeremonyTier = CeremonyTier.T1_EXPRESS,
+) -> tuple[str, Path, Path]:
     """Create a complete project with Tier 1/2/3 proofs ready for staging & print start."""
     proj_dir = create_project(
-        slug="test-bracket",
+        slug=slug,
         goal="Verify physical print safety gate",
+        tier=tier,
         repo_root=repo_root,
         date_str="2026-12-09",
     )
@@ -292,6 +304,57 @@ def setup_staged_print_project(repo_root: Path) -> tuple[str, Path, Path]:
 
     generate_render_pack(proj_dir, "v001", repo_root=repo_root, backend="python")
     return proj_dir.name, proj_dir, iter_dir
+
+
+def log_valid_pass_review(proj_dir: Path, iter_dir: Path) -> CriticReviewRecord:
+    """Log a valid fail-closed Tier 3 PASS review matching on-disk QA/render hashes."""
+    renders_dir = iter_dir / IterationFiles.RENDERS_DIR
+    render_shas = {
+        name: sha256_file(renders_dir / name)
+        if (renders_dir / name).is_file()
+        else write_real_png(renders_dir / name)
+        for name in CANONICAL_RENDER_SHEETS
+    }
+    plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
+    slice_path = iter_dir / IterationFiles.QA_SLICE
+    record = CriticReviewRecord(
+        iteration=iter_dir.name,
+        verdict=ReviewVerdict.PASS,
+        summary="All Tier 1/2 QA and 4 canonical diagnostic render sheets verified clean.",
+        blind_read_description=(
+            "Parametric PLA calibration part resting flat at Z=0 with crisp bores, clean "
+            "45-degree bottom chamfer, uniform perimeter walls, and zero unsupported overhangs."
+        ),
+        vqa_checks=[
+            VqaCheckItem(
+                question="Are all outer walls >= 1.2 mm across Sheet 3 cross-sections?",
+                expected=">= 1.2 mm walls with zero thin-wall defects",
+                observed="Verified clean across Sheet 3 Z-slices and Tier 1 QA.",
+                status="PASS",
+            ),
+            VqaCheckItem(
+                question="Is the bottom footprint seated flat at Z=0 on Sheet 4 printability?",
+                expected="Full flat emerald bed contact with zero floating islands",
+                observed="Confirmed flat bed contact on Sheet 4.",
+                status="PASS",
+            ),
+            VqaCheckItem(
+                question="Do overall outer dimensions match Sheet 2 orthographic callouts?",
+                expected="Envelope within P2S build volume and safe cutter margins",
+                observed="Verified on Sheet 2 ortho projections.",
+                status="PASS",
+            ),
+        ],
+        evidence=ReviewEvidenceHashes(
+            model_sha256=sha256_file(iter_dir / IterationFiles.MODEL_3MF),
+            qa_geometry_sha256=sha256_file(iter_dir / IterationFiles.QA_GEOMETRY),
+            qa_slice_sha256=sha256_file(slice_path) if slice_path.is_file() else None,
+            plate_sha256=sha256_file(plate_path) if plate_path.is_file() else None,
+            render_sha256=render_shas,
+        ),
+        slicer_unavailable_acknowledged=not slice_path.is_file(),
+    )
+    return log_review(proj_dir, record, slicer_available=slice_path.is_file())
 
 
 def invoke_pre_tool_hook(

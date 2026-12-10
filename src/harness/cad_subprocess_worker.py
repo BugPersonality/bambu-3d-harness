@@ -105,6 +105,8 @@ _DEVNULL_REALPATH: Final[str] = os.path.realpath(os.devnull)
 
 # Populated by run_worker() immediately before registering _cad_audit_hook.
 _ALLOWED_ROOTS: tuple[str, ...] = ()
+_ALLOWED_READ_ROOTS: tuple[str, ...] | None = None
+_ALLOWED_READ_FILES: frozenset[str] = frozenset()
 
 
 def _path_is_allowed_write(
@@ -125,6 +127,36 @@ def _path_is_allowed_write(
         return True
 
     roots = allowed_roots if allowed_roots is not None else _ALLOWED_ROOTS
+    for root_raw in roots:
+        root = os.path.realpath(os.fsdecode(root_raw))
+        if resolved == root or resolved.startswith(root + os.sep):
+            return True
+    return False
+
+
+def _path_is_allowed_read(
+    raw_path: Any,
+    allowed_read_roots: Sequence[str | os.PathLike[str]] | None = None,
+    allowed_read_files: frozenset[str] | None = None,
+) -> bool:
+    """Return True iff ``raw_path`` resolves inside ``allowed_read_roots`` or files."""
+    roots = allowed_read_roots if allowed_read_roots is not None else _ALLOWED_READ_ROOTS
+    if roots is None:
+        return True
+    if isinstance(raw_path, int):
+        return True
+    try:
+        p_str = os.fsdecode(raw_path)
+    except TypeError:
+        return False
+    if "\x00" in p_str:
+        return False
+    resolved = os.path.realpath(p_str)
+    if resolved in {"/", "/dev/null", _DEVNULL_REALPATH}:
+        return True
+    files = allowed_read_files if allowed_read_files is not None else _ALLOWED_READ_FILES
+    if resolved in files:
+        return True
     for root_raw in roots:
         root = os.path.realpath(os.fsdecode(root_raw))
         if resolved == root or resolved.startswith(root + os.sep):
@@ -154,6 +186,8 @@ def _enforce_cad_audit_event(
     event: str,
     args: tuple[Any, ...],
     allowed_roots: Sequence[str | os.PathLike[str]] | None = None,
+    allowed_read_roots: Sequence[str | os.PathLike[str]] | None = None,
+    allowed_read_files: frozenset[str] | None = None,
 ) -> None:
     """Enforce fail-closed CAD sandbox policies for a single Python audit event."""
     if event in _BLOCKED_NET_EVENTS:
@@ -186,6 +220,19 @@ def _enforce_cad_audit_event(
             raise PermissionError(
                 f"CAD sandbox denied directory open outside iteration dir: {path_arg!r}"
             )
+        # Defense-in-depth read allowlist (protects non-macOS hosts without Seatbelt too)
+        if (
+            not is_write
+            and path_arg is not None
+            and not _path_is_allowed_read(path_arg, allowed_read_roots, allowed_read_files)
+        ):
+            raise PermissionError(f"CAD sandbox denied read outside allowed roots: {path_arg!r}")
+    elif event in {"os.listdir", "os.scandir"}:
+        dir_arg = args[0] if len(args) > 0 and args[0] is not None else "."
+        if not _path_is_allowed_read(dir_arg, allowed_read_roots, allowed_read_files):
+            raise PermissionError(
+                f"CAD sandbox denied directory listing outside allowed roots: {dir_arg!r}"
+            )
     elif event in _MUTATING_FS_EVENTS:
         for fd_idx in _DIR_FD_EVENT_ARG_INDICES.get(event, ()):
             if fd_idx < len(args):
@@ -205,19 +252,47 @@ def _enforce_cad_audit_event(
 
 def make_cad_audit_hook(
     allowed_roots: Sequence[str | os.PathLike[str]],
+    *,
+    allowed_read_roots: Sequence[str | os.PathLike[str]] | None = None,
+    allowed_read_files: Sequence[str | os.PathLike[str]] = (),
 ) -> Callable[[str, tuple[Any, ...]], None]:
-    """Create a standalone audit hook bound to ``allowed_roots``."""
+    """Create a standalone audit hook bound to ``allowed_roots`` and optional read allowlist."""
     normalized_roots = tuple(os.path.realpath(os.fsdecode(r)) for r in allowed_roots)
+    norm_read_roots: tuple[str, ...] | None = (
+        tuple(
+            dict.fromkeys(
+                [
+                    *normalized_roots,
+                    *(os.path.realpath(os.fsdecode(r)) for r in allowed_read_roots),
+                ]
+            )
+        )
+        if allowed_read_roots is not None
+        else None
+    )
+    norm_read_files = frozenset(os.path.realpath(os.fsdecode(f)) for f in allowed_read_files)
 
     def _hook(event: str, args: tuple[Any, ...]) -> None:
-        _enforce_cad_audit_event(event, args, normalized_roots)
+        _enforce_cad_audit_event(
+            event,
+            args,
+            normalized_roots,
+            allowed_read_roots=norm_read_roots,
+            allowed_read_files=norm_read_files,
+        )
 
     return _hook
 
 
 def _cad_audit_hook(event: str, args: tuple[Any, ...]) -> None:
-    """Module-level audit hook enforcing writes strictly inside ``_ALLOWED_ROOTS``."""
-    _enforce_cad_audit_event(event, args, _ALLOWED_ROOTS)
+    """Module-level audit hook enforcing writes/reads strictly inside allowed roots."""
+    _enforce_cad_audit_event(
+        event,
+        args,
+        _ALLOWED_ROOTS,
+        allowed_read_roots=_ALLOWED_READ_ROOTS,
+        allowed_read_files=_ALLOWED_READ_FILES,
+    )
 
 
 def _is_brep_item(item: Any) -> bool:
@@ -545,8 +620,9 @@ def _export_bundle(
 
 def run_worker() -> int:
     """Execute ``HARNESS_MODEL_PY`` inside the runtime sandbox and export CAD/mesh artifacts."""
-    global _ALLOWED_ROOTS
+    global _ALLOWED_ROOTS, _ALLOWED_READ_ROOTS, _ALLOWED_READ_FILES
 
+    from harness.cad_sandbox import apply_worker_rlimits
     from harness.config import IterationFiles
     from harness.io_atomic import atomic_write_bytes, sha256_file
 
@@ -564,10 +640,32 @@ def run_worker() -> int:
         os.environ.get("HARNESS_PART_COLORS_HEX", "null")
     )
 
+    cpu_s = int(os.environ.get("HARNESS_RLIMIT_CPU_S", "120"))
+    apply_worker_rlimits(cpu_seconds=cpu_s)
+
     _ALLOWED_ROOTS = (
         os.path.realpath(str(iter_dir)),
         os.path.realpath(str(cad_tmpdir)),
     )
+    raw_read_roots = os.environ.get("HARNESS_SANDBOX_READ_ROOTS")
+    if raw_read_roots:
+        parsed_roots = json.loads(raw_read_roots)
+        if isinstance(parsed_roots, list):
+            _ALLOWED_READ_ROOTS = tuple(
+                dict.fromkeys(
+                    [
+                        *_ALLOWED_ROOTS,
+                        *(os.path.realpath(str(r)) for r in parsed_roots if isinstance(r, str)),
+                    ]
+                )
+            )
+    raw_read_files = os.environ.get("HARNESS_SANDBOX_READ_FILES")
+    if raw_read_files:
+        parsed_files = json.loads(raw_read_files)
+        if isinstance(parsed_files, list):
+            _ALLOWED_READ_FILES = frozenset(
+                os.path.realpath(str(f)) for f in parsed_files if isinstance(f, str)
+            )
     # Defense-in-depth: disallow dir_fd in os.open inside the worker process
     _orig_os_open = os.open
 
@@ -752,6 +850,7 @@ __all__ = [
     "PlateSpec",
     "_cad_audit_hook",
     "_invoke_builder_fn",
+    "_path_is_allowed_read",
     "_path_is_allowed_write",
     "make_cad_audit_hook",
     "run_worker",

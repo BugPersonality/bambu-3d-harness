@@ -7,12 +7,18 @@ import {
   resolveCutterExclusionMm,
   resolveSafeAmsEnvelopeMm,
 } from "../../lib/coords";
+import {
+  buildRectHatchPositions,
+  computeP2sZoneBoxesThreeMm,
+} from "./plateZones";
 
 interface BuildPlateP2SProps {
   visible: boolean;
   darkViewport: boolean;
   outOfBounds: boolean;
   cutterWarning: boolean;
+  purgeWarning?: boolean;
+  wrappingWarning?: boolean;
   calibration?: Partial<CalibrationProfile> | null;
   showLabels?: boolean;
   htmlPortal?: React.RefObject<HTMLElement | null>;
@@ -23,6 +29,8 @@ export function BuildPlateP2S({
   darkViewport,
   outOfBounds,
   cutterWarning,
+  purgeWarning = false,
+  wrappingWarning = false,
   calibration = null,
   showLabels = true,
   htmlPortal,
@@ -30,6 +38,7 @@ export function BuildPlateP2S({
   const [sizeX, sizeY, sizeZ] = resolveBuildVolumeMm(calibration);
   const [amsX, amsY, amsZ] = resolveSafeAmsEnvelopeMm(calibration);
   const [cutX, cutY] = resolveCutterExclusionMm(calibration);
+  const zones = useMemo(() => computeP2sZoneBoxesThreeMm(calibration), [calibration]);
   const halfX = sizeX / 2;
   const halfZ = sizeY / 2;
 
@@ -38,6 +47,8 @@ export function BuildPlateP2S({
     majorGridGeo,
     plateBorderGeo,
     cutterHatchGeo,
+    purgeHatchGeo,
+    wrappingHatchGeo,
     buildBoxGeo,
     amsBoxGeo,
   } = useMemo(() => {
@@ -68,33 +79,20 @@ export function BuildPlateP2S({
     const borderGeo = new THREE.BufferGeometry();
     borderGeo.setAttribute("position", new THREE.Float32BufferAttribute(borderPts, 3));
 
-    // Front-left filament cutter exclusion zone:
-    // CAD front-left is X in [-128, -128 + 18], Y in [-128, -128 + 28]
-    // In Three.js Y-up (X, Y, -y): X in [-128, -110], Z in [128 - 28, 128] = [100, 128]
-    const x0 = -halfX;
-    const x1 = -halfX + cutX;
-    const z0 = halfZ - cutY;
-    const z1 = halfZ;
-    const hatchPts: number[] = [];
-    // Border rectangle
-    hatchPts.push(
-      x0, 0.06, z0, x1, 0.06, z0,
-      x1, 0.06, z0, x1, 0.06, z1,
-      x1, 0.06, z1, x0, 0.06, z1,
-      x0, 0.06, z1, x0, 0.06, z0
-    );
-    // Diagonal red hatch stripes every 4 mm
-    for (let d = -cutY; d <= cutX; d += 4) {
-      const sx = Math.max(x0, x0 + d);
-      const ex = Math.min(x1, x0 + d + cutY);
-      if (ex > sx) {
-        const sz = z0 + (sx - (x0 + d));
-        const ez = z0 + (ex - (x0 + d));
-        hatchPts.push(sx, 0.06, sz, ex, 0.06, ez);
-      }
-    }
+    // Front-left filament cutter exclusion zone
+    const cutterPts = zones.cutter ? buildRectHatchPositions(zones.cutter, 0.06, 4) : [];
     const hatchGeo = new THREE.BufferGeometry();
-    hatchGeo.setAttribute("position", new THREE.Float32BufferAttribute(hatchPts, 3));
+    hatchGeo.setAttribute("position", new THREE.Float32BufferAttribute(cutterPts, 3));
+
+    // Front nozzle purge strip (bed Y in [0, 12] -> Three Z in [116, 128])
+    const purgePts = zones.purge ? buildRectHatchPositions(zones.purge, 0.05, 8) : [];
+    const purgeGeo = new THREE.BufferGeometry();
+    purgeGeo.setAttribute("position", new THREE.Float32BufferAttribute(purgePts, 3));
+
+    // Rear-right P2S wrapping_exclude_area (bed X in [153, 216], Y in [235, 256])
+    const wrapPts = zones.wrapping ? buildRectHatchPositions(zones.wrapping, 0.06, 5) : [];
+    const wrapGeo = new THREE.BufferGeometry();
+    wrapGeo.setAttribute("position", new THREE.Float32BufferAttribute(wrapPts, 3));
 
     // 256^3 build volume wireframe
     const rawFullBox = new THREE.BoxGeometry(sizeX, sizeZ, sizeY);
@@ -110,10 +108,12 @@ export function BuildPlateP2S({
       majorGridGeo: majorGeo,
       plateBorderGeo: borderGeo,
       cutterHatchGeo: hatchGeo,
+      purgeHatchGeo: purgeGeo,
+      wrappingHatchGeo: wrapGeo,
       buildBoxGeo: fullBox,
       amsBoxGeo: safeAmsBox,
     };
-  }, [sizeX, sizeY, sizeZ, amsX, amsY, amsZ, cutX, cutY, halfX, halfZ]);
+  }, [sizeX, sizeY, sizeZ, amsX, amsY, amsZ, zones, halfX, halfZ]);
 
   useEffect(() => {
     return () => {
@@ -121,10 +121,21 @@ export function BuildPlateP2S({
       majorGridGeo.dispose();
       plateBorderGeo.dispose();
       cutterHatchGeo.dispose();
+      purgeHatchGeo.dispose();
+      wrappingHatchGeo.dispose();
       buildBoxGeo.dispose();
       amsBoxGeo.dispose();
     };
-  }, [minorGridGeo, majorGridGeo, plateBorderGeo, cutterHatchGeo, buildBoxGeo, amsBoxGeo]);
+  }, [
+    minorGridGeo,
+    majorGridGeo,
+    plateBorderGeo,
+    cutterHatchGeo,
+    purgeHatchGeo,
+    wrappingHatchGeo,
+    buildBoxGeo,
+    amsBoxGeo,
+  ]);
 
   if (!visible) return null;
 
@@ -178,22 +189,76 @@ export function BuildPlateP2S({
         </group>
       )}
 
+      {/* Front Nozzle Purge Strip (bed Y in [0, 12] -> Three Z in [116, 128]) */}
+      {zones.purge && (
+        <group name="p2s_purge_exclusion_zone">
+          <mesh
+            position={[zones.purge.centerX, 0.03, zones.purge.centerZ]}
+            rotation={[-Math.PI / 2, 0, 0]}
+          >
+            <planeGeometry args={[zones.purge.width, zones.purge.depth]} />
+            <meshBasicMaterial
+              color="#F59E0B"
+              transparent
+              opacity={purgeWarning ? 0.34 : 0.14}
+              depthWrite={false}
+            />
+          </mesh>
+          <lineSegments geometry={purgeHatchGeo}>
+            <lineBasicMaterial
+              color="#FBBF24"
+              transparent
+              opacity={purgeWarning ? 0.92 : 0.62}
+            />
+          </lineSegments>
+        </group>
+      )}
+
+      {/* Rear-Right P2S Wrapping Exclude Area (bed [153..216] x [235..256]) */}
+      {zones.wrapping && (
+        <group name="p2s_wrapping_exclusion_zone">
+          <mesh
+            position={[zones.wrapping.centerX, 0.04, zones.wrapping.centerZ]}
+            rotation={[-Math.PI / 2, 0, 0]}
+          >
+            <planeGeometry args={[zones.wrapping.width, zones.wrapping.depth]} />
+            <meshBasicMaterial
+              color="#A855F7"
+              transparent
+              opacity={wrappingWarning ? 0.38 : 0.18}
+              depthWrite={false}
+            />
+          </mesh>
+          <lineSegments geometry={wrappingHatchGeo}>
+            <lineBasicMaterial
+              color="#C084FC"
+              transparent
+              opacity={wrappingWarning ? 0.95 : 0.8}
+            />
+          </lineSegments>
+        </group>
+      )}
+
       {/* 18 x 28 mm Front-Left Filament Cutter Exclusion Zone */}
-      <mesh
-        position={[-halfX + cutX / 2, 0.04, halfZ - cutY / 2]}
-        rotation={[-Math.PI / 2, 0, 0]}
-      >
-        <planeGeometry args={[cutX, cutY]} />
-        <meshBasicMaterial
-          color="#EF4444"
-          transparent
-          opacity={cutterWarning ? 0.38 : 0.18}
-          depthWrite={false}
-        />
-      </mesh>
-      <lineSegments geometry={cutterHatchGeo}>
-        <lineBasicMaterial color="#F87171" transparent opacity={0.9} />
-      </lineSegments>
+      {zones.cutter && (
+        <group name="p2s_cutter_exclusion_zone">
+          <mesh
+            position={[zones.cutter.centerX, 0.045, zones.cutter.centerZ]}
+            rotation={[-Math.PI / 2, 0, 0]}
+          >
+            <planeGeometry args={[zones.cutter.width, zones.cutter.depth]} />
+            <meshBasicMaterial
+              color="#EF4444"
+              transparent
+              opacity={cutterWarning ? 0.38 : 0.18}
+              depthWrite={false}
+            />
+          </mesh>
+          <lineSegments geometry={cutterHatchGeo}>
+            <lineBasicMaterial color="#F87171" transparent opacity={0.9} />
+          </lineSegments>
+        </group>
+      )}
 
       {/* Front Door Chevron Indicator (+Z in Three.js = Front of P2S) */}
       <mesh position={[0, 0.05, halfZ + 5.5]} rotation={[-Math.PI / 2, 0, 0]}>
@@ -221,16 +286,54 @@ export function BuildPlateP2S({
 
       {showLabels && (
         <>
-          <Html
-            position={[-halfX + cutX / 2, 0.5, halfZ + 7]}
-            center
-            portal={htmlPortal as React.RefObject<HTMLElement> | undefined}
-            style={{ pointerEvents: "none" }}
-          >
-            <div className="rounded bg-red-950/85 border border-red-500/40 px-1.5 py-0.5 text-[9px] font-mono text-red-200 whitespace-nowrap">
-              Cutter {cutX}×{cutY} mm
-            </div>
-          </Html>
+          {zones.cutter && (
+            <Html
+              position={[zones.cutter.centerX, 0.5, halfZ + 7]}
+              center
+              portal={htmlPortal as React.RefObject<HTMLElement> | undefined}
+              style={{ pointerEvents: "none" }}
+            >
+              <div className="rounded bg-red-950/85 border border-red-500/40 px-1.5 py-0.5 text-[9px] font-mono text-red-200 whitespace-nowrap">
+                Cutter {cutX}×{cutY} mm
+              </div>
+            </Html>
+          )}
+          {zones.purge && (
+            <Html
+              position={[halfX - 38, 0.5, halfZ + 7]}
+              center
+              portal={htmlPortal as React.RefObject<HTMLElement> | undefined}
+              style={{ pointerEvents: "none" }}
+            >
+              <div
+                className={`rounded px-1.5 py-0.5 text-[9px] font-mono whitespace-nowrap border ${
+                  purgeWarning
+                    ? "bg-amber-600/95 border-amber-300 text-slate-950 font-semibold"
+                    : "bg-amber-950/85 border-amber-500/40 text-amber-200"
+                }`}
+              >
+                Purge Y≤{zones.purge.depth} mm
+              </div>
+            </Html>
+          )}
+          {zones.wrapping && (
+            <Html
+              position={[zones.wrapping.centerX, 0.5, zones.wrapping.z0 - 7]}
+              center
+              portal={htmlPortal as React.RefObject<HTMLElement> | undefined}
+              style={{ pointerEvents: "none" }}
+            >
+              <div
+                className={`rounded px-1.5 py-0.5 text-[9px] font-mono whitespace-nowrap border ${
+                  wrappingWarning
+                    ? "bg-purple-600/95 border-purple-300 text-white font-semibold"
+                    : "bg-purple-950/85 border-purple-500/40 text-purple-200"
+                }`}
+              >
+                Wrap Excl {zones.wrapping.width}×{zones.wrapping.depth} mm
+              </div>
+            </Html>
+          )}
           <Html
             position={[0, 0.5, halfZ + 14]}
             center

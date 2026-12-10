@@ -21,6 +21,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -39,6 +40,7 @@ from harness.config import (
 from harness.contracts import (
     AmsTrayInfo,
     CalibrationProfile,
+    CeremonyTier,
     CriticReviewRecord,
     LedgerEntry,
     MaterialId,
@@ -94,6 +96,85 @@ class PrintGuardError(ValueError):
     def __init__(self, reasons: list[str]) -> None:
         self.reasons = reasons
         super().__init__("Print safety gate blocked: " + "; ".join(reasons))
+
+
+@dataclass(frozen=True)
+class Tier3ReviewWaiver:
+    """Explicit UI-authenticated human waiver allowing ``T1_express`` print without Tier 3 PASS.
+
+    Must be minted exclusively by the UI-authenticated ``app_waive_tier3_review`` tool
+    and cryptographically bound to ``(project_id, iteration, ticket_id, plate_sha256)``.
+    """
+
+    project_id: str
+    iteration: str
+    ticket_id: str
+    plate_sha256: str
+    tier: CeremonyTier | str
+    reason: str
+    ui_authenticated: bool = False
+    waived_by: str = "user"
+    issued_by_tool: str = "app_waive_tier3_review"
+
+
+def _validate_tier3_waiver(
+    staged_ticket: StagedPrintTicket,
+    waiver: Tier3ReviewWaiver,
+    *,
+    project_tier: CeremonyTier | None = None,
+) -> list[str]:
+    """Verify a human ``Tier3ReviewWaiver`` fail-closed for ``T1_express`` only."""
+    errors: list[str] = []
+    if not isinstance(waiver, Tier3ReviewWaiver):
+        return ["Invalid Tier 3 waiver object (expected Tier3ReviewWaiver)"]
+    if project_tier is not None and project_tier is not CeremonyTier.T1_EXPRESS:
+        errors.append(
+            f"Tier 3 waiver is strictly restricted to T1_express projects "
+            f"(project tier is {project_tier.value!r})"
+        )
+    if waiver.ui_authenticated is not True:
+        errors.append(
+            "Tier 3 waiver must be UI-authenticated via app_waive_tier3_review "
+            "(ui_authenticated=True required)"
+        )
+    if waiver.issued_by_tool != "app_waive_tier3_review":
+        errors.append(
+            f"Tier 3 waiver issued_by_tool={waiver.issued_by_tool!r} is unauthorized; "
+            "expected 'app_waive_tier3_review'"
+        )
+    try:
+        waiver_tier = (
+            waiver.tier if isinstance(waiver.tier, CeremonyTier) else CeremonyTier(str(waiver.tier))
+        )
+    except ValueError:
+        waiver_tier = None
+    if waiver_tier is not CeremonyTier.T1_EXPRESS:
+        errors.append(
+            f"Tier 3 waiver is strictly restricted to T1_express projects "
+            f"(got tier={waiver.tier!r})"
+        )
+    if not waiver.reason.strip():
+        errors.append("Tier 3 waiver requires a non-empty human reason")
+    if waiver.project_id != staged_ticket.project_id:
+        errors.append(
+            f"Tier 3 waiver project_id mismatch ({waiver.project_id!r} != "
+            f"{staged_ticket.project_id!r})"
+        )
+    if waiver.iteration != staged_ticket.iteration:
+        errors.append(
+            f"Tier 3 waiver iteration mismatch ({waiver.iteration!r} != "
+            f"{staged_ticket.iteration!r})"
+        )
+    if waiver.ticket_id != staged_ticket.ticket_id:
+        errors.append(
+            f"Tier 3 waiver ticket_id mismatch ({waiver.ticket_id!r} != "
+            f"{staged_ticket.ticket_id!r})"
+        )
+    if not hmac.compare_digest(
+        waiver.plate_sha256.strip().lower(), staged_ticket.plate_sha256.strip().lower()
+    ):
+        errors.append("Tier 3 waiver plate_sha256 does not match staged ticket plate_sha256")
+    return errors
 
 
 def _normalize_plate_type(raw: str | None) -> str:
@@ -444,11 +525,15 @@ def verify_print_execution(
     *,
     max_safe_nozzle_temp_c: float = 60.0,
     plate_bytes: bytes | None = None,
+    tier3_waiver: Tier3ReviewWaiver | None = None,
+    project_tier: CeremonyTier | None = None,
 ) -> SafetyGateResult:
     """Fail-closed physical Pre-Flight execution gate before transmitting a print job.
 
     Verifies:
-    1. Ticket status is ``staged`` and Tier 1 + Tier 2 QA passed
+    1. Ticket status is ``staged``, Tier 1 + Tier 2 QA passed, and Tier 3 critic review
+       is strictly ``ReviewVerdict.PASS`` (or an explicit UI-authenticated ``T1_express``
+       :class:`Tier3ReviewWaiver` from ``app_waive_tier3_review`` when verdict is not ``FAIL``)
     2. Exact SHA-256 of ``plate_path`` (or in-memory ``plate_bytes`` for zero-TOCTOU
        upload) matches ``staged_ticket.plate_sha256`` (blocks any 1-byte tamper)
     3. All four human Pre-Flight checklist boxes are confirmed
@@ -468,8 +553,40 @@ def verify_print_execution(
         reasons.append("Ticket does not have Tier 1 geometry QA approval")
     if not staged_ticket.tier2_slice_ok:
         reasons.append("Ticket does not have Tier 2 slicer QA approval")
-    if staged_ticket.tier3_review_verdict is ReviewVerdict.FAIL:
-        reasons.append("Ticket has Tier 3 critic review verdict FAIL; cannot execute print")
+    if staged_ticket.tier3_review_verdict is not ReviewVerdict.PASS:
+        if staged_ticket.tier3_review_verdict is ReviewVerdict.FAIL:
+            reasons.append(
+                "Ticket has Tier 3 critic review verdict FAIL; cannot execute print "
+                "(FAIL verdicts cannot be waived)"
+            )
+        elif tier3_waiver is not None:
+            waiver_errors = _validate_tier3_waiver(
+                staged_ticket, tier3_waiver, project_tier=project_tier
+            )
+            if waiver_errors:
+                reasons.extend(waiver_errors)
+            else:
+                verdict_label = (
+                    staged_ticket.tier3_review_verdict.value
+                    if staged_ticket.tier3_review_verdict is not None
+                    else "None"
+                )
+                warnings.append(
+                    f"Tier 3 critic review ({verdict_label}) waived for T1_express by "
+                    f"{tier3_waiver.waived_by} via app_waive_tier3_review: "
+                    f"{tier3_waiver.reason.strip()}"
+                )
+        else:
+            verdict_label = (
+                staged_ticket.tier3_review_verdict.value
+                if staged_ticket.tier3_review_verdict is not None
+                else "None"
+            )
+            reasons.append(
+                f"Ticket has Tier 3 critic review verdict {verdict_label}; "
+                "ReviewVerdict.PASS is strictly required before executing print "
+                "(or an explicit UI-authenticated T1_express waiver via app_waive_tier3_review)"
+            )
 
     # 1. Cryptographic SHA-256 binding against non-empty plate.gcode.3mf bytes
     if plate_bytes is not None:
@@ -1283,6 +1400,7 @@ def verify_skip_objects(
 
 __all__ = [
     "PrintGuardError",
+    "Tier3ReviewWaiver",
     "build_air_quality_advisory",
     "stage_ams_dry",
     "stage_print_job",

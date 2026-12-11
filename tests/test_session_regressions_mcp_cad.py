@@ -400,10 +400,17 @@ async def test_mcp_wire_schemas_evidence_tool_extra_slices_and_original_request(
 
             bc_tool = by_name["build_cad_iteration"]
             bc_props = bc_tool["inputSchema"]["properties"]
-            assert bc_props["material"]["enum"] == ["pla_basic", "petg_cf", "pla_plus", "tpu"]
+            material = bc_props["material"]
+            assert material["default"] is None
+            assert material["anyOf"][0]["enum"] == ["pla_basic", "petg_cf", "pla_plus", "tpu"]
+            assert {"type": "null"} in material["anyOf"]
             assert "params.json" in bc_props["parameters"]["description"]
             assert "manifold3d.Manifold" in bc_props["script_code"]["description"]
             assert bc_props["run_qa"]["type"] == "boolean"
+            for name in ("run_geometry_qa", "run_slicer_qa"):
+                qa_props = by_name[name]["inputSchema"]["properties"]
+                assert qa_props["view_id"]["default"] == "default"
+                assert "expected_revision" in qa_props
             assert bc_props["render_on_pass"]["enum"] == ["never", "python", "auto"]
             assert "run_qa=True" in bc_tool["description"]
             assert "render_on_pass='python'" in bc_tool["description"]
@@ -792,6 +799,7 @@ def test_build_cad_iteration_single_call_qa_and_render_pipeline(
         assert "evidence" in sc_pass
         assert sc_pass["evidence"]["model_sha256"] is not None
         assert sc_pass["evidence"]["qa_geometry_sha256"] is not None
+        assert len(sc_pass["evidence"]["view_revision"]) == 64
         assert sc_pass["evidence"]["qa_slice_sha256"] is not None
         assert sc_pass["evidence"]["plate_sha256"] is None
 

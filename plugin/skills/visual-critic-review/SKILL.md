@@ -16,13 +16,13 @@ Prevent confirmation bias by enforcing `fresh-context`, Default-FAIL multimodal 
 
 Before dispatching `critic-reviewer`, verify `iterations/vNNN/` has:
 - `qa-geometry.json` with **`ok: true`** (`run_geometry_qa`),
-- `qa-slice.json` with **`ok: true`** (for Pre-Flight Ready) or honest `status: "slicer_unavailable"` (for CAD-only preview when Bambu Studio is absent), and
+- `qa-slice.json` with verified **`ok: true`** from the Bambu Studio CLI (for Pre-Flight Ready) or `status: "slicer_unavailable"` (for CAD-only preview), and
 - all 4 diagnostic PNG sheets in `renders/` (`generate_render_pack`, plus `renders/render_manifest.json` and `sheet5_targeted_slices.png` if targeted slices were generated).
 
 ## 2. `fresh-context` Dispatch, Zero-Hint Handoff & Evidence (SSOT)
 
-- **Release-Candidate Gate & Full-Capability Model Bar:** Dispatch full `fresh-context` Tier 3 `critic-reviewer` ONLY on **release / print-candidate iterations** — skip on fast Fit-Test Coupons and intermediate drafts (Tier 1/2 QA + orchestrator check suffice). Always run `critic-reviewer` on a **full-capability model equal to the coordinator** (never downgrade multimodal 3D review to a lightweight/fast model tier).
-- **Unified Multi-Plate Review:** Review assembled multi-plate iterations (`assembly.glb` + plates) as one package (or parallel batch) rather than sequential partial-plate waves.
+- **Release-Candidate Gate:** Dispatch a full-capability multimodal `critic-reviewer` in `fresh-context` for every release or print candidate. A draft Fit-Test Coupon may skip independent review while it remains a draft. If the owner plans to print it, use the normal print gate.
+- **Multi-plate inspection.** Check `assembly.glb` and each plate. Use `view_id="plate:<name>"` in geometry and slicer QA. Check each plate's own reports and renders. Record unresolved assembly issues as concerns. A combined view has no direct print approval. Open each plate separately for final checks in Bambu Studio.
 - **Zero-Hint Parent Handoff:** Start `critic-reviewer` with `fork_turns: "none"`, zero builder chat history, and **zero hints in the dispatch prompt** — never leak feature names, claimed fixes (such as "centered" or "bayonet detent"), or QA status. Supply ONLY `project_id`, `iteration`, and on-disk artifact paths (`renders/*.png`, `brief.md`, `design-active.md`, `qa-geometry.json`, `qa-slice.json`).
 - **Live Cryptographic Evidence:** `critic-reviewer` pulls exact live SHA-256 hashes directly via read-only **`get_iteration_evidence(project_id, iteration)`** — never rely on builder-supplied digests or shell commands.
 
@@ -41,7 +41,7 @@ Apply a **Default-FAIL** posture using [vqa-rubric.md](./references/vqa-rubric.m
 
 ## 5. `fail-closed` Verdict Logging (`log_critic_review`)
 
-Record verdicts (`PASS`, `CONCERNS`, or `FAIL`) exclusively via `log_critic_review` using exact live digests from `get_iteration_evidence`:
+Record verdicts (`PASS`, `CONCERNS`, or `FAIL`) exclusively via `log_critic_review`. Pass the evidence from `get_iteration_evidence` unchanged, including `view_revision`. If that revision changes, inspect the updated view and sheets again.
 
 - **Mandatory `qa_slice_sha256` rule:** Pass `qa_slice_sha256` **whenever `qa-slice.json` exists on disk — including when `status == "slicer_unavailable"`** (omit/null only if `qa-slice.json` is genuinely absent). Set `slicer_unavailable_acknowledged=True` ONLY when Bambu Studio CLI is absent and `qa-slice.json` reports `slicer_unavailable`.
 - `src/harness/guards/review_guard.py` mechanically rejects `PASS` if any VQA item is `FAIL`/`OCCLUDED`, any hash mismatches disk, a PNG fails decode, or `slicer_unavailable` is unacknowledged.
@@ -53,7 +53,7 @@ Halt autonomous repair immediately when `CircuitBreaker` trips (scoped per plate
 - canonical state-hash oscillation (`A → B → A`) or repeated identical error signature, or
 - `2` consecutive edits that worsen defect severity.
 
-On trip: stop edits, roll back to the lowest-defect snapshot, call `open_studio`, and escalate to the user with plain-language `A / B` trade-offs.
+On trip, stop edits and return the lowest-defect snapshot. The coordinator opens Studio and explains the `A / B` trade-offs. Read the saved trip with `uv run harness breaker status PROJECT`. Only the local human operator may continue with `uv run harness breaker approve PROJECT --trip-id HASH --option A --reason TEXT` and confirm interactively. Each stopped scope needs its own approval, including a separate approval for `project_cumulative` when it trips. A design decision in the project log does not clear a trip.
 
 ## Done when
 

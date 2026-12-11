@@ -40,6 +40,7 @@ from harness.project import (
     save_project_state,
     sha256_file,
 )
+from harness.selection import view_revision
 from harness.studio_state import read_feedback_pins
 from tests.factories import (
     full_checklist_ack_dict,
@@ -153,6 +154,7 @@ def test_concurrent_print_double_start_and_stage_phase_race(tmp_path: Path) -> N
         st = tools_printer.handle_stage_print_job(srv, pid, "v001")
         assert not st.isError and st.structuredContent is not None
         print_id = st.structuredContent["ticket"]["ticket_id"]
+        ticket = st.structuredContent["ticket"]
 
         # 4 concurrent double-click app_start_print + 2 concurrent stage_print_job calls
         barrier = threading.Barrier(6)
@@ -160,9 +162,14 @@ def test_concurrent_print_double_start_and_stage_phase_race(tmp_path: Path) -> N
         def _start() -> bool:
             barrier.wait()
             res = tools_printer.handle_app_start_print(
-                srv, pid, print_id, full_checklist_ack_dict()
+                srv, pid, print_id, full_checklist_ack_dict(),
+                iteration=ticket["iteration"], view_id=ticket["view_id"],
+                view_revision=ticket["view_revision"], plate_sha256=ticket["plate_sha256"],
             )
-            return bool(res.structuredContent and res.structuredContent.get("started") is True)
+            return bool(
+                res.structuredContent
+                and res.structuredContent.get("submission_status") == "simulated"
+            )
 
         def _stage() -> None:
             barrier.wait()
@@ -175,12 +182,11 @@ def test_concurrent_print_double_start_and_stage_phase_race(tmp_path: Path) -> N
             for f in stage_futs:
                 f.result()
 
-        # Exactly ONE physical print start executed!
+        # Exactly one call was delivered to the mock.
         assert sum(1 for flag in started_flags if flag) == 1
         start_cmds = [c for c in adapter.command_log if c["action"] == "start_print"]
         assert len(start_cmds) == 1
-        # Phase MUST remain PRINT (never regressed to PREFLIGHT by concurrent stage_print_job!)
-        assert load_project_state(proj_dir).phase is ProjectPhase.PRINT
+        assert load_project_state(proj_dir).phase is ProjectPhase.PREFLIGHT
 
 
 def test_concurrent_ams_dry_staging_start_and_cross_project_isolation(tmp_path: Path) -> None:
@@ -199,15 +205,17 @@ def test_concurrent_ams_dry_staging_start_and_cross_project_isolation(tmp_path: 
 
         # Concurrently stage/start 45 C dry on Project B across threads
         def _worker_b(i: int) -> None:
-            tools_printer.handle_stage_ams_dry(
+            staged = tools_printer.handle_stage_ams_dry(
                 srv,
                 target_material="pla_basic",
                 temp_c=45.0,
                 duration_h=4.0,
                 project_id=proj_b.name,
             )
+            assert staged.structuredContent is not None
             tools_printer.handle_app_start_ams_drying(
-                srv, temp_c=45.0, duration_h=4.0, project_id=proj_b.name
+                srv, temp_c=45.0, duration_h=4.0, project_id=proj_b.name,
+                ticket_id=staged.structuredContent["ticket"]["ticket_id"],
             )
             _ = i
 
@@ -237,7 +245,11 @@ def test_concurrent_decisions_pins_design_compile_and_concept_select(tmp_path: P
         proj_dir = create_project(
             slug="conc-meta", goal="Concurrent meta", repo_root=repo, date_str="2026-12-09"
         )
-        next_iteration(proj_dir, summary="v1", repo_root=repo)
+        iteration = next_iteration(proj_dir, summary="v1", repo_root=repo)
+        for plate in ("a", "b"):
+            directory = iteration / "plates" / plate
+            directory.mkdir(parents=True)
+            (directory / "preview.glb").write_bytes(plate.encode())
 
         # Concurrent log_decision auto-numbering (D-001..D-008) & feedback pin numbering (1..8)
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -258,6 +270,9 @@ def test_concurrent_decisions_pins_design_compile_and_concept_select(tmp_path: P
                     proj_dir.name,
                     "v001",
                     {
+                        "pin_number": 1,
+                        "view_id": ("plate:a", "plate:b")[i % 2],
+                        "view_revision": view_revision(iteration, ("plate:a", "plate:b")[i % 2]),
                         "cad_mm": [float(i), 0.0, 1.0],
                         "normal_cad": [0.0, 0.0, 1.0],
                         "comment": f"Pin {i}",
@@ -275,6 +290,8 @@ def test_concurrent_decisions_pins_design_compile_and_concept_select(tmp_path: P
         pins = read_feedback_pins(proj_dir, "v001")
         assert len(pins) == 8
         assert sorted(p["pin_number"] for p in pins) == list(range(1, 9))
+        assert {p["view_id"] for p in pins} == {"plate:a", "plate:b"}
+        assert all(p["view_revision"] == view_revision(iteration, p["view_id"]) for p in pins)
 
         # Concurrent compile_design_log & app_select_concept stay in sync
         (proj_dir / ProjectFiles.DESIGN_LOG).write_text(
@@ -378,7 +395,7 @@ def test_lan_adapter_actuation_lock_serializes_print_and_drying(
         nozzle_and_preview_verified=True,
     )
 
-    # Race two start_print calls -> strictly ONE succeeds because _execute_start_print marks PREPARE
+    # A pending submission prevents replay without inventing a device state.
     barrier = threading.Barrier(2)
 
     def _run_print() -> bool:
@@ -391,15 +408,15 @@ def test_lan_adapter_actuation_lock_serializes_print_and_drying(
 
     assert outcomes.count(True) == 1
     assert outcomes.count(False) == 1
-    assert adapter.get_telemetry().state is PrinterRunState.PREPARE
+    assert adapter.get_telemetry().state is PrinterRunState.IDLE
 
-    # Now AMS drying without 24V adapter is BLOCKED because cached state is PREPARE!
+    # Until fresh telemetry arrives IDLE cannot authorize another action.
     dry_res = adapter.start_ams_drying(temp_c=45.0, duration_h=4.0)
     assert dry_res.allowed is False
     assert any("24V/4A" in r for r in dry_res.reasons)
 
     # Simultaneous start_print + start_ams_drying race on a fresh IDLE adapter:
-    # if start_print goes first -> drying blocked; if drying goes first -> both serialized cleanly!
+    # Both actions use the same lock.
     adapter2 = BambuP2SLanAdapter(store, has_external_24v_adapter=False)
     adapter2.ingest_mqtt_message(
         {

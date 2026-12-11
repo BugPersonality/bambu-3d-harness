@@ -132,6 +132,9 @@ class LocalAuthContext:
     total_weight_g: float | None = None
     plate_sha256: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    iteration: str | None = None
+    view_id: str | None = None
+    view_revision: str | None = None
 
     def format_localized_reason(self) -> str:
         """Build a concise, sanitized, human-readable prompt for ``LAContext``."""
@@ -140,6 +143,12 @@ class LocalAuthContext:
 
         if self.ticket_id and self.ticket_id.strip():
             parts.append(f"ticket {_sanitize_dialog_text(self.ticket_id)}")
+        if self.iteration:
+            parts.append(f"version {_sanitize_dialog_text(self.iteration)}")
+        if self.view_id:
+            parts.append(f"view {_sanitize_dialog_text(self.view_id)}")
+        if self.view_revision:
+            parts.append(f"revision {_sanitize_dialog_text(self.view_revision)[:12]}")
         if self.project_id and self.project_id.strip():
             parts.append(f"project {_sanitize_dialog_text(self.project_id)}")
         if self.material and self.material.strip():

@@ -23,6 +23,7 @@ export function ViewportToolbar() {
     model,
     hasPrevIteration,
     hasGcode,
+    payload,
     viewAssets,
     activeViewAsset,
     filamentPresets,
@@ -153,7 +154,8 @@ export function ViewportToolbar() {
           <button
             type="button"
             onClick={() => dispatch({ type: "SET_VIEW_MODE", mode: "diff" })}
-            title={hasPrevIteration ? "Side-by-side synchronized iteration diff" : "Diff view"}
+            disabled={!hasPrevIteration}
+            title={hasPrevIteration ? "Side-by-side synchronized iteration diff" : "No matching previous view"}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
               viewMode === "diff"
                 ? "bg-sky-500/25 text-sky-200"
@@ -166,7 +168,8 @@ export function ViewportToolbar() {
           <button
             type="button"
             onClick={() => dispatch({ type: "SET_VIEW_MODE", mode: "gcode" })}
-            title={hasGcode ? "Inspect sliced plate.gcode.3mf layers" : "G-code Layer Scrubber"}
+            disabled={!hasGcode}
+            title={hasGcode ? "Inspect sliced plate.gcode.3mf layers" : "Verify slicing for this plate first"}
             className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium cursor-pointer transition ${
               viewMode === "gcode"
                 ? "bg-sky-500/25 text-sky-200"
@@ -179,18 +182,20 @@ export function ViewportToolbar() {
         </div>
 
         {/* Multi-Plate / Assembly View Switcher (hidden on uncluttered single-plate iterations) */}
-        {viewMode === "inspect" && viewAssets.length > 1 && (
+        {viewAssets.length > 1 && (
           <div
             role="group"
             aria-label="Assembly and plate views"
             data-testid="view-asset-switcher"
-            className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1"
+            className="flex max-w-full overflow-x-auto whitespace-nowrap items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 mr-1"
           >
             {viewAssets.map((asset) => {
               const isActive = activeViewAsset?.id === asset.id;
+              const status = isActive && payload ? payload.artifacts : asset;
               return (
                 <button
                   key={asset.id}
+                  title={status.readiness_note}
                   type="button"
                   aria-pressed={isActive}
                   data-testid={`view-asset-${asset.id}`}
@@ -202,6 +207,12 @@ export function ViewportToolbar() {
                   }`}
                 >
                   {asset.label}
+                  {asset.kind === "plate" && (
+                    <span className="text-[10px]">
+                      {status.slice_verified ? "Sliced" : "Preview"}
+                      {status.slice_verified && status.material_cost_rub != null ? ` · ${status.material_cost_rub.toFixed(2)} ₽` : ""}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -243,6 +254,7 @@ export function ViewportToolbar() {
         {/* Filament Material Preset */}
         {viewMode !== "gcode" && (
           <select
+            title="Preview colour only. Check material assignments in the 3MF."
             aria-label="Filament spool preview"
             value={activeFilamentSpec.id}
             onChange={(e) =>

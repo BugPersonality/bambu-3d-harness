@@ -15,7 +15,7 @@ typecheck:
 	uv run mypy src tests scripts plugin/hooks
 
 test:
-	uv run pytest
+	HARNESS_PRINTER_MODE=mock uv run pytest -m "not live_bambu and not live_blender and not e2e"
 
 sync-adapters:
 	uv run python scripts/sync_adapters.py
@@ -57,4 +57,8 @@ restart-mcp:
 	@echo "  - Claude Code: run '/mcp' -> reconnect '3d-harness'"
 	@echo "  - Local CLI smoke check: uv run harness-mcp --repo-root \"$(CURDIR)\" --help"
 
-check: lint typecheck test check-instructions check-studio-types studio-test studio-build
+.PHONY: check-e2e
+check-e2e: studio-build
+	HARNESS_PRINTER_MODE=mock uv run pytest -m "e2e and not live_bambu and not live_blender"
+
+check: lint typecheck test check-instructions check-adapters check-studio-types studio-test studio-build

@@ -37,7 +37,7 @@ Never launch a multi-minute solve on unconfirmed boundary conditions:
 
 1. **Stage 1 — Visual BC Preview Gate (`mode="preview"`):**
    - Call `run_topology_optimization(project_id=..., spec=..., mode="preview")` to emit `topopt_spec.json`, `bc_preview.png` (showing supports, load arrows, keep-in/keep-out zones, overhang badge, and `passive_solid_fraction`), and `topopt_report.json`.
-   - Call `open_studio(project_id=...)` and **tell the user plainly that Stage 1 is only a 2D load/support map** (no 3D model exists in the viewport yet) and that 3D solving starts immediately once they confirm the map.
+   - Return this preview to the coordinator, who opens Studio and asks the user to confirm the load/support map before solving.
 2. **Stage 2 — Gated FP64 Solve (`mode="solve", preview_approved=True`):**
    - `mode="solve"` is mechanically `fail-closed` unless `preview_approved=True`. Pass `preview_approved=True` ONLY after explicit user confirmation of `bc_preview.png` (if optional TopOpt extras `pyamg`/`mcubes` are absent, instruct the user to run `uv sync --extra topopt`).
    - **Pre-Merge Form Audit:** After solving, inspect `topopt_preview.png` and post-solve overhang/connectivity metrics BEFORE merging CAD mounts — iterate on domain freedom, volume fraction, or load cases if the mesh is blobby, disconnected, or ergonomically unusable.
@@ -46,7 +46,7 @@ Never launch a multi-minute solve on unconfirmed boundary conditions:
 
 - **Self-Supporting Ribs:** Langelaar overhang filtering locks build-axis aspect ratio to the material's calibrated `overhang_safe_deg` in `workshop/printer-calibration.json`; mask-aware conditioning, BC-anchored component retention, and planar Z trim produce `watertight`, `manifold` geometry seated flat at `Z_min = 0.0`. Slice with **Gyroid** infill and `3–4` wall loops.
 - **Precision Mounting Interfaces:** Model crisp mounting pads, bolt clearances, closures, and `harness.cad_lib` inserts/magnets in `build123d` (optionally archiving `non_design.step`). Inside `model.py`, import **`from harness.mesh import boolean_merge_with_interfaces`** (never import `harness.topopt` in CAD scripts and never import dense organic STLs into OCCT) to union precision mounts onto `topopt_organic.stl` and subtract clearances cleanly.
-- **Build & Verification Funnel:** Return the merged `manifold3d.Manifold` via `cad-worker` following `parametric-cad-build123d` (single-call `build_cad_iteration`, XY-centered on `(0, 0)` within `[-128, +128] mm`), then dispatch `fresh-context` `critic-reviewer` on the release candidate following `visual-critic-review`.
+- **Build & Verification Funnel:** Return the merged `manifold3d.Manifold` via `cad-worker` following `parametric-cad-build123d`. The coordinator dispatches independent review per `visual-critic-review` on the release candidate.
 
 ## Done when
 

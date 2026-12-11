@@ -22,6 +22,7 @@ from harness.guards.lock_guard import LockViolationError
 from harness.guards.review_guard import log_review
 from harness.project import create_project, lock_iteration, next_iteration, sha256_file
 from harness.render.render_pack import RENDER_SHEET_NAMES, generate_render_pack
+from harness.selection import view_revision
 from harness.validators.geometry_qa import run_geometry_qa
 
 
@@ -104,6 +105,7 @@ def test_render_pack_on_m1_calibration_coupon_and_review_guard_integration(tmp_p
     # End-to-end integration with fail-closed Tier 3 review_guard.log_review
     review = CriticReviewRecord(
         iteration="v001",
+        view_revision=view_revision(iter_dir, "default"),
         verdict=ReviewVerdict.PASS,
         summary="Calibration coupon passed all 4 diagnostic sheets and Tier 1 QA.",
         blind_read_description=(

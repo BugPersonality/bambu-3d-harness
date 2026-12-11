@@ -7,53 +7,21 @@ description: >-
 
 # P0 Intake, Analog Search & Track × Tier Routing
 
-Turn a raw user request, sketch, photo, or measurement into a testable project brief, plate/AMS plan, and sticky `Track × Tier` route before modeling.
+Turn a new request into a testable brief or carry a focused change forward in the existing project.
 
 - Track × Tier matrix, analog search URLs, plain-language prompts, and scale anchors: read [routing-matrix.md](./references/routing-matrix.md).
 
-## 1. Reusable Analogs & Verified Specs
+## Existing project
 
-For solved geometry or mating hardware, check local workshop history first via the coordinator (`uv run harness memory search "<query>"`):
+Read `brief.md`, `design-active.md`, `decisions.jsonl` and the selected version's parameters and view. When different versions provide the selected plates, record each explicitly. Preserve the original request, accepted fit, material, route and current scope unless the new request changes them. Record the change with its version, affected plate and acceptance measurement. Reopen only a decision affected by the new request or new evidence. If assigning a specialist, include what must stay fixed and the test for it.
 
-- **Lightweight `research-scout` Policy:** Dispatch read-only `research-scout` on a **lightweight fast model** (file, MCP, and web tools only — coordinator runs any CLI memory search) ONLY when external mating specs or reusable analogs are genuinely unknown (not already in `workshop/` or user measurements). Skip web scouting on quick `T1_express` or already-measured parts.
-- Never guess critical mating dimensions (chargers, USB-C plugs, bearings, magnets, fasteners). When a strong reusable analog exists, offer a concise `A / B` choice: adapt the analog inside the P2S QA pipeline vs build custom parametric geometry from scratch.
+For example, “increase the opening from 25 to 28 mm and keep the mounts” uses the existing brief and route. Hand off that one change with the checks “opening gains 3 mm” and “mounts match the prior geometry.” When the target piece and both constraints are already known, proceed without a new intake or architect review.
 
-## 2. Sticky `Track × Ceremony Tier` Route & Architecture Delegation
+## New project
 
-Choose one sticky **Track** and one **Ceremony Tier** (details in [routing-matrix.md](./references/routing-matrix.md)):
+1. Capture the user's goal and dimensions that drive fit. Check local records with `uv run harness memory search "<query>"` and involve `research-scout` only for unknown specs or useful analogs. When a mating dimension still matters and cannot be verified, ask for a single precise measurement and say where to take it.
+2. Select a sticky `Track × Tier` from the routing matrix. Use `T1_express` for a simple single body and `T2_studio` for complex, organic or ambiguous designs. See the role triggers in `AGENTS.md`.
+3. Use workshop calibration for material and fit. Plan plate count, color and AMS strategy before modeling with `dfam-bambu-p2s`. Agree on positive retention and finger access for removable parts. Resolve print craft internally and label reversible defaults with a trigger for revisiting them. Offer `A / B` when the owner has a real choice, such as closure motion or whether to use the available non-PLA spool with its drying, ventilation and separation requirements.
+4. Scaffold via `create_project(slug, goal, track, tier, title, original_request=...)`. Keep the request verbatim under `## Original User Request`. Record measurements, assumptions, material and plate choices, closure intent and scale. The coordinator records consequential choices via `log_decision`, updates workshop memory only under the repository rules and compiles project context via `uv run harness memory compile <project_id>`.
 
-- `parametric_cad` (Track A): functional engineering parts governed by dimensions, mounts, closures, or enclosures (`parametric-cad-build123d`).
-- `organic_sculpt` (Track B): figurines, characters, or decorative art (`organic-and-hybrid-3d`; EU-compliant providers only).
-- `hybrid_assembly` (Track C):
-  - **Sculpted organic + precision mount:** organic shell fused with `build123d` functional interfaces via `manifold3d` (`organic-and-hybrid-3d`).
-  - **Load-bearing structural bracket/arm:** force-driven cantilever or organic bone-like lightweighted part with self-supporting ribs and precision mounts (`topology-optimization`).
-- `T1_express` vs `T2_studio`: use `T1_express` for crisp single-body functional parts; use `T2_studio` for decorative, organic, multi-part, tight-mechanism, or visually ambiguous builds (adds `P1` concept review in `3D Studio` and offers a fast Fit-Test Coupon).
-- **`design-architect` Dispatch Trigger:** On `T2_studio`, multi-part/multi-color, or TopOpt designs, dispatch read-only `design-architect` to lock DfAM, plate/AMS strategy, and closure mechanics before handing off to `cad-worker` (skip on simple single-body `T1_express`).
-
-## 3. Plain-Language Scoping, Plate/AMS Plan & Closure Ergonomics
-
-Read `workshop/maker.md` and `workshop/printer-calibration.json` first.
-
-- Resolve verifiable specs and internal print craft silently (clearances, walls, infill, bottom chamfers) unless the user asks. Record reversible defaults in `brief.md` as labeled assumptions (`A1..An`) with explicit reopen triggers.
-- **Upfront Plate & AMS Plan:** Settle plate count and multicolor strategy before CAD starts per `dfam-bambu-p2s` (minimum-plate default; decide upfront between single-plate Z-band / `Print by Object` vs keyed multi-plate splits and explain any split plainly).
-- **Upfront Closure & Ergonomics:** Whenever a design includes a removable lid, cap, latch, hook, or sliding insert, settle the retention mechanism and finger feel upfront (positive mechanical retention — never vague friction).
-- Ask concise, plain-language questions ONLY for genuine user-owned ambiguities (load, mating feel, mounting method, closure action, aesthetic feel, material/color or plate trade-offs), pairing each with anti-yes-bias `A / B` options and familiar scale props from [routing-matrix.md](./references/routing-matrix.md). Convert vague qualifiers (`"strong"`, `"nice"`, `"approx"`) into concrete targets or choices.
-
-## 4. Material Default & Color-to-Non-PLA Confirmation Gate
-
-Read active AMS spool assignments from `workshop/printer-calibration.json` (or live `get_printer_telemetry`).
-
-- Default to **PLA Basic** for lowest emissions in the `15 m²` home office (full drying and air safety rules live in `dfam-bambu-p2s`).
-- **Color-to-Non-PLA Gate:** Whenever a requested color maps only to a non-PLA AMS spool (for example, Black → `PETG-CF`), surface the material trade-offs BEFORE locking the brief: mandatory high-temp drying with PLA spools removed, `15 m²` window micro-ventilation + HEPA/carbon filtration, and mechanical separation from PLA parts. Obtain an explicit `A / B` confirmation (use that non-PLA spool vs switch to an available PLA color or separate keyed parts).
-
-## 5. Scaffold Durable Project
-
-- Scaffold via `create_project(slug, goal, track, tier, title, original_request=...)` so the user's raw prompt stays verbatim in immutable `## Original User Request` inside `brief.md`.
-- Record confirmed dimensions alongside clearly separated reversible assumptions (`A1..An`), plus agreed material/color, plate/AMS strategy, closure mechanics, and scale reference in `brief.md`.
-- Log major `A / B` trade-offs via `log_decision`, capture durable user preferences in `design-log.md`, keep `design-active.md` synced via `uv run harness memory compile <project_id>`, and call `open_studio` when entering visual review.
-
-## Done when
-
-- **All projects:** `state.json` records sticky `track` and `tier`; `brief.md` preserves immutable `## Original User Request`, distinguishes confirmed facts from reversible assumptions with zero unresolved placeholders, locks plate/AMS and closure intent, and passes `uv run harness memory compile <project_id> --verify`.
-- **Complex / multi-part / TopOpt branch:** `design-architect` locked DfAM, plate/AMS plan, and closure retention before `cad-worker` begins modeling.
-- **Non-PLA / color-triggered or analog branch:** User explicitly confirmed the material/ventilation/separation or remix-vs-scratch trade-off via an `A / B` decision in `brief.md` / `decisions.jsonl`.
+Verify the compiled context with `uv run harness memory compile <project_id> --verify` when creating a project or recording a changed decision. Hand off once the intended part, preserved constraints, and checks are clear. Keep the owner’s approval for consequential material, fit or appearance choices.

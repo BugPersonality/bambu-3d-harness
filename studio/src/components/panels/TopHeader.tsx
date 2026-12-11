@@ -39,30 +39,6 @@ function watchdogPillClasses(color: MonitorDotColor): { pill: string; dot: strin
   }
 }
 
-const PIPELINE_STEPS = [
-  { id: "explore", label: "Explore", phases: ["intake"] },
-  { id: "concept", label: "Concept", phases: ["concept"] },
-  { id: "model", label: "Model", phases: ["model"] },
-  { id: "qa", label: "QA", phases: ["qa", "review"] },
-  { id: "slice", label: "Slice", phases: ["slice"] },
-  { id: "preflight", label: "Pre-Flight", phases: ["preflight"] },
-  { id: "print", label: "Print", phases: ["print", "retro", "done"] },
-] as const;
-
-function resolvePhaseIndex(phase: string | undefined): number {
-  const norm = (phase ?? "intake").toLowerCase();
-  if (norm === "done" || norm === "retro") return PIPELINE_STEPS.length;
-  const idx = PIPELINE_STEPS.findIndex((s) => (s.phases as readonly string[]).includes(norm));
-  return idx >= 0 ? idx : 0;
-}
-
-const DEFAULT_AMS_DOTS = [
-  { slot: 1, name: "PLA Yellow", color: "#F4D03F" },
-  { slot: 2, name: "PLA White", color: "#F8F9FA" },
-  { slot: 3, name: "PLA Red", color: "#DC2626" },
-  { slot: 4, name: "PETG-CF Black", color: "#1F2937" },
-];
-
 export function TopHeader() {
   const {
     capabilities,
@@ -70,6 +46,8 @@ export function TopHeader() {
     queryConfig,
     loadingState,
     modelLoading,
+    model,
+    activeViewAsset,
     viewport,
     dispatch,
     refreshState,
@@ -84,8 +62,12 @@ export function TopHeader() {
 
   const projects = payload?.projects ?? [];
   const iterations = payload?.state?.iterations ?? [];
-  const currentPhase = payload?.state?.phase ?? "intake";
-  const activePhaseIdx = resolvePhaseIndex(currentPhase);
+  const checks = [
+    { label: "Preview", done: !!model && !model.bboxWarning },
+    { label: "Slice", done: payload?.artifacts.slice_verified },
+    { label: "Pre-flight", done: payload?.artifacts.preflight_ready },
+  ];
+  const price = payload?.artifacts.material_cost_rub;
   const telemetry = payload?.telemetry;
 
   const amsDots =
@@ -97,13 +79,7 @@ export function TopHeader() {
             : `Slot ${t.slot}: Empty`,
           color: t.present ? t.color_hex || "#64748B" : "transparent",
         }))
-      : payload?.calibration?.ams_slots && payload.calibration.ams_slots.length > 0
-        ? payload.calibration.ams_slots.map((s) => ({
-            slot: s.slot,
-            name: `Slot ${s.slot}: ${s.color_name} (${s.material_id})`,
-            color: s.color_hex,
-          }))
-        : DEFAULT_AMS_DOTS;
+      : [];
 
   const printerLabel =
     telemetry?.online
@@ -140,6 +116,8 @@ export function TopHeader() {
             className="bg-slate-900 border border-slate-700/80 rounded-md px-2 py-1 text-xs text-slate-100 max-w-[200px] truncate focus:outline-none focus:border-sky-500"
           >
             {projects.length === 0 && <option value="">No project loaded</option>}
+            {payload?.unavailable_projects?.map((id) =>
+              <option disabled key={id} value={id}>{id} (unavailable)</option>)}
             {projects.map((p) => (
               <option key={p.project_id} value={p.project_id}>
                 {p.title || p.slug || p.project_id}
@@ -160,7 +138,6 @@ export function TopHeader() {
             {iterations.map((it) => (
               <option key={it.version} value={it.version}>
                 {it.version}
-                {it.review_verdict ? ` (${it.review_verdict})` : ""}
               </option>
             ))}
           </select>
@@ -272,43 +249,31 @@ export function TopHeader() {
         </div>
       </div>
 
-      {/* Row 2: Pipeline Phase Progress Bar */}
-      <nav
-        aria-label="Pipeline phase progress"
-        className="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px]"
-      >
-        {PIPELINE_STEPS.map((step, idx) => {
-          const isDone = idx < activePhaseIdx;
-          const isActive = idx === activePhaseIdx;
-          return (
-            <div key={step.id} className="flex items-center gap-1 shrink-0">
-              <div
-                className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium transition ${
-                  isActive
-                    ? "bg-sky-500/20 border border-sky-400/70 text-sky-200"
-                    : isDone
-                      ? "bg-emerald-500/10 border border-emerald-500/30 text-emerald-300"
-                      : "bg-slate-900/70 border border-slate-800 text-slate-500"
-                }`}
-              >
-                {isDone ? (
-                  <CheckCircle2 className="w-3 h-3 text-emerald-400" />
-                ) : (
-                  <Circle
-                    className={`w-2.5 h-2.5 ${
-                      isActive ? "fill-sky-400 text-sky-400" : "text-slate-600"
-                    }`}
-                  />
-                )}
-                <span>{step.label}</span>
-              </div>
-              {idx < PIPELINE_STEPS.length - 1 && (
-                <span className="text-slate-700 text-[10px]">→</span>
-              )}
-            </div>
-          );
-        })}
-      </nav>
+      <div aria-label="Selected plate" className="flex flex-wrap gap-2 items-center text-[11px]">
+        <strong className="text-sky-200">
+          {selectedIteration} · {activeViewAsset?.label ?? (queryConfig.glbUrl ? "Preview only" : "Model")}
+        </strong>
+        {checks.map(({ label, done }) => (
+          <span key={label} className={`inline-flex items-center gap-1 ${done ? "text-emerald-300" : "text-slate-400"}`}>
+            {done ? <CheckCircle2 aria-label="Verified" className="w-3 h-3" />
+              : <Circle aria-label="Unverified" className="w-3 h-3" />}
+            {label}
+          </span>
+        ))}
+        <button className="text-sky-300 hover:underline cursor-pointer"
+          onClick={() => dispatch({ type: "OPEN_INSPECTOR_TAB", tab: "preflight" })}>
+          Material · {price != null ? `${price.toFixed(2)} ₽` : "Unknown"}
+        </button>
+        <span className="text-slate-300">{payload?.artifacts.readiness_note}</span>
+        {viewport.overrideSpoolColor && (
+          <span className="text-amber-300">Preview colour only · check the 3MF</span>
+        )}
+        {payload?.staged_print && (
+          <span className="font-mono text-amber-200">
+            {payload.staged_print.ticket_id} · {payload.staged_print.status}
+          </span>
+        )}
+      </div>
     </header>
   );
 }

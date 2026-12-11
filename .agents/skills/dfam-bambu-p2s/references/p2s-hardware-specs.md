@@ -23,4 +23,4 @@ Never cache AMS spool slots or dimensional thresholds in docs. Read current `ams
 
 - **Subsystems:** `03xx` (Motion / Heatbed / AI), `05xx` (AP / Mainboard), `07xx` (AMS), `08xx` (Toolhead), `0Cxx` (XCAM / Camera).
 - **Group 3 Severity:** `0001` = `CRITICAL` (blocks print launch; triggers immediate pause/inspection), `0002` = `WARN` (pause/check), `0003` = `INFO`.
-- **Authority Boundary:** Agents may call read-only `get_printer_telemetry` / `get_print_monitor_status` and fail-closed `pause_print`; `app_start_print`, `app_start_ams_drying`, `app_resume_print`, `app_stop_print`, and `app_skip_objects` stay strictly `human-only`.
+- **Authority Boundary:** See `dfam-bambu-p2s` for authorized monitoring and the coordinator's evidence-backed `pause_print` intervention. Manual pause, start, resume, stop and skip belong to the owner.

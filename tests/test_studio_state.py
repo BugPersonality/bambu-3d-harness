@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from harness.contracts import (
     StagedAmsDryTicket,
     StagedPrintTicket,
 )
+from harness.mcp.tools_studio_app import handle_app_open_in_bambu_studio
+from harness.mcp_server import create_mcp_server
+from harness.printer.mock_adapter import MockP2SAdapter
 from harness.project import create_project, load_project_state, next_iteration, save_project_state
 from harness.studio_state import (
     build_studio_state_payload,
@@ -35,7 +39,7 @@ from harness.studio_state import (
     resolve_bambu_studio_app_path,
     sanitize_bed_snapshot_url,
 )
-from tests.factories import setup_isolated_workspace, write_real_png
+from tests.factories import setup_isolated_workspace, write_dummy_studio_html, write_real_png
 
 
 def _make_print_ticket(
@@ -152,10 +156,11 @@ def test_read_staged_ams_dry_precedence_corrupt_fallback_and_project_isolation(
     got = read_staged_ams_dry(proj_a, fallback_ticket=fallback_a)
     assert got is not None and got["ticket_id"] == "dry-disk-a"
 
-    # Corrupt disk JSON degrades cleanly to matching fallback
+    # A corrupt record must never resurrect a superseded action from memory.
     disk_path_a.write_text("{corrupt json", encoding="utf-8")
-    got_fb = read_staged_ams_dry(proj_a, fallback_ticket=fallback_a)
-    assert got_fb is not None and got_fb["ticket_id"] == "dry-mem-a"
+    assert read_staged_ams_dry(proj_a, fallback_ticket=fallback_a) is None
+    disk_path_a.unlink()
+    assert read_staged_ams_dry(proj_a, fallback_ticket=fallback_a) is None
 
     # Project B MUST NOT see Project A's fallback ticket
     assert read_staged_ams_dry(proj_b, fallback_ticket=fallback_a) is None
@@ -165,9 +170,90 @@ def test_read_staged_ams_dry_precedence_corrupt_fallback_and_project_isolation(
     disk_path_b.write_text(disk_a.model_dump_json(indent=2), encoding="utf-8")
     assert read_staged_ams_dry(proj_b, fallback_ticket=fallback_a) is None
 
-    # Global fallback (project_id=None) is allowed when project has no valid disk ticket
-    got_global = read_staged_ams_dry(proj_b, fallback_ticket=global_fallback)
-    assert got_global is not None and got_global["ticket_id"] == "dry-global"
+    assert read_staged_ams_dry(proj_b, fallback_ticket=global_fallback) is None
+    assert read_staged_ams_dry(None, fallback_ticket=global_fallback) is not None
+
+
+def test_plate_handoff_and_stale_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = setup_isolated_workspace(tmp_path)
+    project = create_project(slug="kit", goal="Plate selection", repo_root=repo)
+    version = next_iteration(project, repo_root=repo)
+    (version / "model.3mf").write_bytes(b"combined")
+    (version / "assembly.glb").write_bytes(b"assembly")
+    for plate in ("A", "B"):
+        folder = version / "plates" / plate
+        folder.mkdir(parents=True)
+        (folder / "model.3mf").write_bytes(plate.encode())
+        (folder / "preview.glb").write_bytes(plate.encode())
+    fake_app = tmp_path / "BambuStudio.app"
+    fake_app.mkdir()
+    monkeypatch.setenv(ENV_BAMBU_STUDIO_APP, str(fake_app))
+    opened = []
+
+    def receive(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        opened.append(Path(cmd[-1]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    html = write_dummy_studio_html(repo / "studio/dist/index.html")
+    with create_mcp_server(repo_root=repo, adapter=MockP2SAdapter(), studio_html_path=html) as srv:
+        payload = srv.build_studio_state(project.name, version.name)
+        assets = payload["artifacts"]
+        assembly, a, b = assets["view_assets"]
+        monkeypatch.setattr(subprocess, "run", receive)
+
+        def handoff(view: str, revision: str) -> bool:
+            res = handle_app_open_in_bambu_studio(srv, project.name, version.name, view, revision)
+            return bool(
+                not res.isError and res.structuredContent and res.structuredContent["opened"]
+            )
+
+        assert not handoff("assembly", assembly["view_revision"])
+        assert not handoff("default", assets["view_revision"])
+        assert not handoff(b["id"], a["view_revision"])
+        assert handoff(b["id"], b["view_revision"])
+        (version / "plates/B/preview.glb").write_bytes(b"new")
+        assert not handoff(b["id"], b["view_revision"])
+        refreshed = srv.build_studio_state(project.name, version.name)["artifacts"]["view_assets"]
+        assert refreshed[1]["view_revision"] == a["view_revision"]
+        assert refreshed[2]["preview_sha256"] != b["preview_sha256"]
+        (version / "plates/B/model.3mf").write_bytes(b"edited")
+        assert not handoff(b["id"], refreshed[2]["view_revision"])
+        assert opened == [version / "plates/B/model.3mf"]
+
+
+def test_broken_archive_cannot_hide_or_select_a_healthy_project(tmp_path: Path) -> None:
+    repo = setup_isolated_workspace(tmp_path)
+    good = create_project(slug="good", goal="Keep", repo_root=repo)
+    legacy = create_project(slug="legacy", goal="Local time", repo_root=repo)
+    old_state = load_project_state(legacy).model_dump(mode="json")
+    old_state["updated_at"] = "2026-01-01T10:00:00"
+    (legacy / ProjectFiles.STATE).write_text(json.dumps(old_state))
+    bad = create_project(slug="bad", goal="Broken", repo_root=repo)
+    (bad / ProjectFiles.STATE).write_text("{")
+    payload = build_studio_state_payload(repo, "", bambu_studio_available=False)
+    assert payload["unavailable_projects"] == [bad.name]
+    assert {item["project_id"] for item in payload["projects"]} == {legacy.name, good.name}
+    assert payload["active_project_id"] == good.name
+    with pytest.raises(ValueError):
+        next_iteration(bad)
+    assert (bad / ProjectFiles.STATE).read_text() == "{"
+
+
+def test_v011_cannot_inherit_the_v001_coupon(tmp_path: Path) -> None:
+    repo = setup_isolated_workspace(tmp_path)
+    project = create_project(slug="isolated", goal="Unique target", repo_root=repo)
+    for i in range(11):
+        next_iteration(project, summary=f"Version {i + 1}", repo_root=repo)
+    ticket = _make_print_ticket(project.name, "p001", "v001", datetime.now(UTC))
+    ticket.total_weight_g = 52.3
+    folder = project / ProjectFiles.PRINTS_DIR / ticket.ticket_id
+    folder.mkdir()
+    (folder / PrintFiles.STAGED_JSON).write_text(ticket.model_dump_json(), encoding="utf-8")
+    state = build_studio_state_payload(
+        repo, "http://127.0.0.1", project_id=project.name, bambu_studio_available=False
+    )
+    assert state["active_iteration"] == "v011"
+    assert state["staged_print"] is None
 
 
 def test_read_latest_staged_print_sort_active_preference_and_corrupt_tolerance(
@@ -199,9 +285,9 @@ def test_read_latest_staged_print_sort_active_preference_and_corrupt_tolerance(
     v1_latest = read_latest_staged_print(proj_dir, "v001")
     assert v1_latest is not None and v1_latest["ticket_id"] == "p002"
 
-    # Active v003 (no tickets) falls back to globally newest valid ticket (p003)
-    fallback_latest = read_latest_staged_print(proj_dir, "v003")
-    assert fallback_latest is not None and fallback_latest["ticket_id"] == "p003"
+    assert read_latest_staged_print(proj_dir, "v003") is None
+    assert read_latest_staged_print(proj_dir, None) is None
+    assert read_latest_staged_print(proj_dir, "v002") == ticket.model_dump(mode="json")
 
 
 def test_read_feedback_pins_chronological_filter_and_corrupt_tolerance(tmp_path: Path) -> None:

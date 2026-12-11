@@ -67,6 +67,7 @@ VersionTag = Annotated[str, Field(pattern=r"^v\d{3}$")]
 Vec3 = tuple[float, float, float]
 
 MAX_AMS_SLOT: int = 16
+AMS_2_PRO_MAX_TEMP_C = 65.0
 VT_TRAY_SLOT: int = 254
 
 
@@ -271,10 +272,20 @@ class ProjectState(HarnessModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class PlateMaterials(HarnessModel):
+    material: str
+    part_materials: list[str]
+
+
 class IterationParams(HarnessModel):
     """Parameter snapshot saved in ``iterations/vNNN/params.json``."""
 
     version: VersionTag
+    plate_ids: list[str] | None = None
+    view_materials: dict[str, PlateMaterials] = Field(default_factory=dict)
+    part_slots: list[int] | None = None
+    part_colors_hex: list[str] | None = None
+    center_xy: bool = True
     material: str = MaterialId.PLA_BASIC
     part_materials: list[str] = Field(default_factory=lambda: [str(MaterialId.PLA_BASIC)])
     calibration_profile_sha256: Sha256Hex | None = None
@@ -688,6 +699,7 @@ class SlicerQAReport(HarnessModel):
     """Tier 2 Bambu Studio CLI slicing report (``qa-slice.json``)."""
 
     schema_version: str = "1.0"
+    source: Literal["unknown", "synthetic", "bambu_cli"] = "unknown"
     ok: bool
     status: Literal["pass", "warn", "fail", "slicer_unavailable"]
     checked_at: datetime = Field(default_factory=utc_now)
@@ -721,6 +733,10 @@ class SlicerQAReport(HarnessModel):
                     f"(or {VT_TRAY_SLOT} for external vt_tray), got {slot}"
                 )
         return value
+
+    @property
+    def active_usage(self) -> list[FilamentUsage]:
+        return [u for u in self.filament_usage if u.used_g or u.used_m or u.flush_g]
 
     @model_validator(mode="after")
     def _validate_slicer_invariants(self) -> SlicerQAReport:
@@ -782,6 +798,7 @@ class CriticReviewRecord(HarnessModel):
 
     schema_version: str = "1.0"
     iteration: VersionTag
+    view_revision: Sha256Hex | None = None
     reviewed_at: datetime = Field(default_factory=utc_now)
     reviewer_role: str = "critic-reviewer"
     verdict: ReviewVerdict
@@ -862,6 +879,8 @@ class FeedbackPin(HarnessModel):
     """Single 3D spatial annotation placed via Shift+Click in 3D Studio."""
 
     pin_number: int = Field(ge=1)
+    view_id: str = "default"
+    view_revision: Sha256Hex | None = None
     cad_mm: Vec3
     normal_cad: Vec3
     brep_face_index: int | None = Field(default=None, ge=0)
@@ -1106,6 +1125,9 @@ class StagedPrintTicket(HarnessModel):
     ticket_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     iteration: VersionTag
+    view_id: str = "default"
+    view_revision: Sha256Hex | None = None
+    evidence_sha256: Sha256Hex | None = None
     created_at: datetime = Field(default_factory=utc_now)
     plate_rel_path: str = Field(min_length=1)
     plate_sha256: Sha256Hex
@@ -1126,7 +1148,10 @@ class StagedPrintTicket(HarnessModel):
     tier3_review_verdict: ReviewVerdict | None = None
     air_quality_advisory: str = Field(min_length=1)
     warnings: list[str] = Field(default_factory=list)
-    status: Literal["staged", "started", "completed", "cancelled", "rejected"] = "staged"
+    status: Literal[
+        "staged", "dispatching", "submitted", "simulated", "unknown",
+        "started", "completed", "cancelled", "rejected",
+    ] = "staged"
 
     @field_validator("required_ams_slots", "filament_slots")
     @classmethod
@@ -1149,14 +1174,17 @@ class StagedAmsDryTicket(HarnessModel):
     project_id: str | None = None
     created_at: datetime = Field(default_factory=utc_now)
     target_material: str = Field(min_length=1)
-    temp_c: float = Field(ge=30.0, le=85.0)
-    duration_h: float = Field(gt=0.0, le=24.0)
+    temp_c: float = Field(ge=30.0, le=AMS_2_PRO_MAX_TEMP_C, multiple_of=1)
+    duration_h: float = Field(ge=1.0, le=24.0, multiple_of=1)
     rotate_tray: bool = False
     requires_pla_removal: bool = False
     human_pla_removed_confirmed: bool = False
     has_external_24v_adapter: bool = False
     warnings: list[str] = Field(default_factory=list)
-    status: Literal["staged", "started", "blocked", "completed", "cancelled"] = "staged"
+    status: Literal[
+        "staged", "dispatching", "submitted", "simulated", "unknown",
+        "started", "blocked", "completed", "cancelled",
+    ] = "staged"
 
     @model_validator(mode="after")
     def _enforce_pla_removal_flag(self) -> StagedAmsDryTicket:
@@ -1201,6 +1229,7 @@ class LedgerEntry(HarnessModel):
         "opened_in_bambu_studio",
         "bed_snapshot_captured",
         "print_staged",
+        "print_submission",
         "print_started",
         "print_blocked",
         "print_paused",
@@ -1213,6 +1242,7 @@ class LedgerEntry(HarnessModel):
         "print_completed",
         "print_failed",
         "ams_dry_staged",
+        "ams_dry_submission",
         "ams_dry_started",
         "ams_dry_blocked",
         "circuit_breaker",
@@ -1328,7 +1358,7 @@ class AirQualityTimerState(HarnessModel):
     post_print_purify_target_s: int = Field(default=1200, ge=0)
     petg_cf_cooldown_active: bool = False
     bed_temp_c: float = 0.0
-    bed_safe_to_remove: bool = True
+    bed_safe_to_remove: bool = False
     advisory_text: str = ""
 
 
@@ -1404,7 +1434,7 @@ class PrintTelemetryLog(HarnessModel):
     print_id: str = Field(min_length=1)
     iteration: VersionTag
     material_ids: list[str] = Field(default_factory=list)
-    started_at: datetime = Field(default_factory=utc_now)
+    started_at: datetime | None = None
     finished_at: datetime | None = None
     duration_s: int = Field(default=0, ge=0)
     final_health: WatchdogHealth = WatchdogHealth.IDLE
@@ -1448,7 +1478,19 @@ class StudioRenderLink(HarnessModel):
     url: str = Field(min_length=1)
 
 
-class StudioViewAsset(HarnessModel):
+class StudioViewStatus(HarnessModel):
+    """Evidence for exactly one set of preview and manufacturing files."""
+
+    view_revision: Sha256Hex | None = None
+    preview_sha256: Sha256Hex | None = None
+    slice_verified: bool = False
+    preflight_ready: bool = False
+    material_cost_rub: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    readiness_note: str = ""
+    plate_gcode_3mf_url: str | None = None
+
+
+class StudioViewAsset(StudioViewStatus):
     """Single selectable 3D model view (default, assembly, or plate) inside 3D Studio."""
 
     id: str = Field(min_length=1)
@@ -1457,16 +1499,16 @@ class StudioViewAsset(HarnessModel):
     glb_url: str | None = None
     stl_url: str | None = None
     model_3mf_url: str | None = None
+    qa_slice: SlicerQAReport | None = None
 
 
-class StudioArtifacts(HarnessModel):
+class StudioArtifacts(StudioViewStatus):
     """Loopback URLs for the active iteration's renderable and printable artifacts."""
 
     preview_glb_url: str | None = None
     prev_preview_glb_url: str | None = None
     model_stl_url: str | None = None
     model_3mf_url: str | None = None
-    plate_gcode_3mf_url: str | None = None
     renders: list[StudioRenderLink] = Field(default_factory=list)
     view_assets: list[StudioViewAsset] = Field(default_factory=list)
 
@@ -1476,6 +1518,7 @@ class StudioStatePayload(HarnessModel):
 
     asset_base_url: str
     projects: list[StudioProjectSummary] = Field(default_factory=list)
+    unavailable_projects: list[str] = Field(default_factory=list)
     active_project_id: str | None = None
     active_iteration: VersionTag | None = None
     prev_iteration: VersionTag | None = None
@@ -1496,6 +1539,7 @@ class StudioStatePayload(HarnessModel):
 
 
 __all__ = [
+    "AMS_2_PRO_MAX_TEMP_C",
     "MAX_AMS_SLOT",
     "VT_TRAY_SLOT",
     "AirQualityTimerState",
@@ -1531,6 +1575,7 @@ __all__ = [
     "MaterialId",
     "MaterialMechanicsSpec",
     "OverhangSummary",
+    "PlateMaterials",
     "PlateObjectInfo",
     "PrintChecklistAck",
     "PrintMonitorStatus",
@@ -1561,6 +1606,7 @@ __all__ = [
     "StudioRenderLink",
     "StudioStatePayload",
     "StudioViewAsset",
+    "StudioViewStatus",
     "TrackType",
     "Vec3",
     "VersionTag",

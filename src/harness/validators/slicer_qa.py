@@ -43,6 +43,7 @@ from harness.contracts import (
     SlicerQAReport,
     SlicerWarning,
     has_incompatible_monolithic_materials,
+    normalize_material_id,
 )
 from harness.io_atomic import sha256_file as compute_file_sha256
 from harness.mesh.threemf import (
@@ -701,6 +702,8 @@ def _parse_slice_info_xml(
     object_map: dict[int, PlateObjectInfo] = {}
 
     plates = root.findall("plate")
+    if len(plates) > 1:
+        raise ValueError("Multiple plates in slice_info.config, select one plate per archive")
     if not plates:
         plates = [root]
 
@@ -746,16 +749,9 @@ def _parse_slice_info_xml(
 
         # Handle <filament .../> directly under <plate> or nested inside <metadata>
         for fil_el in plate.findall(".//filament"):
-            slot = _parse_int(
-                fil_el.attrib.get("id")
-                or (fil_el.findtext("id") if fil_el.find("id") is not None else None),
-                0,
-            )
-            if slot < 1:
-                slot = len(filament_map) + 1
-            raw_mat = (
-                fil_el.attrib.get("type")
-                or (fil_el.findtext("type") if fil_el.find("type") is not None else "")
+            slot = int(fil_el.attrib.get("id") or fil_el.findtext("id") or "0")
+            raw_mat = fil_el.attrib.get("type") or (
+                fil_el.findtext("type") if fil_el.find("type") is not None else ""
             )
             mat = raw_mat.strip() if raw_mat else ""
             color_raw = fil_el.attrib.get("color") or (
@@ -779,10 +775,17 @@ def _parse_slice_info_xml(
 
             if slot in filament_map:
                 prev = filament_map[slot]
+                color = _normalize_hex_color(color_raw)
+                if (
+                    prev.material
+                    and mat
+                    and normalize_material_id(prev.material) != normalize_material_id(mat)
+                ) or (prev.color_hex and color and prev.color_hex != color):
+                    raise ValueError(f"Conflicting material or color for filament slot {slot}")
                 filament_map[slot] = FilamentUsage(
                     slot=slot,
                     material=prev.material or mat,
-                    color_hex=prev.color_hex or _normalize_hex_color(color_raw),
+                    color_hex=prev.color_hex or color,
                     used_g=round(prev.used_g + max(0.0, used_g), 4),
                     used_m=round(prev.used_m + max(0.0, used_m), 4),
                     flush_g=round(prev.flush_g + max(0.0, flush_g), 4),
@@ -1263,7 +1266,9 @@ def parse_sliced_3mf(
             for name in names:
                 if not _is_safe_zip_member(name):
                     raise ValueError(f"Unsafe ZIP entry path in archive: {name!r}")
-                name_by_lower.setdefault(name.lower(), name)
+                if name.lower() in name_by_lower:
+                    raise ValueError(f"Ambiguous duplicate archive entry: {name!r}")
+                name_by_lower[name.lower()] = name
 
             slice_info_name = name_by_lower.get("metadata/slice_info.config")
             project_settings_name = name_by_lower.get("metadata/project_settings.config")
@@ -1272,6 +1277,8 @@ def parse_sliced_3mf(
                 for n in names
                 if n.lower().startswith("metadata/plate_") and n.lower().endswith(".gcode")
             )
+            if len(gcode_names) > 1:
+                raise ValueError("Multiple G-code plates, select one plate per archive")
 
             if slice_info_name is None and not gcode_names:
                 return SlicerQAReport(
@@ -1527,10 +1534,8 @@ def parse_sliced_3mf(
     if weight_meta_g > 0.0:
         total_weight_g = round(weight_meta_g, 4)
     elif sum_used_g > 0.0:
-        add_legacy_flush = (
-            sum_flush_g if (gcode_integrated_waste_g == 0.0 and sum_flush_g > 0.0) else 0.0
-        )
-        total_weight_g = round(sum_used_g + add_legacy_flush, 4)
+        # Purge is a breakdown of the material used. Never bill it twice.
+        total_weight_g = round(sum_used_g, 4)
     else:
         total_weight_g = round(gcode_weight_g, 4)
 
@@ -2228,6 +2233,17 @@ def _atomic_copy_file(src: Path, dst: Path) -> None:
         raise
 
 
+def _is_bundled_cli(cli: Path) -> bool:
+    """Distinguish a native app bundle from standalone wrappers and fixture scripts."""
+    if cli.parts[-3:] != ("Contents", "MacOS", "BambuStudio"):
+        return False
+    if cli.parents[2].suffix != ".app" or not (cli.parents[1] / "Info.plist").is_file():
+        return False
+    with cli.open("rb") as stream:
+        # macOS 64-bit Mach-O or universal binary.
+        return stream.read(4).hex() in {"cffaedfe", "feedfacf", "cafebabe", "cafebabf"}
+
+
 def run_slicer_qa(
     model_path: Path | str,
     *,
@@ -2280,6 +2296,14 @@ def run_slicer_qa(
     tpl = Path(template_path) if template_path is not None else get_p2s_template_path()
     build_vol = profile.build_volume_mm if profile is not None else BUILD_VOLUME_MM
     profiles_root = _find_bambu_profiles_dir(cli)
+    bundled = _is_bundled_cli(cli)
+    if bundled and profiles_root is None:
+        return SlicerQAReport(
+            ok=False,
+            status="fail",
+            model_sha256=model_sha256,
+            message="Bambu Studio P2S profiles are missing. Cannot verify filament settings.",
+        )
 
     with tempfile.TemporaryDirectory(prefix="harness_slice_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -2292,21 +2316,24 @@ def run_slicer_qa(
         # Build flattened P2S profile args BEFORE stripping embedded project_settings.config
         # so slot colors/types from model.3mf still flow into --load-filaments.
         profile_args: list[str] = []
-        if profiles_root is not None and (
-            not use_template
-            or seq_mode == "by object"
-            or preset != "standard"
-            or overrides is not None
-        ):
-            profile_args = _prepare_bambu_p2s_profile_args(
-                profiles_root,
-                tmp_root / "profiles",
-                model_3mf=staged_input if staged_input.suffix.lower() == ".3mf" else None,
-                profile=profile,
-                print_sequence=seq_mode,
-                preset=preset,
-                overrides=overrides,
-            )
+        if profiles_root is not None:
+            try:
+                profile_args = _prepare_bambu_p2s_profile_args(
+                    profiles_root,
+                    tmp_root / "profiles",
+                    model_3mf=m_path if m_path.suffix.lower() == ".3mf" else None,
+                    profile=profile,
+                    print_sequence=seq_mode,
+                    preset=preset,
+                    overrides=overrides,
+                )
+            except (OSError, ValueError) as exc:
+                return SlicerQAReport(
+                    ok=False,
+                    status="fail",
+                    model_sha256=model_sha256,
+                    message=f"Cannot prepare P2S profiles: {exc}",
+                )
 
         # Auto-translate canonical centered [-128, +128] CAD 3MF into Bambu [0, 256] plate coords.
         # For BBS 3MFs (BambuStudio:3mfVersion), replace Metadata/project_settings.config with the
@@ -2407,14 +2434,63 @@ def run_slicer_qa(
                 ),
             )
 
-        _atomic_copy_file(tmp_plate_out, plate_out)
+        report = parse_sliced_3mf(
+            tmp_plate_out,
+            model_sha256=model_sha256,
+            profile=profile,
+            preset=preset,
+            strict_p2s_checks=True if bundled else None,
+        )
+        if not report.ok:
+            return report.model_copy(update={"plate_path": None, "plate_sha256": None})
+        from harness.guards._artifact_proofs import is_single_plate_archive
 
-    return parse_sliced_3mf(
-        plate_out,
-        model_sha256=model_sha256,
-        profile=profile,
-        preset=preset,
-    )
+        if (
+            not is_single_plate_archive(tmp_plate_out)
+            or compute_file_sha256(m_path) != model_sha256
+        ):
+            return SlicerQAReport(
+                ok=False,
+                status="fail",
+                model_sha256=model_sha256,
+                message="Expected exactly plate_1 from an unchanged model.",
+            )
+        if bundled and (report.slicer_version or "").strip().lower() in {"", "unknown"}:
+            return SlicerQAReport(
+                ok=False,
+                status="fail",
+                model_sha256=model_sha256,
+                message="The sliced archive lacks a Bambu Studio version.",
+            )
+        if bundled:
+            for usage in report.filament_usage:
+                if not (usage.used_g or usage.used_m):
+                    continue
+                slot = usage.slot if usage.slot != VT_TRAY_SLOT else 1
+                config = tmp_root / "profiles" / f"p2s_filament_slot_{slot}.json"
+                expected_material = ""
+                if config.is_file():
+                    loaded = json.loads(config.read_bytes())
+                    material = _extract_first_scalar(loaded.get("filament_type"))
+                    expected_material = normalize_material_id(str(material or ""))
+                sliced_material = normalize_material_id(usage.material)
+                if not expected_material or expected_material != sliced_material:
+                    return SlicerQAReport(
+                        ok=False,
+                        status="fail",
+                        model_sha256=model_sha256,
+                        message=(
+                            f"Slot {slot}: expected {expected_material!r}, "
+                            f"sliced {usage.material!r}."
+                        ),
+                    )
+        _atomic_copy_file(tmp_plate_out, plate_out)
+        return report.model_copy(
+            update={
+                "plate_path": str(plate_out),
+                "source": "bambu_cli" if bundled else "synthetic",
+            }
+        )
 
 
 __all__ = [

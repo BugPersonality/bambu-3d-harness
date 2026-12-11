@@ -22,7 +22,7 @@ from harness.contracts import (
     normalize_material_id,
     utc_now,
 )
-from harness.printer.base import PrinterAdapter
+from harness.printer.base import PrinterAdapter, submitted_job_name
 from harness.printer.telemetry import (
     USER_CANCEL_PRINT_ERROR_CODE,
     decode_print_error,
@@ -481,7 +481,7 @@ class MockP2SAdapter(PrinterAdapter):
         self._telemetry = self._telemetry.model_copy(
             update={
                 "state": PrinterRunState.RUNNING,
-                "active_job_name": staged_ticket.ticket_id,
+                "active_job_name": submitted_job_name(staged_ticket),
                 "nozzle_target_c": nozzle_target,
                 "nozzle_temp_c": nozzle_target,
                 "bed_target_c": bed_target,
@@ -526,8 +526,13 @@ class MockP2SAdapter(PrinterAdapter):
         self._notify_telemetry_listeners(snap)
         return True
 
-    def resume_print(self) -> bool:
+    def resume_print(self, *, expected_job_name: str | None = None) -> bool:
         with self._lock:
+            if (
+                expected_job_name is not None
+                and self._telemetry.active_job_name != expected_job_name
+            ):
+                return False
             if not self._telemetry.online or self._telemetry.state is not PrinterRunState.PAUSE:
                 return False
             self._telemetry = self._telemetry.model_copy(
@@ -543,8 +548,13 @@ class MockP2SAdapter(PrinterAdapter):
         self._notify_telemetry_listeners(snap)
         return True
 
-    def stop_print(self) -> bool:
+    def stop_print(self, *, expected_job_name: str | None = None) -> bool:
         with self._lock:
+            if (
+                expected_job_name is not None
+                and self._telemetry.active_job_name != expected_job_name
+            ):
+                return False
             if not self._telemetry.online or self._telemetry.state not in {
                 PrinterRunState.PREPARE,
                 PrinterRunState.RUNNING,
@@ -565,7 +575,7 @@ class MockP2SAdapter(PrinterAdapter):
         self._notify_telemetry_listeners(snap)
         return True
 
-    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+    def skip_objects(self, obj_ids: Sequence[int], *, expected_job_name: str | None = None) -> bool:
         clean_ids: list[int] = []
         for raw_id in obj_ids:
             if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
@@ -574,6 +584,11 @@ class MockP2SAdapter(PrinterAdapter):
         if not clean_ids:
             return False
         with self._lock:
+            if (
+                expected_job_name is not None
+                and self._telemetry.active_job_name != expected_job_name
+            ):
+                return False
             if not self._telemetry.online or self._telemetry.state not in {
                 PrinterRunState.RUNNING,
                 PrinterRunState.PAUSE,

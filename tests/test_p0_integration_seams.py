@@ -22,11 +22,8 @@ import pytest
 
 from harness.config import STAGED_AMS_DRY_FILENAME, IterationFiles, PrintFiles, ProjectFiles
 from harness.contracts import (
-    CriticReviewRecord,
     GeometryQAReport,
     MaterialId,
-    ReviewEvidenceHashes,
-    ReviewVerdict,
     StagedAmsDryTicket,
     StagedPrintTicket,
 )
@@ -47,10 +44,11 @@ from harness.project import create_project, next_iteration, read_ledger, sha256_
 from harness.validators.slicer_qa import parse_sliced_3mf
 from tests.factories import (
     full_checklist_ack_dict,
+    log_valid_pass_review,
     mcp_session,
+    mock_cli_report,
     setup_isolated_workspace,
     write_dummy_studio_html,
-    write_real_png,
 )
 
 
@@ -116,39 +114,13 @@ def _setup_lan_project_for_slots_2_and_4(
     )
     geom_path = iter_dir / IterationFiles.QA_GEOMETRY
     geom_path.write_text(geom.model_dump_json(indent=2), encoding="utf-8")
-    geom_sha = sha256_file(geom_path)
-
-    render_path = iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET1_ISO
-    render_sha = write_real_png(render_path)
-
     plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
     expected_md5 = _write_multispool_plate_3mf(plate_path)
-    plate_sha = sha256_file(plate_path)
-
-    slice_report = parse_sliced_3mf(
-        plate_path,
-        model_sha256=model_sha,
-    )
-    assert slice_report.filament_slots == [2, 4]
-    slice_path = iter_dir / IterationFiles.QA_SLICE
-    slice_path.write_text(slice_report.model_dump_json(indent=2), encoding="utf-8")
-    slice_sha = sha256_file(slice_path)
-
-    review = CriticReviewRecord(
-        iteration=iter_dir.name,
-        verdict=ReviewVerdict.PASS,
-        summary="Clean multi-slot PLA plate ready for P0 integration test.",
-        evidence=ReviewEvidenceHashes(
-            model_sha256=model_sha,
-            qa_geometry_sha256=geom_sha,
-            qa_slice_sha256=slice_sha,
-            plate_sha256=plate_sha,
-            render_sha256={IterationFiles.SHEET1_ISO: render_sha},
-        ),
-    )
-    (iter_dir / IterationFiles.REVIEW_JSON).write_text(
-        review.model_dump_json(indent=2), encoding="utf-8"
-    )
+    report = parse_sliced_3mf(plate_path, model_sha256=model_sha)
+    assert report.filament_slots == [2, 4]
+    slice_report = mock_cli_report(report, plate_path, proj_dir)
+    (iter_dir / IterationFiles.QA_SLICE).write_text(slice_report.model_dump_json(indent=2))
+    log_valid_pass_review(proj_dir, iter_dir)
     return proj_dir.name, proj_dir, iter_dir, expected_md5
 
 
@@ -278,13 +250,18 @@ async def test_p0_seam_stage_print_job_filament_slots_to_lan_positional_ams_mapp
             r_start = await session.call_tool(
                 "app_start_print",
                 {
+                    **{
+                        k: ticket_json[k]
+                        for k in ("iteration", "view_id", "view_revision", "plate_sha256")
+                    },
                     "project_id": pid,
                     "print_id": print_id,
                     "checklist_ack": full_checklist_ack_dict(),
                 },
             )
             assert not r_start.isError and r_start.structuredContent is not None
-            assert r_start.structuredContent["started"] is True
+            assert r_start.structuredContent["started"] is False
+            assert r_start.structuredContent["submission_status"] == "submitted"
             # IDLE empty plate_type triggers non-blocking warning while checklist confirms plate
             assert any("plate_type" in w for w in r_start.structuredContent["warnings"])
             assert len(uploaded_names) == 1
@@ -300,13 +277,22 @@ async def test_p0_seam_stage_print_job_filament_slots_to_lan_positional_ams_mapp
             assert sent_print["file"] == uploaded_names[0]
 
             # 4. app_start_ams_drying omitting ams_id also routes to primary_ams_id=1
+            adapter.ingest_mqtt_message(
+                {"print": {"gcode_state": "RUNNING", "subtask_name": sent_print["subtask_name"]}}
+            )
             adapter.ingest_mqtt_message({"print": {"gcode_state": "IDLE"}})
             r_start_dry = await session.call_tool(
                 "app_start_ams_drying",
-                {"temp_c": 45.0, "duration_h": 4.0, "project_id": pid},
+                {
+                    "temp_c": 45.0,
+                    "duration_h": 4.0,
+                    "project_id": pid,
+                    "ticket_id": persisted_dry.ticket_id,
+                },
             )
             assert not r_start_dry.isError and r_start_dry.structuredContent is not None
-            assert r_start_dry.structuredContent["started"] is True
+            assert r_start_dry.structuredContent["started"] is False
+            assert r_start_dry.structuredContent["submission_status"] == "submitted"
             dry_cmd = published[-1]["print"]
             assert dry_cmd["command"] == "ams_filament_drying"
             assert dry_cmd["ams_id"] == 1
@@ -385,7 +371,8 @@ async def test_p0_seam_app_pause_print_via_verify_app_pause_print_ui_token_and_t
                 {"project_id": pid, "reason": "UI pause in PREPARE", UI_TOKEN_ARG_KEY: token},
             )
             assert not r_prep_ok.isError and r_prep_ok.structuredContent is not None
-            assert r_prep_ok.structuredContent["paused"] is True
+            assert r_prep_ok.structuredContent["paused"] is False
+            assert r_prep_ok.structuredContent["submission_status"] == "submitted"
             assert len(published) == 1
             assert published[-1]["print"]["command"] == "pause"
 
@@ -433,7 +420,8 @@ async def test_p0_seam_app_pause_print_via_verify_app_pause_print_ui_token_and_t
             assert r_allow.status_code == 200
             body_allow = r_allow.json()
             assert body_allow["ok"] is True
-            assert body_allow["structuredContent"]["paused"] is True
+            assert body_allow["structuredContent"]["paused"] is False
+            assert body_allow["structuredContent"]["submission_status"] == "submitted"
             assert len(verifier.calls) == calls_before + 1
             ctx: LocalAuthContext = verifier.calls[-1]
             assert ctx.action == "app_pause_print"
@@ -457,9 +445,10 @@ async def test_p0_seam_app_pause_print_via_verify_app_pause_print_ui_token_and_t
     # Ledger recorded user actor events
     ledger = read_ledger(proj_dir)
     assert any(
-        e.event_type == "print_paused" and e.actor == "user" and e.status == "ok"
+        e.event_type == "print_submission" and e.actor == "user" and e.status == "warn"
         for e in ledger
     )
+    assert not any(e.event_type == "print_paused" and e.status == "ok" for e in ledger)
     assert any(
         e.event_type == "print_paused" and e.actor == "user" and e.status == "blocked"
         for e in ledger

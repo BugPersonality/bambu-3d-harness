@@ -4,7 +4,8 @@ Synchronizes canonical agent assets across Antigravity (``plugin/``), Claude Cod
 (``.claude/`` + ``CLAUDE.md``), and Codex (``.codex/config.toml``):
 - ``AGENTS.md`` -> ``plugin/rules/AGENTS.md`` and ``CLAUDE.md`` (``@AGENTS.md``)
 - ``.agents/skills/**`` -> ``.claude/skills/**`` and ``plugin/skills/**``
-- ``.agents/roles/*.toml`` -> ``plugin/agents/*.md`` and ``.claude/agents/*.md``
+- ``.agents/roles/*.toml`` -> ``plugin/agents/*.md``, ``.claude/agents/*.md``
+  and ``.codex/generated-agents/*.toml``
 - ``.mcp.json`` -> ``plugin/mcp_config.json`` and ``.codex/config.toml``
 """
 
@@ -22,6 +23,8 @@ from harness.config import resolve_repo_root
 
 PLUGIN_MCP_SERVER_KEY: Final[str] = "harness"
 ROOT_MCP_SERVER_KEY: Final[str] = "3d-harness"
+MCP_TOOL_PREFIX: Final[str] = f"mcp__{ROOT_MCP_SERVER_KEY}__"
+CODEX_ROLE_DIR: Final[str] = ".codex/generated-agents"
 IGNORED_MIRROR_NAMES: Final[frozenset[str]] = frozenset({".DS_Store", "__pycache__"})
 KEBAB_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _TOML_BARE_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -55,6 +58,17 @@ class CanonicalRole:
     claude_tools: tuple[str, ...]
     claude_disallowed_tools: tuple[str, ...]
     instructions: str
+    codex_model: str | None = None
+    codex_reasoning_effort: str | None = None
+
+    @property
+    def mcp_tools(self) -> tuple[str, ...]:
+        """Share the canonical Harness allowlist between client adapters."""
+        return tuple(
+            name.removeprefix(MCP_TOOL_PREFIX)
+            for name in self.claude_tools
+            if name.startswith(MCP_TOOL_PREFIX)
+        )
 
 
 @dataclass
@@ -107,6 +121,8 @@ def load_canonical_roles(repo_root: Path) -> tuple[list[CanonicalRole], list[str
         claude_tools = raw.get("claude_tools")
         claude_disallowed = raw.get("claude_disallowed_tools", [])
         instructions = raw.get("instructions")
+        model = raw.get("codex_model")
+        effort = raw.get("codex_reasoning_effort")
 
         if not isinstance(name, str) or name != toml_path.stem:
             errors.append(f"{rel}: 'name' ({name!r}) must match filename stem {toml_path.stem!r}")
@@ -147,6 +163,16 @@ def load_canonical_roles(repo_root: Path) -> tuple[list[CanonicalRole], list[str
         if not isinstance(instructions, str) or not instructions.strip():
             errors.append(f"{rel}: missing non-empty 'instructions'")
             continue
+        if (model is not None or effort is not None) and (
+            not isinstance(model, str)
+            or not model.strip()
+            or effort not in ("medium", "high", "xhigh")
+        ):
+            errors.append(
+                f"{rel}: specify codex_model and codex_reasoning_effort together "
+                "(medium, high or xhigh)"
+            )
+            continue
 
         roles.append(
             CanonicalRole(
@@ -159,6 +185,8 @@ def load_canonical_roles(repo_root: Path) -> tuple[list[CanonicalRole], list[str
                 claude_tools=tuple(t.strip() for t in claude_tools),
                 claude_disallowed_tools=tuple(t.strip() for t in claude_disallowed),
                 instructions=instructions.strip(),
+                codex_model=model.strip() if model is not None else None,
+                codex_reasoning_effort=effort,
             )
         )
 
@@ -266,44 +294,72 @@ def render_plugin_mcp_config(server_spec: dict[str, Any]) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
 
 
+def _codex_mcp_lines(server_spec: dict[str, Any], role: CanonicalRole | None = None) -> list[str]:
+    server_table = f"mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}"
+    args = list(server_spec["args"])
+    if role is not None:
+        args.extend(["--role", "critic" if role.name == "critic-reviewer" else "builder"])
+    lines = [
+        f"[{server_table}]",
+        f"command = {_toml_quote(server_spec['command'])}",
+        f"args = [{', '.join(_toml_quote(arg) for arg in args)}]",
+    ]
+    if role is not None:
+        lines.append(f"enabled_tools = [{', '.join(_toml_quote(t) for t in role.mcp_tools)}]")
+    if server_spec["env"]:
+        lines.extend(["", f"[{server_table}.env]"])
+        for env_key, env_val in sorted(server_spec["env"].items()):
+            lines.append(f"{_toml_key(env_key)} = {_toml_quote(env_val)}")
+    return lines
+
+
 def render_codex_config_toml(
     server_spec: dict[str, Any],
     roles: Sequence[CanonicalRole],
 ) -> str:
-    """Deterministically render ``.codex/config.toml`` synced with ``.mcp.json`` and roles."""
-    args_literal = ", ".join(_toml_quote(a) for a in server_spec["args"])
+    """Render project configuration with role files relative to ``.codex``."""
     lines = [
-        "# Generated deterministically by scripts/sync_adapters.py — do not hand-edit.",
-        "# Synchronized with .mcp.json, .agents/roles/*.toml, and plugin/mcp_config.json.",
+        "# Generated by scripts/sync_adapters.py. Edit .mcp.json or .agents/roles/.",
         "features.multi_agent_v2 = true",
         "",
         "[agents]",
-        "enabled = true",
-        "max_concurrent_threads_per_session = 8",
+        "max_threads = 8",
         "",
     ]
     for role in roles:
+        config_path = (Path(CODEX_ROLE_DIR) / f"{role.name}.toml").relative_to(".codex")
         lines.extend(
             [
-                f"[agents.roles.{_toml_quote(role.name)}]",
+                f"[agents.{_toml_quote(role.name)}]",
                 f"description = {_toml_quote(role.description)}",
-                f'config_file = {_toml_quote(f".agents/roles/{role.name}.toml")}',
+                f"config_file = {_toml_quote(config_path.as_posix())}",
                 "",
             ]
         )
-
-    lines.extend(
-        [
-            f"[mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}]",
-            f'command = {_toml_quote(server_spec["command"])}',
-            f"args = [{args_literal}]",
-        ]
-    )
-    if server_spec["env"]:
-        lines.extend(["", f"[mcp_servers.{_toml_quote(ROOT_MCP_SERVER_KEY)}.env]"])
-        for env_key, env_val in sorted(server_spec["env"].items()):
-            lines.append(f"{_toml_key(env_key)} = {_toml_quote(env_val)}")
+    lines.extend(_codex_mcp_lines(server_spec))
     lines.append("")
+    return "\n".join(lines)
+
+
+def _render_codex_agent(server_spec: dict[str, Any], role: CanonicalRole) -> str:
+    sandbox = "read-only" if role.access == "read-only" else "workspace-write"
+    lines = [
+        "# Generated by scripts/sync_adapters.py. Edit .agents/roles/.",
+        f"name = {_toml_quote(role.name)}",
+        f"description = {_toml_quote(role.description)}",
+        f"sandbox_mode = {_toml_quote(sandbox)}",
+    ]
+    if role.codex_model and role.codex_reasoning_effort:
+        lines += [
+            f"model = {_toml_quote(role.codex_model)}",
+            f"model_reasoning_effort = {_toml_quote(role.codex_reasoning_effort)}",
+        ]
+    lines += [
+        f"developer_instructions = {_toml_quote(role.instructions)}",
+        "",
+        *_codex_mcp_lines(server_spec, role),
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -362,8 +418,13 @@ def compute_expected_adapter_files(
     if mcp_spec is not None:
         expected["plugin/mcp_config.json"] = render_plugin_mcp_config(mcp_spec).encode("utf-8")
         expected[".codex/config.toml"] = render_codex_config_toml(mcp_spec, roles).encode("utf-8")
+        for role in roles:
+            expected[f"{CODEX_ROLE_DIR}/{role.name}.toml"] = _render_codex_agent(
+                mcp_spec, role
+            ).encode("utf-8")
 
     managed_dirs: tuple[str, ...] = (
+        CODEX_ROLE_DIR,
         ".claude/skills",
         ".claude/agents",
         "plugin/skills",

@@ -50,6 +50,7 @@ function StudioShell() {
           {viewMode === "diff" && <DiffViewport />}
           {viewMode === "gcode" && (
             <GcodeScrubber
+              key={payload?.qa_slice?.plate_sha256}
               gcodeBuffer={gcodeBuffer}
               loading={gcodeLoading}
               error={gcodeError}
@@ -79,7 +80,7 @@ function StudioShell() {
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
               <div className="rounded-xl bg-slate-950/85 border border-slate-800 px-5 py-4 text-center max-w-sm backdrop-blur">
                 <div className="text-sm font-semibold text-slate-200 mb-1">
-                  3D Harness Studio Ready
+                  No preview loaded
                 </div>
                 <p className="text-xs text-slate-400">
                   Select a project iteration with <code>preview.glb</code>,{" "}

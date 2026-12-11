@@ -190,7 +190,6 @@ export function shouldAutoSelectMonitorTab(
   payload: StudioStatePayload | null | undefined
 ): boolean {
   if (!payload) return false;
-  if (payload.state?.phase === "print") return true;
   if (payload.print_monitor?.active === true) return true;
   if (isPrinterStateActive(payload.telemetry?.state)) return true;
   return false;
@@ -207,7 +206,6 @@ export function computeMonitorSessionKey(
   const projectKey = payload?.active_project_id ?? "none";
   const printKey =
     payload?.print_monitor?.print_id ??
-    payload?.staged_print?.ticket_id ??
     payload?.telemetry?.active_job_name ??
     "active";
   return `${projectKey}::${printKey}`;
@@ -217,7 +215,7 @@ export function resolveEffectiveHealth(
   monitor: PrintMonitorStatus | null | undefined,
   telemetry: PrinterTelemetrySnapshot | null | undefined
 ): WatchdogHealth {
-  if (monitor && (monitor.active || monitor.health !== "idle")) {
+  if (monitor && (monitor.active || (monitor.health !== "idle" && !isPrinterStateActive(telemetry?.state)))) {
     return monitor.health;
   }
   if (!telemetry || !telemetry.online || telemetry.state === "OFFLINE") {
@@ -846,15 +844,11 @@ export function evaluatePrintControlGuards(params: {
       HOTEND_CLUMPING_HMS_CODES.has(h.code.toUpperCase())
   );
 
-  const canPause =
-    monitor?.can_pause ??
-    Boolean(telemetry?.online && telemetry.state === "RUNNING");
-  const canResumeRaw =
-    monitor?.can_resume ??
-    Boolean(telemetry?.online && telemetry.state === "PAUSE");
-  const canStop =
-    monitor?.can_stop ??
-    Boolean(telemetry?.online && isPrinterStateActive(telemetry?.state));
+  // Emergency pause targets the machine. All other actions require a bound monitor.
+  const canPause = Boolean(telemetry?.online && (telemetry.state === "RUNNING" || telemetry.state === "PREPARE"));
+  const bound = Boolean(monitor?.active && monitor.print_id && telemetry?.online && telemetry.active_job_name);
+  const canResumeRaw = bound && monitor?.can_resume === true && telemetry?.state === "PAUSE";
+  const canStop = bound && monitor?.can_stop === true && isPrinterStateActive(telemetry?.state);
 
   let resumeBlockedReason: string | null = null;
   if (canResumeRaw) {
@@ -897,9 +891,12 @@ export function evaluateAirQualityCardState(
         ? "PLA Basic"
         : "Other Filament";
 
-  const bedTempC = airTimers?.bed_temp_c ?? telemetry?.bed_temp_c ?? 0;
+  const bedTempC = telemetry?.online ? telemetry.bed_temp_c : 0;
   const bedSafeToRemove =
-    airTimers?.bed_safe_to_remove ?? (!isPetgCf || bedTempC < PETG_CF_SAFE_BED_TEMP_C);
+    airTimers?.bed_safe_to_remove === true &&
+    telemetry?.state === "FINISH" &&
+    bedTempC > 0 && bedTempC < PETG_CF_SAFE_BED_TEMP_C &&
+    airTimers.bed_temp_c > 0 && airTimers.bed_temp_c < PETG_CF_SAFE_BED_TEMP_C;
   const petgCooldownActive = Boolean(
     airTimers?.petg_cf_cooldown_active || (isPetgCf && !bedSafeToRemove)
   );
@@ -920,8 +917,10 @@ export function evaluateAirQualityCardState(
   );
 
   const bedCooldownText = bedSafeToRemove
-    ? `Bed ${Math.round(bedTempC)} °C (< ${PETG_CF_SAFE_BED_TEMP_C} °C) — safe to flex Textured PEI plate.`
-    : `Wait: Bed ${Math.round(bedTempC)} °C → < ${PETG_CF_SAFE_BED_TEMP_C} °C before flexing Textured PEI plate.`;
+    ? `Bed ${bedTempC} °C (< ${PETG_CF_SAFE_BED_TEMP_C} °C) — safe to flex Textured PEI plate.`
+    : bedTempC >= PETG_CF_SAFE_BED_TEMP_C
+      ? `Wait: Bed ${bedTempC} °C → < ${PETG_CF_SAFE_BED_TEMP_C} °C before flexing Textured PEI plate.`
+      : "Wait for confirmed print completion and a bed reading below 35 °C before flexing the plate.";
 
   const defaultAdvisory = isPetgCf
     ? "Crack window for micro-ventilation, run HEPA H13 + granular carbon purifier on High during print + 20 min after. NEVER dry-sand PETG-CF indoors."

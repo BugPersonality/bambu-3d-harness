@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 from harness.config import IterationFiles, PrintFiles, ProjectFiles
 from harness.contracts import (
     PlateObjectInfo,
+    PrinterConnectionMode,
     PrinterRunState,
     StagedPrintTicket,
     WatchdogHealth,
@@ -23,7 +24,9 @@ from harness.mcp_server import (
     MODEL_VISIBLE_TOOL_NAMES,
     create_mcp_server,
 )
+from harness.printer.base import submitted_job_name
 from harness.printer.mock_adapter import MockP2SAdapter
+from harness.printer.submission import print_selection
 from harness.printer.telemetry import decode_hms_code
 from harness.project import read_ledger, sha256_file
 from harness.validators.slicer_qa import parse_sliced_3mf
@@ -31,6 +34,7 @@ from tests.factories import (
     full_checklist_ack_dict,
     log_valid_pass_review,
     mcp_session,
+    mock_cli_report,
     setup_staged_print_project,
 )
 
@@ -44,7 +48,7 @@ def _write_distinct_png(path: Path, color: tuple[int, int, int], label: str) -> 
     return path
 
 
-def _inject_multi_object_plate(iter_dir: Path, proj_dir: Path) -> None:
+def _inject_multi_object_plate(iter_dir: Path, proj_dir: Path, *, pre_skip: bool = False) -> None:
     """Replace v001 plate.gcode.3mf & qa-slice.json with a 3-object skip-capable plate."""
     plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
     slice_xml = (
@@ -55,7 +59,7 @@ def _inject_multi_object_plate(iter_dir: Path, proj_dir: Path) -> None:
         '<metadata key="weight" value="30.0"/>'
         '<metadata key="label_object_enabled" value="true"/>'
         '<filament id="1" type="PLA" color="#F4D03F" used_m="10.0" used_g="29.0" flush_g="1.0"/>'
-        '<object identify_id="1610" name="Clock Housing" skipped="false"/>'
+        f'<object identify_id="1610" name="Clock Housing" skipped="{str(pre_skip).lower()}"/>'
         '<object identify_id="1611" name="Bracket Lid" skipped="false"/>'
         '<object identify_id="1612" name="Cable Clip" skipped="false"/>'
         "</plate></config>"
@@ -75,7 +79,7 @@ def _inject_multi_object_plate(iter_dir: Path, proj_dir: Path) -> None:
 
     model_sha = sha256_file(iter_dir / IterationFiles.MODEL_3MF)
     rep = parse_sliced_3mf(plate_path, model_sha256=model_sha)
-    rep = rep.model_copy(update={"plate_path": str(plate_path.relative_to(proj_dir))})
+    rep = mock_cli_report(rep, plate_path, proj_dir)
     (iter_dir / IterationFiles.QA_SLICE).write_text(
         rep.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
@@ -230,6 +234,85 @@ async def test_p5_mcp_tool_visibility_and_fail_closed_pause_print(
             assert adapter.get_telemetry().state is PrinterRunState.PAUSE
 
 
+async def test_job_controls_require_live_identity_and_wait_for_lan_confirmation(
+    tmp_path: Path, dummy_studio_html: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid, project, iteration = setup_staged_print_project(tmp_path)
+    _inject_multi_object_plate(iteration, project)
+    log_valid_pass_review(project, iteration)
+    adapter = MockP2SAdapter()
+    sent: list[str] = []
+    with create_mcp_server(
+        repo_root=tmp_path, adapter=adapter, studio_html_path=dummy_studio_html
+    ) as server:
+        async with mcp_session(server) as session:
+            stage = await session.call_tool(
+                "stage_print_job", {"project_id": pid, "iteration": "v001"}
+            )
+            assert stage.structuredContent
+            ticket = StagedPrintTicket.model_validate(stage.structuredContent["ticket"])
+            path = project / "prints" / ticket.ticket_id / "staged.json"
+            args = {"project_id": pid, "print_id": ticket.ticket_id}
+            other = ticket.model_copy(update={"project_id": "2026-12-09-other-project"})
+            name = submitted_job_name(ticket)
+            foreign = submitted_job_name(other)
+            assert name != foreign and name.startswith("p001-") and foreign.startswith("p001-")
+            controls: list[tuple[str, dict[str, Any], str]] = [
+                ("resume_print", {"human_issue_resolved_confirmed": True}, "resumed"),
+                ("stop_print", {"confirm_cancel": True}, "stopped"),
+                ("skip_objects", {"human_skip_confirmed": True, "object_ids": [1610]}, "skipped"),
+            ]
+            for action, extra, flag in controls:
+
+                def send(*_args: Any, expected_job_name: str, cmd: str = action) -> bool:
+                    assert expected_job_name == name
+                    sent.append(cmd)
+                    return True
+
+                monkeypatch.setattr(adapter, action, send)
+                for live_name, status in (
+                    (foreign, "started"),
+                    (None, "started"),
+                    (name, "submitted"),
+                    (name, "staged"),
+                    (name, "simulated"),
+                    (name, "started"),
+                ):
+                    current = ticket.model_copy(update={"status": status})
+                    path.write_text(current.model_dump_json(), encoding="utf-8")
+                    adapter._telemetry = adapter.get_telemetry().model_copy(
+                        update={
+                            "mode": PrinterConnectionMode.PHASE1_LAN_DEV,
+                            "state": PrinterRunState.PAUSE,
+                            "active_job_name": live_name,
+                        }
+                    )
+                    before = len(sent)
+                    response = await session.call_tool(f"app_{action}", {**args, **extra})
+                    data = response.structuredContent
+                    assert data and data[flag] is False and "skipped_object_ids" not in data
+                    if live_name != name or status != "started":
+                        assert response.isError and data["error"] == "job_mismatch"
+                        assert len(sent) == before
+                    else:
+                        assert not response.isError and data["submission_status"] == "submitted"
+                        assert sent[before:] == [action]
+                        assert StagedPrintTicket.model_validate_json(path.read_bytes()) == current
+            assert sent == ["resume_print", "stop_print", "skip_objects"]
+            assert not {"print_stopped", "objects_skipped", "print_resumed"}.intersection(
+                e.event_type for e in read_ledger(project)
+            )
+
+            adapter._telemetry = adapter.get_telemetry().model_copy(
+                update={"state": PrinterRunState.RUNNING, "active_job_name": None}
+            )
+            monkeypatch.setattr(adapter, "pause_print", lambda: True)
+            pause = await session.call_tool("app_pause_print", {"project_id": pid, "reason": "hot"})
+            assert not pause.isError and pause.structuredContent
+            assert pause.structuredContent["submission_status"] == "submitted"
+            assert pause.structuredContent["paused"] is False
+
+
 async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
     tmp_path: Path,
     dummy_studio_html: Path,
@@ -258,10 +341,11 @@ async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
             assert ticket_dict["label_object_enabled"] is True
             assert len(ticket_dict["plate_objects"]) == 3
 
-            # Start physical print -> auto-starts PrintWatchdog!
+            # A simulated submission still exercises the watchdog.
             start_res = await session.call_tool(
                 "app_start_print",
                 {
+                    **print_selection(StagedPrintTicket.model_validate(ticket_dict)),
                     "project_id": pid,
                     "print_id": print_id,
                     "checklist_ack": full_checklist_ack_dict(),
@@ -453,19 +537,19 @@ async def test_p5_watchdog_autostart_studio_state_and_human_only_controls(
             assert stop_ok.structuredContent["stopped"] is True
             assert adapter.get_telemetry().state is PrinterRunState.FAILED
 
-            # Verify staged.json marked cancelled, telemetry.json finalized, and ledger events
+            # Stopping a simulation must never suggest that a physical print was cancelled.
             staged_after = StagedPrintTicket.model_validate_json(
-                (
-                    proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON
-                ).read_text(encoding="utf-8")
+                (proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON).read_text(
+                    encoding="utf-8"
+                )
             )
-            assert staged_after.status == "cancelled"
+            assert staged_after.status == "simulated"
             assert (
                 proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.TELEMETRY_JSON
             ).is_file()
             ledger_types = {e.event_type for e in read_ledger(proj_dir)}
             assert {
-                "print_started",
+                "print_submission",
                 "objects_skipped",
                 "print_resumed",
                 "print_stopped",
@@ -616,9 +700,7 @@ async def test_pause_print_fail_closed_project_id_path_escape_and_thermal_stage_
             # 4. LOW #11: verify_resume_print blocks non-zero mc_print_error_code & fault stages
             adapter.set_stage(16)
             adapter.set_print_error(None, mc_print_error_code="0300_4015")
-            g_mc = verify_resume_print(
-                adapter.get_telemetry(), human_issue_resolved_confirmed=True
-            )
+            g_mc = verify_resume_print(adapter.get_telemetry(), human_issue_resolved_confirmed=True)
             assert g_mc.allowed is False
             assert any("motion-controller" in r for r in g_mc.reasons)
 
@@ -646,7 +728,7 @@ async def test_app_skip_objects_pre_skipped_union_back_to_back_and_project_misma
 ) -> None:
     """MEDIUM #6 & LOW #11: pre-skipped objects, stale telemetry union, & ticket mismatch."""
     pid, proj_dir, iter_dir = setup_staged_print_project(tmp_path)
-    _inject_multi_object_plate(iter_dir, proj_dir)
+    _inject_multi_object_plate(iter_dir, proj_dir, pre_skip=True)
     log_valid_pass_review(proj_dir, iter_dir)
 
     # Custom adapter simulating LAN where skip_objects does NOT immediately echo s_obj in telemetry
@@ -655,7 +737,8 @@ async def test_app_skip_objects_pre_skipped_union_back_to_back_and_project_misma
             super().__init__()
             self.sent_skip_payloads: list[list[int]] = []
 
-        def skip_objects(self, obj_ids: Any) -> bool:
+        def skip_objects(self, obj_ids: Any, *, expected_job_name: str | None = None) -> bool:
+            assert expected_job_name == self.get_telemetry().active_job_name
             self.sent_skip_payloads.append(sorted(set(obj_ids)))
             return True  # Deliberately leave self._telemetry.skipped_object_ids stale ([])!
 
@@ -673,21 +756,14 @@ async def test_app_skip_objects_pre_skipped_union_back_to_back_and_project_misma
             assert not stage_res.isError and stage_res.structuredContent is not None
             print_id = str(stage_res.structuredContent["ticket"]["ticket_id"])
 
-            # Mark object 1610 as pre-skipped inside staged.json (as from slice_info.config)
             staged_path = proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON
-            t_loaded = StagedPrintTicket.model_validate_json(
-                staged_path.read_text(encoding="utf-8")
-            )
-            pre_skipped_objs = [
-                o.model_copy(update={"skipped": True}) if o.identify_id == 1610 else o
-                for o in t_loaded.plate_objects
-            ]
-            t_updated = t_loaded.model_copy(update={"plate_objects": pre_skipped_objs})
-            staged_path.write_text(t_updated.model_dump_json(indent=2) + "\n", encoding="utf-8")
-
+            ticket = stage_res.structuredContent["ticket"]
+            t_updated = StagedPrintTicket.model_validate(ticket)
+            assert [o.identify_id for o in t_updated.plate_objects if o.skipped] == [1610]
             start_res = await session.call_tool(
                 "app_start_print",
                 {
+                    **print_selection(t_updated),
                     "project_id": pid,
                     "print_id": print_id,
                     "checklist_ack": full_checklist_ack_dict(),

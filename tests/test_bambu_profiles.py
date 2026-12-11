@@ -465,12 +465,26 @@ def test_overrides_validation_and_bed_type_mapping() -> None:
 
 
 def test_select_filament_profile_handles_material_aliases(tmp_path: Path) -> None:
-    """select_bambu_filament_profile resolves PLA, PETG-CF, and fallback safely."""
+    """A missing or unknown profile must not substitute a different polymer."""
     bbl = _make_minimal_p2s_bbl_tree(tmp_path / "BBL")
     assert select_bambu_filament_profile(bbl, "PLA Basic") == "Bambu PLA Basic @BBL P2S"
     assert select_bambu_filament_profile(bbl, "PETG-CF") == "Bambu PETG-CF @BBL P2S 0.4 nozzle"
-    # Missing TPU profile falls back cleanly to PLA profile name
-    assert select_bambu_filament_profile(bbl, "TPU") == "Bambu PLA Basic @BBL P2S"
+    for label in ("TPU", "PETG", "PLA-CF"):
+        with pytest.raises(FileNotFoundError, match=label):
+            select_bambu_filament_profile(bbl, label)
+    for label in ("", "unknown", "nylon", "custom_PLA_blend", "PLA+"):
+        with pytest.raises(ValueError, match="Unsupported"):
+            select_bambu_filament_profile(bbl, label)
+
+
+def test_p2s_profile_must_declare_requested_material(tmp_path: Path) -> None:
+    bbl = _make_minimal_p2s_bbl_tree(tmp_path / "BBL")
+    wrong = bbl / "filament" / "Bambu PETG-CF @BBL P2S 0.4 nozzle.json"
+    wrong.write_text(json.dumps({"name": wrong.stem, "filament_type": ["PLA"]}))
+    with pytest.raises(ValueError, match=r"PETG-CF.*PLA"):
+        prepare_bambu_p2s_profile_args(
+            bbl, tmp_path / "profiles", model_3mf=None, profile=None, print_sequence="by layer"
+        )
 
 
 @pytest.mark.live_bambu

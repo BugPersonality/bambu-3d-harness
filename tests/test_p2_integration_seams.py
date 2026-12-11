@@ -417,13 +417,19 @@ def test_multi_ams_slots_1_to_16_and_vt_tray_254_contracts_and_print_guard(
     assert ticket_vt.required_ams_slots == [254]
     tel_vt_ok = idle_telemetry(
         ams_trays=[],
-        vt_tray=AmsTrayInfo(ams_id=255, slot=254, tray_id=254, present=True, material_type="TPU"),
+        vt_tray=AmsTrayInfo(ams_id=255, slot=254, tray_id=254, present=True, material_type="PLA"),
     )
     assert (
         verify_print_execution(ticket_vt, plate_path, full_checklist_ack(), tel_vt_ok).allowed
         is True
     )
     tel_vt_empty = idle_telemetry(ams_trays=[], vt_tray=None)
+    for wrong in ("TPU", "unknown", "PETG-CF"):
+        mismatch = idle_telemetry(
+            ams_trays=[], vt_tray=AmsTrayInfo(slot=254, present=True, material_type=wrong)
+        )
+        gate = verify_print_execution(ticket_vt, plate_path, full_checklist_ack(), mismatch)
+        assert not gate.allowed and any("material" in r for r in gate.reasons)
     gate_vt_fail = verify_print_execution(ticket_vt, plate_path, full_checklist_ack(), tel_vt_empty)
     assert gate_vt_fail.allowed is False
     assert any("254" in r for r in gate_vt_fail.reasons)
@@ -527,7 +533,7 @@ def test_multi_ams_and_vt_tray_execution_safety_seams(
                     {"id": "0", "tray": [{"id": "0", "tray_type": "PLA"}]},
                 ]
             },
-            "vt_tray": {"id": "254", "tray_type": "TPU"},
+            "vt_tray": {"id": "254", "tray_type": "PLA"},
         }
     }
     lan.ingest_mqtt_message(mqtt_both_loaded)
@@ -545,6 +551,8 @@ def test_multi_ams_and_vt_tray_execution_safety_seams(
     assert len(published) == 1
     assert published[0]["print"]["use_ams"] is False
     assert published[0]["print"]["ams_mapping"] == [254]
+    last_name = published[-1]["print"]["subtask_name"]
+    lan.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "subtask_name": last_name}})
 
     # Explicit use_ams=True on vt_tray=254 fails closed BEFORE any upload or MQTT publish
     lan.ingest_mqtt_message(mqtt_both_loaded)
@@ -562,7 +570,7 @@ def test_multi_ams_and_vt_tray_execution_safety_seams(
     mock_adapter._telemetry = mock_adapter._telemetry.model_copy(
         update={
             "vt_tray": AmsTrayInfo(
-                ams_id=255, slot=254, tray_id=254, present=True, material_type="TPU"
+                ams_id=255, slot=254, tray_id=254, present=True, material_type="PLA"
             )
         }
     )
@@ -587,6 +595,8 @@ def test_multi_ams_and_vt_tray_execution_safety_seams(
         assert published[0]["print"]["use_ams"] is False
         assert published[0]["print"]["ams_mapping"] == [254]
         assert len(published[0]["print"]["ams_mapping"]) == 1
+        last_name = published[-1]["print"]["subtask_name"]
+        lan.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "subtask_name": last_name}})
 
     # 4. Multi-AMS [1, 6, 16] maps cleanly across AMS 0, 1, 3 -> length-16 positional array
     ticket_multi = stage_print_job(

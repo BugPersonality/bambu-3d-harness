@@ -521,10 +521,11 @@ def _parse_single_tray(
         tray_id = forced_tray_id
         slot = 254 if tray_id == 254 else tray_id + 1
     else:
-        parsed_id = _as_opt_int(raw.get("id"))
-        if parsed_id is None or not (0 <= parsed_id <= 3):
+        # Never turn a malformed identifier (e.g. 2.5) into an apparently empty slot 2.
+        raw_id = str(raw.get("id")).strip()
+        if raw_id not in {"0", "1", "2", "3"}:
             return None
-        tray_id = parsed_id
+        tray_id = int(raw_id)
         slot = tray_id + 1
 
     material_type = str(raw.get("tray_type") or "").strip()
@@ -537,23 +538,15 @@ def _parse_single_tray(
     remain_raw = _as_opt_int(raw.get("remain"))
     remain_pct = remain_raw if (remain_raw is not None and 0 <= remain_raw <= 100) else None
 
-    # Explicit boolean present field if provided; otherwise infer conservatively.
-    # Note: a loaded non-RFID spool may report remain >= 0 or tray_info_idx / color
-    # without tray_type -> present=True & is_unknown_material()=True (fail-closed!).
-    if isinstance(raw.get("present"), bool):
-        present = bool(raw["present"])
-    else:
-        tray_info_idx = str(raw.get("tray_info_idx") or "").strip()
-        has_presence_signal = bool(
-            material_type
-            or sub_brands
-            or color_hex
-            or tag_uid
-            or tray_uuid
-            or tray_info_idx
-            or (remain_pct is not None and remain_pct > 0)
-        )
-        present = has_presence_signal
+    # Reject contradictory input. An unreadable slot cannot count as confirmed empty.
+    presence = bool(
+        material_type or sub_brands or color_hex or tag_uid or tray_uuid
+        or str(raw.get("tray_info_idx") or "").strip()
+        or (remain_pct is not None and remain_pct > 0)
+    )
+    present = raw.get("present", presence)
+    if not isinstance(present, bool) or (presence and not present):
+        return None
 
     nozzle_min_raw = _as_opt_int(raw.get("nozzle_temp_min"))
     nozzle_min = (
@@ -706,11 +699,15 @@ def parse_p2s_telemetry_payload(
         ams_units = ams_root.get("ams")
         if isinstance(ams_units, list) and ams_units:
             parsed_units: list[tuple[int, Mapping[str, Any]]] = []
-            for idx, unit in enumerate(ams_units):
+            for unit in ams_units:
                 if not isinstance(unit, Mapping):
                     continue
-                raw_id = _as_opt_int(unit.get("id"))
-                unit_id = raw_id if (raw_id is not None and raw_id >= 0) else idx
+                # Power is shared. Even a secondary unit with a bad ID can be drying.
+                ams_dry_time_min = max(ams_dry_time_min, _as_int(unit.get("dry_time")))
+                raw_id = str(unit.get("id")).strip()
+                if not re.fullmatch(r"[0-9]{1,3}", raw_id):
+                    continue
+                unit_id = int(raw_id)
                 parsed_units.append((unit_id, unit))
 
             if parsed_units:
@@ -725,7 +722,6 @@ def parse_p2s_telemetry_payload(
                 if hum_lvl is not None and 0 <= hum_lvl <= 5:
                     ams_humidity_level = hum_lvl
                 ams_temp_c = _as_opt_float(primary_unit.get("temp"))
-                ams_dry_time_min = max(0, _as_int(primary_unit.get("dry_time"), default=0))
 
                 for unit_id, unit in sorted(parsed_units, key=lambda pair: pair[0]):
                     ams_trays.extend(_parse_ams_trays(unit, unit_id))

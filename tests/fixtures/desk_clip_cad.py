@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+
 import build123d as bd
 
 from harness.cad_lib.joints import apply_bottom_chamfer
@@ -15,17 +17,30 @@ COMB_HEIGHT_MM = 11.5
 ANCHOR_HOLE_DIA_MM = 4.0
 
 
-def build_part(material: str = "pla_basic") -> bd.Part:
-    """Build a support-free side-lying 25 mm desk-edge C-clamp cable organizer clip.
+def build_part(
+    material: str = "pla_basic", *, parameters: dict[str, float] | None = None
+) -> bd.Part:
+    """Build a side-lying desk-edge C-clamp cable organizer clip.
 
     Laid flat on its side in XY (extruded along Z) so all walls are 0-degree vertical
     and continuous XY filament loops carry C-clamp clamping flexure without Z-layer shear.
     """
+    params = parameters or {}
+    desk_thickness = params.get("desk_thickness_mm", DESK_THICKNESS_MM)
+    clip_width = params.get("clip_width_mm", CLIP_WIDTH_MM)
+    cable_slot_dia = params.get("cable_slot_dia_mm", CABLE_SLOT_DIA_MM)
+    comb_height = params.get("comb_height_mm", COMB_HEIGHT_MM)
+    if not all(
+        isfinite(value) and value > 0
+        for value in (desk_thickness, clip_width, cable_slot_dia, comb_height)
+    ):
+        raise ValueError("Clip dimensions must be finite and positive")
+
     snug = get_clearance(material, FitClass.SNUG)
     sliding = get_clearance(material, FitClass.SLIDING)
     min_wall = get_min_wall_mm(material)
 
-    jaw_gap = DESK_THICKNESS_MM + 2.0 * snug
+    jaw_gap = desk_thickness + 2.0 * snug
     wall = max(5.0, min_wall * 4.0)
     spine = max(8.4, min_wall * 7.0)
     jaw_depth = 30.0
@@ -33,11 +48,11 @@ def build_part(material: str = "pla_basic") -> bd.Part:
     half_gap = jaw_gap / 2.0
     y_bot = -(half_gap + wall)
     y_jaw_top = half_gap + wall
-    y_top = y_jaw_top + COMB_HEIGHT_MM
+    y_top = y_jaw_top + comb_height
 
-    slot_r = (CABLE_SLOT_DIA_MM + 2.0 * sliding) / 2.0
-    throat_w = CABLE_SLOT_DIA_MM * 0.78
-    slot_y = y_jaw_top + COMB_HEIGHT_MM - slot_r - 2.2
+    slot_r = (cable_slot_dia + 2.0 * sliding) / 2.0
+    throat_w = cable_slot_dia * 0.78
+    slot_y = y_top - slot_r - 2.2
     slot_xs = (10.5, 25.5)
 
     with bd.BuildPart() as bp:
@@ -45,7 +60,7 @@ def build_part(material: str = "pla_basic") -> bd.Part:
             # Main outer envelope (C-clamp body + top cable comb)
             with bd.Locations((total_x / 2.0, (y_bot + y_top) / 2.0)):
                 bd.Rectangle(total_x, y_top - y_bot)
-            # 25 mm desk-edge opening on -X side
+            # Desk-edge opening on -X side
             with bd.Locations((jaw_depth / 2.0 - 2.0, 0.0)):
                 bd.Rectangle(jaw_depth + 4.0, jaw_gap, mode=bd.Mode.SUBTRACT)
             # Two snap-in circular cable pockets with upper retention throats
@@ -57,7 +72,7 @@ def build_part(material: str = "pla_basic") -> bd.Part:
             # Nominal 4.0 mm zip-tie / strain-relief anchor hole through spine
             with bd.Locations((jaw_depth + spine / 2.0, 0.0)):
                 bd.Circle(radius=ANCHOR_HOLE_DIA_MM / 2.0, mode=bd.Mode.SUBTRACT)
-        bd.extrude(amount=CLIP_WIDTH_MM)
+        bd.extrude(amount=clip_width)
 
         # Apply 3D fillets LAST after all boolean subtractions and extrusion
         vert_edges = bp.edges().filter_by(bd.Axis.Z)
@@ -70,8 +85,7 @@ def build_part(material: str = "pla_basic") -> bd.Part:
         )
         throat_vert = vert_edges.filter_by(
             lambda e: (
-                5.0 < float(e.center().X) < (total_x - 5.0)
-                and float(e.center().Y) > slot_y + 0.5
+                5.0 < float(e.center().X) < (total_x - 5.0) and float(e.center().Y) > slot_y + 0.5
             )
         )
         if outer_and_inner:

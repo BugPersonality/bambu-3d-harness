@@ -134,7 +134,7 @@ export function viewportReducer(state: ViewportState, action: ViewportAction): V
     case "SET_VIEW_MODE":
       return { ...state, viewMode: action.mode };
     case "SET_VIEW_ASSET":
-      return { ...state, activeViewAssetId: action.assetId };
+      return { ...state, activeViewAssetId: action.assetId, draftPin: null, viewMode: "inspect" };
     case "TOGGLE_PLATE":
       return { ...state, showPlate: !state.showPlate };
     case "SET_SCALE_PROP":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -33,7 +34,8 @@ from harness.project import (
     set_project_phase,
     sha256_file,
 )
-from harness.render.render_pack import RENDER_SHEET_NAMES
+from harness.render.render_pack import RENDER_MANIFEST_FILENAME, RENDER_SHEET_NAMES
+from harness.selection import view_revision
 from tests.factories import populate_valid_iteration, write_real_png
 
 _VALID_BLIND_READ = (
@@ -49,11 +51,13 @@ def _populate_all_canonical_renders(v_dir: Path) -> dict[str, str]:
 
 def _make_valid_pass_record(
     art: dict[str, Any],
+    iteration_dir: Path,
     *,
     render_shas: dict[str, str] | None = None,
 ) -> CriticReviewRecord:
     return CriticReviewRecord(
-        iteration="v001",
+        iteration=iteration_dir.name,
+        view_revision=view_revision(iteration_dir, "default"),
         verdict=ReviewVerdict.PASS,
         summary="All checks verified.",
         blind_read_description=_VALID_BLIND_READ,
@@ -90,7 +94,7 @@ def review_iteration(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], Critic
     all_renders = _populate_all_canonical_renders(v1)
     art["all_renders"] = all_renders
     art["render_sha"] = all_renders[IterationFiles.SHEET1_ISO]
-    return proj_dir, v1, art, _make_valid_pass_record(art, render_shas=all_renders)
+    return proj_dir, v1, art, _make_valid_pass_record(art, v1, render_shas=all_renders)
 
 
 def test_review_guard_rejects_missing_or_failed_geometry_and_tampered_model(
@@ -126,10 +130,72 @@ def test_review_guard_rejects_missing_or_failed_geometry_and_tampered_model(
     # Restore valid artifacts & test Case C: Tampered model file (SHA-256 mismatch) -> REJECT
     art = populate_valid_iteration(proj_dir, v1, include_slice=True)
     all_renders = _populate_all_canonical_renders(v1)
-    fresh_pass = _make_valid_pass_record(art, render_shas=all_renders)
+    fresh_pass = _make_valid_pass_record(art, v1, render_shas=all_renders)
     art["model_path"].write_bytes(b"PK\x03\x04TAMPERED-1-BYTE")
     with pytest.raises(ReviewGuardError, match=r"tampered|mismatch"):
         log_review(proj_dir, fresh_pass, slicer_available=True)
+
+
+def test_review_does_not_accept_missing_plate_proof_or_substitute_render_directory(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+) -> None:
+    project, folder, _, review = review_iteration
+    omitted = review.model_copy(
+        update={"evidence": review.evidence.model_copy(update={"plate_sha256": None})}
+    )
+    with pytest.raises(ReviewGuardError, match="plate_sha256"):
+        log_review(project, omitted, slicer_available=True)
+    renders = folder / IterationFiles.RENDERS_DIR
+    copied = renders.rename(project / "other-renders")
+    renders.symlink_to(copied, target_is_directory=True)
+    with pytest.raises(ReviewGuardError, match="PNG missing"):
+        log_review(project, review, slicer_available=True)
+
+
+def test_legacy_pass_is_readable_but_cannot_be_submitted(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+) -> None:
+    project, folder, _, review = review_iteration
+    legacy_review = CriticReviewRecord.model_validate_json(
+        review.model_dump_json(exclude={"view_revision"})
+    )
+    assert legacy_review.view_revision is None
+    with pytest.raises(ReviewGuardError, match="PASS requires view_revision"):
+        log_review(project, legacy_review, slicer_available=True)
+    assert not (folder / IterationFiles.REVIEW_JSON).exists()
+
+
+@pytest.mark.parametrize("verdict", list(ReviewVerdict))
+def test_stale_review_cannot_bind_to_a_replacement_preview(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+    verdict: ReviewVerdict,
+) -> None:
+    project, folder, _, review = review_iteration
+    review = review.model_copy(update={"verdict": verdict})
+    saved = log_review(project, review, slicer_available=True)
+    assert saved == review
+    (folder / IterationFiles.PREVIEW_GLB).write_bytes(b"replacement preview")
+    with pytest.raises(ReviewGuardError, match="outdated view revision"):
+        log_review(project, review, slicer_available=True)
+
+
+def test_pass_rejects_stale_render_manifest_even_with_current_png_hashes(
+    review_iteration: tuple[Path, Path, dict[str, Any], CriticReviewRecord],
+) -> None:
+    project, folder, _, review = review_iteration
+    manifest_path = folder / IterationFiles.RENDERS_DIR / RENDER_MANIFEST_FILENAME
+    sheets = {f"renders/{name}": sha for name, sha in review.evidence.render_sha256.items()}
+    manifest = {"iteration": review.iteration, "model_sha256": "0" * 64, "sheets": sheets}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ReviewGuardError, match=r"render_manifest\.json model SHA-256 mismatch"):
+        log_review(project, review, slicer_available=True)
+
+    assert review.evidence.model_sha256 is not None
+    manifest["model_sha256"] = review.evidence.model_sha256
+    sheets[f"renders/{IterationFiles.SHEET1_ISO}"] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ReviewGuardError, match=r"render_manifest\.json SHA-256 mismatch"):
+        log_review(project, review, slicer_available=True)
 
 
 @pytest.mark.parametrize(
@@ -382,7 +448,7 @@ def test_review_guard_enforces_4_canonical_sheets_blind_read_len_and_t2_vqa_dept
             status="PASS",
         ),
     ]
-    base_pass = _make_valid_pass_record(art, render_shas=all_renders).model_copy(
+    base_pass = _make_valid_pass_record(art, v1, render_shas=all_renders).model_copy(
         update={"vqa_checks": three_vqa}
     )
 

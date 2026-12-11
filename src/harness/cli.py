@@ -11,6 +11,8 @@ standalone Touch-ID 3D Studio, and live watchdog monitor commands:
 - ``harness library search|show|list`` (bilingual EN+RU FTS5 CAD component catalog)
 - ``harness calibrate pa|flow1|flow2|record`` (stage-only P2S PA & Flow calibration CLI)
 - ``harness adapters sync [--check]`` (canonical ``.agents/`` mirror sync & parity check)
+- ``harness production`` (local material costs, stock and per-attempt reconciliation)
+- ``harness breaker status|approve`` (operator decisions for interrupted repairs)
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.adapter_sync import sync_adapters
+from harness.breaker_cli import handle_breaker_cli, register_breaker_cli
 from harness.cli_calibrate import handle_calibrate_command, register_calibrate_subparsers
 from harness.cli_library import handle_library_command, register_library_subparsers
 from harness.cli_printer import (
@@ -32,6 +35,7 @@ from harness.cli_printer import (
     handle_studio_command,
     register_printer_and_studio_subparsers,
 )
+from harness.cli_production import handle_production, register_production
 from harness.config import PRINT_ID_RE, PrintFiles, ProjectFiles
 from harness.contracts import CeremonyTier, MaterialId, StagedPrintTicket, TrackType
 from harness.guards.lock_guard import check_path_lock
@@ -237,6 +241,8 @@ def _build_parser() -> argparse.ArgumentParser:
     # harness calibrate pa|flow1|flow2|record (strictly stage-only)
     # ------------------------------------------------------------------
     register_calibrate_subparsers(sub)
+    register_production(sub)
+    register_breaker_cli(sub.add_parser("breaker", help="Review and approve a stopped repair."))
 
     # ------------------------------------------------------------------
     # harness adapters sync [--check]
@@ -288,6 +294,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return handle_library_command(args, repo_root)
         if args.command == "calibrate":
             return handle_calibrate_command(args, repo_root)
+        if args.command == "production":
+            return handle_production(args, repo_root)
+        if args.command == "breaker":
+            return handle_breaker_cli(args, repo_root)
         if args.command == "adapters":
             return _handle_adapters(args, repo_root)
     except (
@@ -324,7 +334,10 @@ def _handle_project(args: argparse.Namespace, repo_root: Path | None) -> int:
         return 0
 
     if args.project_cmd == "list":
-        summaries = list_projects(repo_root=repo_root)
+        unavailable: list[str] = []
+        summaries = list_projects(repo_root=repo_root, unavailable=unavailable)
+        if unavailable:
+            print(f"Unavailable project records: {', '.join(unavailable)}", file=sys.stderr)
         list_payload = [item.model_dump(mode="json") for item in summaries]
         if not summaries:
             text = "No projects found."

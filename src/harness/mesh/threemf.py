@@ -313,40 +313,26 @@ def build_model_settings_xml(
     return b'<?xml version="1.0" encoding="UTF-8"?>\n' + body
 
 
-def _bambu_filament_label(material_id: str) -> str:
-    """Map canonical or user material ID to Bambu Studio ``filament_type`` token."""
-    norm = normalize_material_id(material_id)
-    if norm == "petg_cf" or ("petg" in norm and "cf" in norm):
-        return "PETG-CF"
-    if "petg" in norm:
-        return "PETG"
-    if "tpu" in norm:
-        return "TPU"
-    if "pla" in norm and "cf" in norm:
-        return "PLA-CF"
-    if "pla" in norm:
-        return "PLA"
-    if "pva" in norm:
-        return "PVA"
-    if "bvoh" in norm:
-        return "BVOH"
-    if "abs" in norm:
-        return "ABS"
-    if "asa" in norm:
-        return "ASA"
-    return norm.upper().replace("_", "-") if norm else "PLA"
+_FILAMENT_PROFILES: Final = {
+    "pla_basic": ("PLA", "Bambu PLA Basic @BBL P2S"),
+    "pla_cf": ("PLA-CF", "Bambu PLA-CF @BBL P2S 0.4 nozzle"),
+    "petg": ("PETG", "Bambu PETG Basic @BBL P2S 0.4 nozzle"),
+    "petg_cf": ("PETG-CF", "Bambu PETG-CF @BBL P2S 0.4 nozzle"),
+    "tpu": ("TPU", "Bambu TPU 95A HF @BBL P2S"),
+}
 
 
-def _default_bambu_filament_settings_id(material_id: str) -> str:
-    """Return a clean Bambu P2S filament profile label for ``material_id``."""
-    label = _bambu_filament_label(material_id)
-    if label == "PETG-CF":
-        return "Bambu PETG-CF @BBL P2S 0.4 nozzle"
-    if label == "PETG":
-        return "Bambu PETG Basic @BBL P2S"
-    if label == "TPU":
-        return "Bambu TPU 95A HF @BBL P2S"
-    return "Bambu PLA Basic @BBL P2S"
+def _filament_profile(material_id: str, settings_id: str | None = None) -> tuple[str, str]:
+    """Keep the 3MF filament type and preset in sync without guessing polymer families."""
+    key = "petg" if material_id == "petg_basic" else material_id
+    if key not in _FILAMENT_PROFILES:
+        raise ValueError(f"Unsupported P2S filament material: {material_id!r}")
+    label, preset = _FILAMENT_PROFILES[key]
+    if settings_id is not None and settings_id != preset:
+        if key == "tpu" and settings_id == "Bambu TPU 95A @BBL P2S":
+            return label, settings_id
+        raise ValueError(f"Unsupported P2S filament profile {settings_id!r} for {material_id}")
+    return label, preset
 
 
 def _default_temps_for_material(
@@ -384,12 +370,25 @@ def _resolve_slot_info(
     def_noz, def_bed = _default_temps_for_material(mat_id, profile)
     noz = int(ov.nozzle_temp_c) if ov and ov.nozzle_temp_c is not None else def_noz
     bed = int(ov.bed_temp_c) if ov and ov.bed_temp_c is not None else def_bed
-    settings_id = (
-        ov.filament_settings_id
-        if ov and ov.filament_settings_id
-        else _default_bambu_filament_settings_id(mat_id)
-    )
+    _, settings_id = _filament_profile(mat_id, ov.filament_settings_id if ov else None)
     return mat_id, color_hex, noz, bed, settings_id
+
+
+def resolve_part_material(
+    slot: int,
+    profile: CalibrationProfile,
+    ams_overrides: dict[int, AmsSlotOverride] | None,
+    *declared: str | None,
+) -> str:
+    """Validate part declarations against the exact slot used by project_settings.config."""
+    actual = _resolve_slot_info(slot, profile, ams_overrides)[0]
+    for material in declared:
+        if material is not None and normalize_material_id(material) != actual:
+            raise ValueError(
+                f"Slot {slot}: incompatible materials, part requires {material!r}, "
+                f"3MF slot uses {actual!r}"
+            )
+    return actual
 
 
 def _build_project_settings_dict(
@@ -399,10 +398,12 @@ def _build_project_settings_dict(
     slot_color_hints: dict[int, str] | None = None,
     print_sequence: str | None = None,
     max_slot: int | None = None,
-    external_vt_only: bool = False,
+    used_slots: set[int],
 ) -> dict[str, Any]:
     """Construct Bambu Studio ``Metadata/project_settings.config`` JSON dictionary."""
-    if external_vt_only:
+    if VT_TRAY_SLOT in used_slots:
+        if len(used_slots) > 1:
+            raise ValueError("External spool and AMS slots cannot share a 3MF filament table")
         slots = [VT_TRAY_SLOT]
     elif max_slot is not None:
         resolved_max_slot = max(1, min(MAX_AMS_SLOT, int(max_slot)))
@@ -430,7 +431,7 @@ def _build_project_settings_dict(
             and not (ams_overrides and slot in ams_overrides and ams_overrides[slot].color_hex)
         ):
             color_hex = slot_color_hints[slot]
-        slot_types.append(_bambu_filament_label(mat_id))
+        slot_types.append(_filament_profile(mat_id)[0])
         slot_colors.append(color_hex)
         slot_settings_ids.append(settings_id)
         slot_noz_temps.append(str(noz))
@@ -589,8 +590,7 @@ def _patch_template_project_settings(
         idx = slot - 1
         if ov.material_id:
             mat_norm = normalize_material_id(ov.material_id)
-            f_types[idx] = _bambu_filament_label(mat_norm)
-            f_ids[idx] = ov.filament_settings_id or _default_bambu_filament_settings_id(mat_norm)
+            f_types[idx], f_ids[idx] = _filament_profile(mat_norm, ov.filament_settings_id)
             def_noz, def_bed = _default_temps_for_material(mat_norm)
             noz_val = str(ov.nozzle_temp_c if ov.nozzle_temp_c is not None else def_noz)
             bed_val = str(ov.bed_temp_c if ov.bed_temp_c is not None else def_bed)
@@ -893,11 +893,9 @@ def write_bambu_3mf(
         # Fail-closed check: single monolithic ThreeMFObjectSpec cannot mix PLA + PETG/PETG-CF
         obj_materials: list[str] = []
         for p in expanded_parts:
-            if p.material_id:
-                mat_id = normalize_material_id(p.material_id)
-            else:
-                mat_id, _, _, _, _ = _resolve_slot_info(p.extruder, cal, ams_overrides)
-            obj_materials.append(mat_id)
+            obj_materials.append(
+                resolve_part_material(p.extruder, cal, ams_overrides, p.material_id)
+            )
             if p.color_hex and p.extruder not in slot_color_hints:
                 slot_color_hints[p.extruder] = p.color_hex
 
@@ -1038,14 +1036,9 @@ def write_bambu_3mf(
                 filament_settings_id=cur.filament_settings_id,
             )
 
-    used_slots = {
-        part.extruder
-        for _, parts in expanded_objects
-        for part in parts
-    } | set(ams_overrides or ())
-    ams_used_slots = {s for s in used_slots if 1 <= int(s) <= MAX_AMS_SLOT}
-    external_vt_only = bool(VT_TRAY_SLOT in used_slots and not ams_used_slots)
-    active_max_slot = max(ams_used_slots) if ams_used_slots else 1
+    used_slots = {part.extruder for _, parts in expanded_objects for part in parts}
+    configured = used_slots | set(ams_overrides or ())
+    active_max_slot = max((s for s in configured if 1 <= s <= MAX_AMS_SLOT), default=1)
 
     project_settings = _build_project_settings_dict(
         cal,
@@ -1053,7 +1046,7 @@ def write_bambu_3mf(
         slot_color_hints=slot_color_hints,
         print_sequence=print_sequence,
         max_slot=active_max_slot,
-        external_vt_only=external_vt_only,
+        used_slots=used_slots,
     )
     project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
 
@@ -1131,10 +1124,6 @@ def inject_bambu_3mf_metadata(
         for s in ({cfg.slot for cfg in profile.ams_slots} | set(ams_overrides or ()))
         if 1 <= int(s) <= MAX_AMS_SLOT
     }
-    has_vt_tray = VT_TRAY_SLOT in part_slots or (
-        ams_overrides is not None and VT_TRAY_SLOT in ams_overrides
-    )
-    external_vt_only = bool(has_vt_tray and not ams_part_slots)
     resolved_max_slot: int | None = None
     if ams_part_slots or configured_ams_slots:
         resolved_max_slot = max(ams_part_slots | configured_ams_slots)
@@ -1145,7 +1134,7 @@ def inject_bambu_3mf_metadata(
         slot_color_hints=slot_color_hints or None,
         print_sequence=print_sequence,
         max_slot=resolved_max_slot,
-        external_vt_only=external_vt_only,
+        used_slots=set(part_slots),
     )
     project_settings_bytes = json.dumps(project_settings, indent=2).encode("utf-8")
 
@@ -1670,6 +1659,7 @@ __all__ = [
     "is_safe_zip_member",
     "is_valid_ams_slot",
     "read_zip_member_bounded",
+    "resolve_part_material",
     "safe_xml_fromstring",
     "stl_to_3mf_model_xml",
     "translate_3mf_to_plate_frame",

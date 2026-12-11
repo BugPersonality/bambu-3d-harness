@@ -89,6 +89,8 @@ export function SceneController({
   // Auto-frame when a new model loads
   useEffect(() => {
     if (!model) {
+      framedModelUrlRef.current = null;
+      animRef.current.active = false;
       window.__HARNESS_STUDIO_READY__ = false;
       readyFramesRef.current = 0;
       return;

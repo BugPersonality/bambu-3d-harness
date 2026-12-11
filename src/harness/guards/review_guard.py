@@ -2,6 +2,7 @@
 
 Mechanically rejects ``ReviewVerdict.PASS`` unless ALL deterministic proofs
 exist on disk and match SHA-256 integrity hashes:
+- The critic supplies the revision of the view they reviewed, and it still matches
 - ``qa-geometry.json`` exists, validates as ``GeometryQAReport``, and has ``ok is True``
 - Model artifact SHA-256 on disk matches both ``qa-geometry.json`` and ``review.evidence``
 - ``qa-geometry.json`` SHA-256 matches ``review.evidence.qa_geometry_sha256``
@@ -13,32 +14,32 @@ exist on disk and match SHA-256 integrity hashes:
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from pydantic import ValidationError
-
 from harness.config import IterationFiles, ProjectFiles, get_bambu_studio_cli_path
 from harness.contracts import (
     CeremonyTier,
     CriticReviewRecord,
-    GeometryQAReport,
     LedgerEntry,
     ProjectPhase,
     ReviewVerdict,
     SafetyGateResult,
-    SlicerQAReport,
+    normalize_material_id,
     utc_now,
 )
 from harness.guards._artifact_proofs import (
-    resolve_contained as _resolve_contained,
-)
-from harness.guards._artifact_proofs import (
+    GeometryArtifactProof,
+    SlicerArtifactProof,
     verify_geometry_qa_artifact,
     verify_png_file_proof,
     verify_slicer_qa_artifact,
+)
+from harness.guards._artifact_proofs import (
+    resolve_contained as _resolve_contained,
 )
 from harness.guards.lock_guard import assert_path_unlocked
 from harness.io_atomic import atomic_write_text, flock_directory
@@ -47,6 +48,7 @@ from harness.project import (
     get_iteration_dir,
     load_project_state,
 )
+from harness.selection import view_revision
 
 _PRE_REVIEW_PHASES: Final[frozenset[ProjectPhase]] = frozenset(
     {
@@ -86,13 +88,33 @@ def _strip_outer_quotes(raw: str) -> str:
 
 def _resolve_render_file(iter_dir: Path, render_key: str) -> Path | None:
     """Resolve a render PNG entry strictly under ``<iter_dir>/renders/``."""
-    renders_dir = (iter_dir / IterationFiles.RENDERS_DIR).resolve()
+    renders_dir = iter_dir / IterationFiles.RENDERS_DIR
+    if renders_dir.is_symlink():
+        return None
     # Accept either "sheet1_iso.png" or "renders/sheet1_iso.png" (stripping stray outer quotes)
     trimmed = _strip_outer_quotes(render_key)
     prefix = f"{IterationFiles.RENDERS_DIR}/"
     if trimmed.startswith(prefix):
         trimmed = trimmed[len(prefix) :]
+    if trimmed != Path(trimmed).name:
+        return None
     return _resolve_contained(renders_dir, trimmed)
+
+
+def _check_view_revision(iter_dir: Path, review: CriticReviewRecord) -> list[str]:
+    if review.view_revision is None:
+        return (
+            ["PASS requires view_revision from get_iteration_evidence"]
+            if review.verdict is ReviewVerdict.PASS
+            else []
+        )
+    try:
+        revision = view_revision(iter_dir, "default")
+    except (OSError, ValueError) as exc:
+        return [str(exc)]
+    if review.view_revision != revision:
+        return ["Tier 3 review has an outdated view revision"]
+    return []
 
 
 def verify_review_evidence(
@@ -105,26 +127,154 @@ def verify_review_evidence(
 ) -> SafetyGateResult:
     """Verify all deterministic Tier 1 / Tier 2 / Render proofs for ``review``.
 
-    ``FAIL`` and ``CONCERNS`` verdicts are always allowed so negative outcomes can
-    be recorded cleanly. ``PASS`` fails closed on any missing or tampered artifact,
+    Negative verdicts can omit artifact proofs. Any supplied view revision must
+    still match. ``PASS`` fails closed on any missing or tampered artifact,
     enforcing all 4 canonical render sheets by default, a substantive Blind Functional
     Read (>= 80 chars), and >= 3 distinct VQA checks on ``T2_studio`` iterations.
     """
     resolved_project = project_dir.resolve()
-    iter_dir = get_iteration_dir(resolved_project, review.iteration).resolve()
-    reasons: list[str] = []
-    warnings: list[str] = []
-
-    if not iter_dir.is_dir():
+    iter_dir = get_iteration_dir(resolved_project, review.iteration)
+    if not iter_dir.is_dir() or iter_dir.resolve() != iter_dir:
         return SafetyGateResult(
             allowed=False,
-            reasons=[f"Iteration directory does not exist: {iter_dir}"],
+            reasons=[f"Iteration directory does not exist or is unsafe: {iter_dir}"],
         )
-
     if review.verdict is not ReviewVerdict.PASS:
-        return SafetyGateResult(allowed=True, reasons=[], warnings=[])
+        reasons = _check_view_revision(iter_dir, review)
+        return SafetyGateResult(allowed=not reasons, reasons=reasons)
 
-    # 1. Blind Functional Read and VQA checks must be substantive & all PASS for PASS verdict
+    _, sliced, reasons = verify_iteration_evidence(
+        resolved_project,
+        iter_dir,
+        tier or load_project_state(resolved_project).tier,
+        review,
+        required_renders=required_renders,
+        allow_slicer_unavailable=True,
+        slicer_available=(
+            slicer_available
+            if slicer_available is not None
+            else get_bambu_studio_cli_path().is_file()
+        ),
+    )
+    return SafetyGateResult(allowed=not reasons, reasons=reasons, warnings=sliced.warnings)
+
+
+def verify_iteration_evidence(
+    project_dir: Path,
+    iter_dir: Path,
+    tier: CeremonyTier,
+    review: CriticReviewRecord | None,
+    *,
+    required_renders: Sequence[str] | None = None,
+    allow_slicer_unavailable: bool = False,
+    slicer_available: bool = True,
+) -> tuple[GeometryArtifactProof, SlicerArtifactProof, list[str]]:
+    """Read each report once for review, readiness, staging and human confirmation.
+
+    With no PASS (a potential human waiver), Tier 1 and Tier 2 still apply in full.
+    Only the review workflow can explicitly acknowledge CAD-only evidence.
+    """
+    reasons: list[str] = []
+    if (iter_dir / ".build-incomplete").exists():
+        reasons.append(f"Incomplete build in {iter_dir.name}")
+    passing = review is not None and review.verdict is ReviewVerdict.PASS
+    evidence = review.evidence if passing and review else None
+    if review is not None:
+        if review.iteration != iter_dir.name:
+            reasons.append(
+                f"review.json iteration mismatch: {review.iteration!r} != {iter_dir.name!r}"
+            )
+        reasons.extend(_check_view_revision(iter_dir, review))
+    if review and passing:
+        reasons.extend(_check_pass(iter_dir, review, tier, required_renders))
+
+    geom = verify_geometry_qa_artifact(
+        project_dir, iter_dir, iter_dir.name,
+        expected_qa_sha256=evidence.qa_geometry_sha256 if evidence else None,
+        require_expected_qa_sha256=passing,
+        expected_model_sha256=evidence.model_sha256 if evidence else None,
+        require_expected_model_sha256=passing,
+        check_step_file=True,
+        check_mixed_incompatible=True,
+    )
+    reasons.extend(geom.reasons)
+    sliced = verify_slicer_qa_artifact(
+        project_dir, iter_dir, iter_dir.name,
+        actual_model_sha=geom.model_sha256,
+        require_bambu_cli=True,
+        allow_slicer_unavailable=allow_slicer_unavailable,
+        slicer_available=slicer_available,
+        slicer_unavailable_acknowledged=bool(review and review.slicer_unavailable_acknowledged),
+        expected_qa_sha256=evidence.qa_slice_sha256 if evidence else None,
+        require_expected_qa_sha256=passing,
+        expected_plate_sha256=evidence.plate_sha256 if evidence else None,
+        require_expected_plate_sha256=passing,
+        check_floating_warning=True,
+    )
+    reasons.extend(sliced.reasons)
+    if geom.report and sliced.report and sliced.report.ok:
+        expected = {
+            normalize_material_id(m)
+            for m in (geom.report.part_materials or [geom.report.material])
+        }
+        usage = sliced.report.active_usage
+        actual = {normalize_material_id(u.material) for u in usage}
+        slots = {u.slot for u in usage}
+        if len(slots) != len(usage) or (
+            sliced.report.filament_slots and slots != set(sliced.report.filament_slots)
+        ):
+            reasons.append("Missing or ambiguous material for an active slicer slot")
+        if not actual or expected != actual:
+            reasons.append("Material mismatch between geometry and sliced plate")
+    return geom, sliced, reasons
+
+
+def _check_render_manifest(iter_dir: Path, review: CriticReviewRecord) -> list[str]:
+    # Keep the optional rendering stack out of guard imports.
+    from harness.render.render_pack import RENDER_MANIFEST_FILENAME
+
+    manifest_path = iter_dir / IterationFiles.RENDERS_DIR / RENDER_MANIFEST_FILENAME
+    if manifest_path.is_symlink() or manifest_path.parent.is_symlink():
+        return ["Unsafe render_manifest.json path"]
+    if not manifest_path.exists():
+        return []
+    if not manifest_path.is_file():
+        return ["Unsafe render_manifest.json path"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"Invalid render_manifest.json: {exc}"]
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("sheets"), dict):
+        return ["Invalid render_manifest.json format"]
+    if manifest.get("iteration") != iter_dir.name:
+        return ["render_manifest.json iteration mismatch"]
+    if manifest.get("model_sha256") != review.evidence.model_sha256:
+        return ["render_manifest.json model SHA-256 mismatch"]
+    claimed = {
+        Path(_strip_outer_quotes(name)).name: _strip_outer_quotes(sha)
+        for name, sha in review.evidence.render_sha256.items()
+    }
+    return [
+        f"render_manifest.json SHA-256 mismatch for {name}"
+        for name in CANONICAL_RENDER_SHEETS
+        if manifest["sheets"].get(f"{IterationFiles.RENDERS_DIR}/{name}") != claimed.get(name)
+    ]
+
+
+def _check_pass(
+    iter_dir: Path,
+    review: CriticReviewRecord,
+    effective_tier: CeremonyTier,
+    required_renders: Sequence[str] | None,
+) -> list[str]:
+    reasons: list[str] = []
+    if review.reviewer_role not in {
+        "critic-reviewer",
+        "critic-reviewer (mcp_role=critic)",
+        "critic-reviewer (mcp_role=all)",
+    }:
+        reasons.append("PASS requires a critic-reviewer")
+    # Blind Functional Read and VQA checks must be substantive.
     blind_read = review.blind_read_description.strip()
     if not blind_read:
         reasons.append(
@@ -149,12 +299,6 @@ def verify_review_evidence(
             + ", ".join(f"{c.status}({c.question[:40]})" for c in bad_vqa)
         )
 
-    effective_tier = tier
-    if effective_tier is None:
-        try:
-            effective_tier = load_project_state(resolved_project).tier
-        except (OSError, ValidationError, ValueError):
-            effective_tier = None
     distinct_vqa_questions = {
         re.sub(r"\s+", " ", c.question.strip().casefold())
         for c in review.vqa_checks
@@ -166,21 +310,7 @@ def verify_review_evidence(
             f"distinct VQA checks (got {len(distinct_vqa_questions)})"
         )
 
-    # 2 & 3. Tier 1 qa-geometry.json + model & STEP SHA-256 binding
-    geom_proof = verify_geometry_qa_artifact(
-        resolved_project,
-        iter_dir,
-        review.iteration,
-        expected_qa_sha256=review.evidence.qa_geometry_sha256,
-        require_expected_qa_sha256=True,
-        expected_model_sha256=review.evidence.model_sha256,
-        require_expected_model_sha256=True,
-        check_step_file=True,
-    )
-    reasons.extend(geom_proof.reasons)
-    actual_model_sha = geom_proof.model_sha256
-
-    # 4. Diagnostic PNG render files on disk + single-read valid PNG decode + SHA-256 match
+    # Read each diagnostic PNG once for decoding and hashing.
     if not review.evidence.render_sha256:
         reasons.append("review.evidence.render_sha256 must list at least one diagnostic PNG")
     else:
@@ -195,39 +325,14 @@ def verify_review_evidence(
             if png_err is not None:
                 reasons.append(png_err)
 
-    effective_required_renders = (
-        CANONICAL_RENDER_SHEETS if required_renders is None else required_renders
-    )
-    if effective_required_renders:
-        provided_names = {Path(_strip_outer_quotes(k)).name for k in review.evidence.render_sha256}
-        for req in effective_required_renders:
-            req_name = Path(req).name
-            if req_name not in provided_names:
-                reasons.append(f"Required diagnostic render missing from evidence: {req_name!r}")
+    provided_names = {Path(_strip_outer_quotes(k)).name for k in review.evidence.render_sha256}
+    for req in dict.fromkeys([*CANONICAL_RENDER_SHEETS, *(required_renders or ())]):
+        req_name = Path(req).name
+        if req_name not in provided_names:
+            reasons.append(f"Required diagnostic render missing from evidence: {req_name!r}")
 
-    # 5. Tier 2 Slicer QA check (qa-slice.json) — single read + strict binding
-    effective_slicer_available = (
-        slicer_available
-        if slicer_available is not None
-        else get_bambu_studio_cli_path().is_file()
-    )
-    slice_proof = verify_slicer_qa_artifact(
-        resolved_project,
-        iter_dir,
-        review.iteration,
-        actual_model_sha=actual_model_sha,
-        require_plate_binding=False,
-        allow_slicer_unavailable=True,
-        slicer_available=effective_slicer_available,
-        slicer_unavailable_acknowledged=review.slicer_unavailable_acknowledged,
-        expected_qa_sha256=review.evidence.qa_slice_sha256,
-        require_expected_qa_sha256=True,
-        expected_plate_sha256=review.evidence.plate_sha256,
-    )
-    reasons.extend(slice_proof.reasons)
-    warnings.extend(slice_proof.warnings)
-
-    return SafetyGateResult(allowed=len(reasons) == 0, reasons=reasons, warnings=warnings)
+    reasons.extend(_check_render_manifest(iter_dir, review))
+    return reasons
 
 
 def log_review(
@@ -261,6 +366,10 @@ def log_review(
         assert_path_unlocked(review_path, project_dir=resolved_project)
         current_state = load_project_state(resolved_project)
         project_id = current_state.project_id
+        if project_id != resolved_project.name or not any(
+            ref.version == record.iteration for ref in current_state.iterations
+        ):
+            raise ReviewGuardError(["Project or iteration is not registered in state.json"])
         gate = verify_review_evidence(
             resolved_project,
             record,
@@ -271,37 +380,16 @@ def log_review(
         if gate.allowed:
             atomic_write_text(review_path, record.model_dump_json(indent=2) + "\n")
 
-            geom_ok: bool | None = None
-            slice_ok: bool | None = None
-            geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-            if geom_path.is_file():
-                try:
-                    geom_ok = GeometryQAReport.model_validate_json(
-                        geom_path.read_text(encoding="utf-8")
-                    ).ok
-                except (OSError, ValidationError, ValueError):
-                    geom_ok = None
-
-            slice_path = iter_dir / IterationFiles.QA_SLICE
-            if slice_path.is_file():
-                try:
-                    slice_ok = SlicerQAReport.model_validate_json(
-                        slice_path.read_text(encoding="utf-8")
-                    ).ok
-                except (OSError, ValidationError, ValueError):
-                    slice_ok = None
-
-            updated_iters = [
-                ref.model_copy(
-                    update={
-                        "review_verdict": record.verdict,
-                        "qa_geometry_ok": geom_ok if geom_ok is not None else ref.qa_geometry_ok,
-                        "qa_slice_ok": slice_ok if slice_ok is not None else ref.qa_slice_ok,
-                        "model_sha256": record.evidence.model_sha256 or ref.model_sha256,
-                    }
+            updates: dict[str, Any] = {"review_verdict": record.verdict}
+            if record.verdict is ReviewVerdict.PASS:
+                # A CAD-only PASS may have a report but never a plate binding.
+                updates.update(
+                    qa_geometry_ok=True,
+                    qa_slice_ok=record.evidence.plate_sha256 is not None,
+                    model_sha256=record.evidence.model_sha256,
                 )
-                if ref.version == record.iteration
-                else ref
+            updated_iters = [
+                ref.model_copy(update=updates) if ref.version == record.iteration else ref
                 for ref in current_state.iterations
             ]
             state_updates: dict[str, Any] = {
@@ -365,5 +453,6 @@ __all__ = [
     "MIN_T2_VQA_CHECKS",
     "ReviewGuardError",
     "log_review",
+    "verify_iteration_evidence",
     "verify_review_evidence",
 ]

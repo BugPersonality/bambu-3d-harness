@@ -3,7 +3,8 @@
 Synchronizes:
 - ``AGENTS.md`` -> ``plugin/rules/AGENTS.md`` and ``CLAUDE.md`` (``@AGENTS.md``)
 - ``.agents/skills/**`` -> ``.claude/skills/**`` and ``plugin/skills/**``
-- ``.agents/roles/*.toml`` -> ``plugin/agents/*.md`` and ``.claude/agents/*.md``
+- ``.agents/roles/*.toml`` -> ``plugin/agents/*.md``, ``.claude/agents/*.md``
+  and ``.codex/generated-agents/*.toml``
 - ``.mcp.json`` -> ``plugin/mcp_config.json`` and ``.codex/config.toml``
 
 Usage:

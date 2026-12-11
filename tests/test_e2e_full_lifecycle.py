@@ -31,6 +31,7 @@ from harness.contracts import FitClass, MaterialId, PrinterRunState, StagedPrint
 from harness.mcp_server import create_mcp_server
 from harness.memory import PostmortemMeasurement, PrintPostmortemRecord, harvest_retro
 from harness.printer.p2s_adapter import MockP2SAdapter, default_p2s_ams_trays
+from harness.printer.submission import print_selection
 from harness.project import create_project, read_ledger, sha256_file
 from harness.validators.geometry_qa import run_geometry_qa
 from tests.e2e_helpers import (
@@ -153,6 +154,10 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
             assert adapter.get_telemetry().state is PrinterRunState.IDLE
 
             full_ack = full_checklist_ack_dict()
+            start_args = {
+                **print_selection(staged_ticket),
+                "project_id": E2E_PID, "print_id": print_id, "checklist_ack": full_ack,
+            }
 
             # Tamper 1 byte in plate.gcode.3mf (even past OS read-only auto-lock) -> MUST REJECT
             original_plate_bytes = v2_plate.read_bytes()
@@ -163,7 +168,7 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
 
             tamper_res = await session.call_tool(
                 "app_start_print",
-                {"project_id": E2E_PID, "print_id": print_id, "checklist_ack": full_ack},
+                start_args,
             )
             assert tamper_res.isError
             assert tamper_res.structuredContent is not None
@@ -176,25 +181,30 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
             v2_plate.chmod(0o444)
             start_res = await session.call_tool(
                 "app_start_print",
-                {"project_id": E2E_PID, "print_id": print_id, "checklist_ack": full_ack},
+                start_args,
             )
             assert not start_res.isError, start_res.content
             assert start_res.structuredContent is not None
             assert start_res.structuredContent["allowed"] is True
-            assert start_res.structuredContent["started"] is True
+            assert start_res.structuredContent["started"] is False
+            assert start_res.structuredContent["submission_status"] == "simulated"
             assert adapter.get_telemetry().state is PrinterRunState.RUNNING
 
             # Reset mock printer to IDLE -> test AMS 2 Pro >48 C PLA-melt hardware interlocks
             adapter.set_state(PrinterRunState.IDLE)
 
+            async def stage_dry(temp: int) -> dict[str, Any]:
+                cycle = {"temp_c": temp, "duration_h": 8 if temp == 65 else 4,
+                         "project_id": E2E_PID}
+                staged = await session.call_tool("stage_ams_dry", {
+                    **cycle, "target_material": "petg_cf" if temp == 65 else "pla_basic",
+                })
+                assert not staged.isError and staged.structuredContent
+                return {**cycle, "ticket_id": staged.structuredContent["ticket"]["ticket_id"]}
+
             dry_block_pla = await session.call_tool(
                 "app_start_ams_drying",
-                {
-                    "temp_c": 65.0,
-                    "duration_h": 8.0,
-                    "human_pla_removed_confirmed": True,
-                    "project_id": E2E_PID,
-                },
+                {**await stage_dry(65), "human_pla_removed_confirmed": True},
             )
             assert dry_block_pla.isError
             assert dry_block_pla.structuredContent is not None
@@ -203,24 +213,20 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
 
             dry_ok_45 = await session.call_tool(
                 "app_start_ams_drying",
-                {"temp_c": 45.0, "duration_h": 4.0, "project_id": E2E_PID},
+                await stage_dry(45),
             )
             assert not dry_ok_45.isError, dry_ok_45.content
             assert dry_ok_45.structuredContent is not None
             assert dry_ok_45.structuredContent["allowed"] is True
-            assert dry_ok_45.structuredContent["started"] is True
+            assert dry_ok_45.structuredContent["submission_status"] == "simulated"
             assert adapter.get_telemetry().ams_temp_c == pytest.approx(45.0)
 
             adapter.stop_ams_drying()
             adapter.remove_pla_spools()
+            hot_cycle = await stage_dry(65)
             dry_block_unconfirmed = await session.call_tool(
                 "app_start_ams_drying",
-                {
-                    "temp_c": 65.0,
-                    "duration_h": 8.0,
-                    "human_pla_removed_confirmed": False,
-                    "project_id": E2E_PID,
-                },
+                {**hot_cycle, "human_pla_removed_confirmed": False},
             )
             assert dry_block_unconfirmed.isError
             assert dry_block_unconfirmed.structuredContent is not None
@@ -232,17 +238,12 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
 
             dry_ok_65 = await session.call_tool(
                 "app_start_ams_drying",
-                {
-                    "temp_c": 65.0,
-                    "duration_h": 8.0,
-                    "human_pla_removed_confirmed": True,
-                    "project_id": E2E_PID,
-                },
+                {**hot_cycle, "human_pla_removed_confirmed": True},
             )
             assert not dry_ok_65.isError, dry_ok_65.content
             assert dry_ok_65.structuredContent is not None
             assert dry_ok_65.structuredContent["allowed"] is True
-            assert dry_ok_65.structuredContent["started"] is True
+            assert dry_ok_65.structuredContent["submission_status"] == "simulated"
             assert adapter.get_telemetry().ams_temp_c == pytest.approx(65.0)
 
     # Final ledger integrity check across full lifecycle
@@ -259,9 +260,9 @@ async def test_e2e_lock_immutability_v002_and_print_ams_safety_gates(
         "iteration_locked",
         "print_staged",
         "print_blocked",
-        "print_started",
+        "print_submission",
         "ams_dry_blocked",
-        "ams_dry_started",
+        "ams_dry_submission",
     ):
         assert expected_evt in ledger_events, f"Missing lifecycle event: {expected_evt}"
 

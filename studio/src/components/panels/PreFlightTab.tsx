@@ -3,6 +3,8 @@ import { PrintSafetyGateCard } from "./PrintSafetyGateCard";
 import { AmsDryingCard } from "./AmsDryingCard";
 
 interface PreFlightTabProps {
+  viewReady: boolean;
+  actionsEnabled: boolean;
   payload: StudioStatePayload | null;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
   onOpenBambuStudio: () => Promise<void>;
@@ -19,6 +21,8 @@ interface PreFlightTabProps {
 }
 
 export function PreFlightTab({
+  viewReady,
+  actionsEnabled,
   payload,
   resolveAssetUrl,
   onOpenBambuStudio,
@@ -29,13 +33,15 @@ export function PreFlightTab({
   return (
     <div className="p-3 space-y-3 text-xs" data-testid="preflight-panel">
       <PrintSafetyGateCard
+        key={JSON.stringify([payload?.staged_print?.ticket_id, payload?.staged_print?.plate_sha256])}
+        viewReady={viewReady}
         payload={payload}
         resolveAssetUrl={resolveAssetUrl}
         onOpenBambuStudio={onOpenBambuStudio}
         onStartPrint={onStartPrint}
         onCaptureBedSnapshot={onCaptureBedSnapshot}
       />
-      <AmsDryingCard payload={payload} onStartAmsDrying={onStartAmsDrying} />
+      <AmsDryingCard actionsEnabled={actionsEnabled} payload={payload} onStartAmsDrying={onStartAmsDrying} />
     </div>
   );
 }

@@ -10,6 +10,7 @@ import stat
 import sys
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import build123d as bd
 import pytest
@@ -23,7 +24,7 @@ from harness.config import (
     EXTRUDER_CLEARANCE_RADIUS_MM,
     resolve_repo_root,
 )
-from harness.contracts import Severity
+from harness.contracts import Severity, SlicerQAReport
 from harness.io_atomic import sha256_file
 from harness.mesh import (
     AmsSlotOverride,
@@ -65,6 +66,7 @@ def test_parse_sliced_3mf_normal_pla() -> None:
     assert report.ok is True
     assert report.status == "pass"
     assert report.slicer_version == "02.08.03.66"
+    assert report.source == "unknown"
     assert report.plate_sha256 is not None and len(report.plate_sha256) == 64
     assert report.estimated_time_s == 1140
     assert report.layer_count == 70
@@ -205,6 +207,7 @@ def test_template_injection_and_cli_pipeline_with_mock_cli(tmp_path: Path) -> No
     assert report.status == "pass"
     assert report.toolchange_count == 2
     assert report.model_sha256 == res.threemf_sha256
+    assert report.source == "synthetic"
     assert report.plate_sha256 is not None and len(report.plate_sha256) == 64
 
     # Verify cwd and --outputdir matched the isolated temp dir and NO result.json leaked
@@ -243,6 +246,7 @@ def test_cli_failure_result_json_parsing_collision_and_outside_volume(tmp_path: 
         print_sequence="by object",
     )
     assert rep_col.ok is False
+    assert rep_col.source == "unknown"
     assert rep_col.status == "fail"
     assert any(
         w.code == "CLI_SLICING_BY_OBJECT_COLLISION" and w.is_hard_fail for w in rep_col.warnings
@@ -640,6 +644,28 @@ def test_strip_partial_project_settings_when_load_settings_used(tmp_path: Path) 
     loaded_colors = json.loads(captured_fils.read_text(encoding="utf-8"))
     assert loaded_colors[:2] == ["#112233", "#AABBCC"]
     assert sha256_file(pos_3mf) == orig_sha
+
+
+def test_single_plate_cost_metadata(tmp_path: Path) -> None:
+    plate = tmp_path / "one.3mf"
+    first = '<filament id="1" type="PLA" color="#ABCDEF" used_g="12" flush_g="1"/>'
+
+    def parse(extra: str = "", *, extra_gcode: bool = False) -> SlicerQAReport:
+        with zipfile.ZipFile(plate, "w") as archive:
+            archive.writestr(
+                "Metadata/slice_info.config", f"<config><plate>{first}{extra}</plate></config>"
+            )
+            archive.writestr("Metadata/plate_1.gcode", "; total layer number: 5\nG1 X1 E1\n")
+            if extra_gcode:
+                archive.writestr("Metadata/plate_2.gcode", "; total layer number: 5\n")
+        return parse_sliced_3mf(plate)
+
+    assert parse().total_weight_g == 12
+    assert not parse(extra_gcode=True).ok
+    assert not parse("</plate><plate>").ok
+    assert not parse('<filament id="1" type="PETG" used_g="1"/>').ok
+    assert not parse('<filament id="1" color="#FFFFFF" used_g="1"/>').ok
+    assert not parse('<filament type="PLA" used_g="1"/>').ok
 
 
 def test_bambu_0209_parser_fixes_flush_toolchanges_objects_regex_and_no_false_pass(
@@ -1204,6 +1230,56 @@ def _write_real_style_p2s_archive(
         elif md5_value is not None:
             zf.writestr("Metadata/plate_1.gcode.md5", md5_value)
     return out_path
+
+
+def test_cli_source_and_profile_checks_with_stubbed_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulate the native app boundary, never execute a binary."""
+    from harness.validators import slicer_qa
+    from tests.test_bambu_profiles import _make_minimal_p2s_bbl_tree
+
+    contents = tmp_path / "Fixture.app" / "Contents"
+    cli = contents / "MacOS" / "BambuStudio"
+    cli.parent.mkdir(parents=True)
+    cli.write_bytes(bytes.fromhex("cffaedfe"))
+    cli.chmod(0o700)
+    (contents / "Info.plist").touch()
+    _make_minimal_p2s_bbl_tree(contents / "Resources" / "profiles" / "BBL")
+    model = tmp_path / "model.stl"
+    model.write_bytes(b"fixture")
+    plate = tmp_path / "plate.gcode.3mf"
+    calls = []
+
+    def fake_run(cmd: list[str], **_: object) -> SimpleNamespace:
+        calls.append(cmd)
+        out = Path(cmd[cmd.index("--outputdir") + 1]) / plate.name
+        _write_real_style_p2s_archive(
+            out,
+            gcode=(
+                "; total layer number: 5\n;======== P2S start gcode==========\n"
+                "M140 S55\nM109 S220\n"
+            ),
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(slicer_qa, "subprocess", SimpleNamespace(run=fake_run))
+    result = run_slicer_qa(model, cli_path=cli, template_path=tmp_path / "missing.3mf")
+    assert result.ok and result.source == "bambu_cli"
+    assert result.plate_sha256 == sha256_file(plate)
+    assert parse_sliced_3mf(plate).source == "unknown"
+    assert len(calls) == 1
+
+    model = tmp_path / "model.3mf"
+    for label in ("PETG-CF", "TPU", ""):
+        with zipfile.ZipFile(model, "w") as archive:
+            archive.writestr(
+                "Metadata/project_settings.config", json.dumps({"filament_type": [label]})
+            )
+        report = run_slicer_qa(model, cli_path=cli, template_path=tmp_path / "missing.3mf")
+        assert not report.ok and report.source == "unknown"
+        assert report.plate_path is None
+    assert len(calls) == 2  # only PETG-CF reached the CLI, which returned PLA
 
 
 def test_plate_gcode_md5_verification_mismatch_missing_and_recompute(tmp_path: Path) -> None:

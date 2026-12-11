@@ -166,7 +166,9 @@ test("StudioMcpBridge fails closed for hardware actions when disconnected and di
   assert.equal(bridge.resolveAssetUrl("data:image/png;base64,AAA"), "data:image/png;base64,AAA");
   assert.equal(bridge.resolveAssetUrl(null), null);
 
-  const startPrintRes = await bridge.startPrint("p1", "t1", {
+  const startPrintRes = await bridge.startPrint({
+    project_id: "p1", iteration: "v001", view_id: "default", view_revision: "a".repeat(64),
+  }, "t1", "b".repeat(64), {
     bed_clear_confirmed: true,
     plate_clean_and_correct: true,
     material_and_ventilation_ok: true,
@@ -175,6 +177,7 @@ test("StudioMcpBridge fails closed for hardware actions when disconnected and di
   assert.equal(startPrintRes.ok, false);
 
   const dryRes = await bridge.startAmsDrying({
+    project_id: "p1", ticket_id: "d001",
     temp_c: 45,
     duration_h: 4,
     human_pla_removed_confirmed: false,
@@ -301,7 +304,7 @@ test("StandaloneHttpTransport enforces loopback origin, Touch ID unlock, intent 
           ok: true,
           isError: false,
           content: [{ type: "text", text: "Paused via Touch ID" }],
-          structuredContent: { ok: true, paused: true },
+          structuredContent: { ok: true, paused: true, submission_status: "simulated" },
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );

@@ -34,7 +34,9 @@ export function InspectorDrawer() {
     autoPollingActive,
     capabilities,
     localPins,
-    nextPinNumber,
+    viewReady,
+    loadingState,
+    activeViewAsset,
     statusBanner,
     viewport,
     dispatch,
@@ -61,6 +63,8 @@ export function InspectorDrawer() {
 
   if (!inspectorOpen) return null;
 
+  const viewKey = JSON.stringify([payload?.active_project_id, payload?.active_iteration,
+    activeViewAsset?.id, payload?.artifacts.view_revision]);
   const monitorIndicator = getMonitorTabIndicator(payload);
 
   const tabs = [
@@ -108,9 +112,10 @@ export function InspectorDrawer() {
             <button
               key={tab.id}
               type="button"
+              aria-pressed={active}
               data-testid={`tab-${tab.id}`}
               onClick={() => dispatch({ type: "SET_INSPECTOR_TAB", tab: tab.id })}
-              className={`flex items-center justify-center gap-1 px-1 py-2.5 border-b-2 whitespace-nowrap cursor-pointer transition ${
+              className={`relative flex flex-col items-center justify-center gap-1 px-1 py-2 border-b-2 whitespace-nowrap cursor-pointer ${
                 active
                   ? "border-sky-400 text-sky-300 bg-sky-500/5"
                   : "border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/60"
@@ -119,15 +124,15 @@ export function InspectorDrawer() {
               <Icon className="w-3.5 h-3.5 shrink-0" />
               <span>{tab.label}</span>
               {tab.count != null && tab.count > 0 && (
-                <span className="rounded-full bg-slate-800 px-1 text-[9.5px] font-mono text-slate-300">
-                  {tab.count}
+                <span className="absolute right-1 top-1 rounded-full bg-slate-800 px-1 text-[9.5px] font-mono text-slate-300">
+                  {tab.count > 99 ? "99+" : tab.count}
                 </span>
               )}
               {showMonitorDot && (
                 <span
                   data-testid="monitor-tab-dot"
                   data-status-color={monitorIndicator.dotColor}
-                  className={`w-2 h-2 rounded-full shrink-0 ${dotBgClass(monitorIndicator.dotColor)} ${
+                  className={`absolute right-3 top-2 w-2 h-2 rounded-full ${dotBgClass(monitorIndicator.dotColor)} ${
                     monitorIndicator.pulse ? "animate-pulse" : ""
                   }`}
                 />
@@ -150,6 +155,7 @@ export function InspectorDrawer() {
 
         {inspectorTab === "qa" && (
           <QaReviewTab
+            key={viewKey}
             payload={payload}
             qaGeometry={payload?.qa_geometry ?? null}
             qaSlice={payload?.qa_slice ?? null}
@@ -164,7 +170,8 @@ export function InspectorDrawer() {
           <PinsTab
             pins={localPins}
             draftPin={draftPin}
-            nextPinNumber={nextPinNumber}
+            key={viewKey}
+            label={`${payload?.active_iteration ?? "—"} · ${activeViewAsset?.label ?? "Model"}`}
             capabilities={capabilities}
             onDiscardDraft={() => dispatch({ type: "DISCARD_DRAFT_PIN" })}
             onSaveDraft={saveDraftPin}
@@ -174,6 +181,9 @@ export function InspectorDrawer() {
 
         {inspectorTab === "preflight" && (
           <PreFlightTab
+            key={viewKey}
+            viewReady={viewReady && capabilities.canCallServerTool}
+            actionsEnabled={!loadingState && capabilities.canCallServerTool}
             payload={payload}
             resolveAssetUrl={resolveAssetUrl}
             onOpenBambuStudio={openInBambuStudio}
@@ -216,7 +226,7 @@ export function InspectorDrawer() {
             ) : (
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-amber-400" />
             )}
-            <span className="truncate">{statusBanner.text}</span>
+            <span role="status" className="break-words max-h-32 overflow-auto">{statusBanner.text}</span>
           </div>
           <button
             type="button"

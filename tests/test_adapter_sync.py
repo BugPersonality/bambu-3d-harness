@@ -11,6 +11,7 @@ import tomllib
 from pathlib import Path
 
 from harness.adapter_sync import (
+    CODEX_ROLE_DIR,
     CanonicalRole,
     load_canonical_mcp_server,
     load_canonical_roles,
@@ -276,6 +277,53 @@ def test_render_agents_and_codex_toml_quotes_non_bare_env_keys() -> None:
     assert "PLAIN_KEY = " in toml_text
     assert '"dotted.key" = ' in toml_text
     assert '"key with space" = ' in toml_text
+    assert parsed["agents"]["critic-reviewer"]["config_file"] == (
+        "generated-agents/critic-reviewer.toml"
+    )
+
+
+def test_codex_role_never_generates_half_a_model_selection(tmp_path: Path) -> None:
+    _write_minimal_canonical_repo(tmp_path)
+    role = tmp_path / ".agents" / "roles" / "critic-reviewer.toml"
+    original = role.read_text(encoding="utf-8")
+    for pair in (
+        'codex_model = "gpt-6.2-sol"',
+        'codex_reasoning_effort = "high"',
+        'codex_model = "gpt-6.3-astra"\ncodex_reasoning_effort = "max"',
+    ):
+        role.write_text(original + pair + "\n", encoding="utf-8")
+        roles, errors = load_canonical_roles(tmp_path)
+        assert not roles and any("codex_reasoning_effort" in error for error in errors)
+
+
+def test_codex_role_files_match_canonical_instructions_and_tool_boundaries() -> None:
+    roles, errors = load_canonical_roles(REPO_ROOT)
+    assert not errors
+    codex = REPO_ROOT / ".codex"
+    config = tomllib.loads((codex / "config.toml").read_text(encoding="utf-8"))
+    assert set(config["agents"]) == {"max_threads", *(r.name for r in roles)}
+
+    for role in roles:
+        path = codex / config["agents"][role.name]["config_file"]
+        assert path.parent == REPO_ROOT / CODEX_ROLE_DIR
+        generated = tomllib.loads(path.read_text(encoding="utf-8"))
+        assert generated["name"] == role.name
+        assert generated["model"] == role.codex_model
+        assert generated["model_reasoning_effort"] == role.codex_reasoning_effort
+        assert role.codex_model in {"gpt-6.2-sol", "gpt-6.3-astra"}
+        assert role.codex_reasoning_effort in {"medium", "high", "xhigh"}
+        assert generated["developer_instructions"] == role.instructions
+        server = generated["mcp_servers"]["3d-harness"]
+        assert tuple(server["enabled_tools"]) == role.mcp_tools
+        assert role.fork_turns == "none"
+        if role.name == "critic-reviewer":
+            assert server["args"][-2:] == ["--role", "critic"]
+            assert set(server["enabled_tools"]) == {"get_iteration_evidence", "log_critic_review"}
+        else:
+            assert server["args"][-2:] == ["--role", "builder"]
+            assert "log_critic_review" not in server["enabled_tools"]
+        sandbox = "workspace-write" if role.name == "cad-worker" else "read-only"
+        assert generated["sandbox_mode"] == sandbox
 
 
 def test_sync_adapters_writes_prunes_empty_dirs_and_reports_missing_sources(tmp_path: Path) -> None:
@@ -301,6 +349,10 @@ def test_sync_adapters_writes_prunes_empty_dirs_and_reports_missing_sources(tmp_
     stale_dir.mkdir(parents=True)
     stale_file = stale_dir / "old.md"
     stale_file.write_text("stale", encoding="utf-8")
+    # Local roles outside the dedicated generated directory belong to the operator.
+    local_role = repo / ".codex" / "agents" / "my-role.toml"
+    local_role.parent.mkdir()
+    local_role.write_text('name = "my-role"\n', encoding="utf-8")
 
     drifted = sync_adapters(repo, check=True)
     assert drifted.ok is False and any("obsolete-skill" in d for d in drifted.drifted)
@@ -309,6 +361,7 @@ def test_sync_adapters_writes_prunes_empty_dirs_and_reports_missing_sources(tmp_
     assert pruned.ok is True
     assert not stale_file.exists()
     assert not (repo / "plugin" / "skills" / "obsolete-skill").exists()
+    assert local_role.read_text(encoding="utf-8") == 'name = "my-role"\n'
 
 
 def test_repo_cross_client_configs_are_portable_and_launch_under_minimal_path(
@@ -351,7 +404,12 @@ def test_repo_cross_client_configs_are_portable_and_launch_under_minimal_path(
         "HOME": str(Path.home()),
         "PATH": minimal_path,
         "PLUGIN_ROOT": str(installed),
+        "UV_NO_SYNC": "1",
+        "UV_OFFLINE": "1",
     }
+    for name in ("UV_PROJECT_ENVIRONMENT", "PYTHONPATH", "PYTHON_KEYRING_BACKEND"):
+        if value := os.environ.get(name):
+            minimal_env[name] = value
 
     # 1. Portable plugin/mcp_config.json launcher finds uv + repo and runs harness-mcp --help
     #    both when ${PLUGIN_ROOT} is expanded in args AND when passed unexpanded via env from an

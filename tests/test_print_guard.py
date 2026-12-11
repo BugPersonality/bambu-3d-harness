@@ -19,6 +19,7 @@ from harness.contracts import (
     ReviewEvidenceHashes,
     ReviewVerdict,
     Severity,
+    SlicerQAReport,
     StagedPrintTicket,
     VqaCheckItem,
 )
@@ -34,10 +35,13 @@ from harness.guards import (
 from harness.guards.print_guard import Tier3ReviewWaiver
 from harness.guards.review_guard import CANONICAL_RENDER_SHEETS
 from harness.printer import MockP2SAdapter, default_p2s_ams_trays
+from harness.printer.telemetry import parse_p2s_telemetry_payload
 from harness.project import create_project, next_iteration
+from harness.selection import view_revision
 from tests.factories import (
     full_checklist_ack,
     idle_telemetry,
+    log_valid_pass_review,
     populate_valid_iteration,
     write_real_png,
 )
@@ -61,6 +65,7 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
         proj_dir,
         CriticReviewRecord(
             iteration="v001",
+            view_revision=view_revision(v1, "default"),
             verdict=ReviewVerdict.PASS,
             summary="Verified PETG-CF bracket",
             blind_read_description=(
@@ -90,6 +95,7 @@ def staged_petg_cf_ticket(tmp_path: Path) -> tuple[Path, Path, dict[str, Any], S
 
 
 def test_print_guard_happy_path_and_one_byte_plate_tamper(
+    tmp_path: Path,
     staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
 ) -> None:
     _proj_dir, _v1, art, ticket = staged_petg_cf_ticket
@@ -108,9 +114,11 @@ def test_print_guard_happy_path_and_one_byte_plate_tamper(
     # ADVERSARIAL 1: Modify plate.gcode.3mf by 1 single byte after staging -> HARD BLOCK!
     original_bytes = art["plate_path"].read_bytes()
     tampered_bytes = original_bytes[:-1] + bytes([original_bytes[-1] ^ 0x01])
-    art["plate_path"].write_bytes(tampered_bytes)
+    # Staging now locks the original, so present a damaged copy to the adapter gate.
+    damaged = tmp_path / IterationFiles.PLATE_GCODE_3MF
+    damaged.write_bytes(tampered_bytes)
     tamper_res = verify_print_execution(
-        ticket, art["plate_path"], full_checklist_ack(), idle_telemetry()
+        ticket, damaged, full_checklist_ack(), idle_telemetry()
     )
     assert tamper_res.allowed is False
     assert any("SHA-256 mismatch" in r for r in tamper_res.reasons)
@@ -140,6 +148,7 @@ def test_print_guard_blocks_partial_checklist(
     ("telemetry_overrides", "expected_reason_fragment"),
     [
         ({"state": PrinterRunState.RUNNING}, None),
+        ({"ams_dry_time_remaining_min": 1, "has_external_24v_adapter": False}, "24V/4A"),
         ({"nozzle_diameter_mm": 0.6}, None),
         ({"plate_type": "smooth_pei"}, None),
         (
@@ -157,7 +166,7 @@ def test_print_guard_blocks_partial_checklist(
         ),
         ({"ams_trays": []}, "Required AMS slot"),
     ],
-    ids=["printer_running", "nozzle_0_6", "smooth_pei", "critical_hms", "empty_ams_trays"],
+    ids=["running", "drying", "nozzle_0_6", "smooth_pei", "critical_hms", "empty_ams_trays"],
 )
 def test_print_guard_blocks_preflight_telemetry_violations(
     staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
@@ -247,6 +256,90 @@ def test_print_guard_blocks_bad_tickets_mixed_materials_and_adversarial_staging(
     )
     with pytest.raises(PrintGuardError, match="escapes v002"):
         stage_print_job(proj_dir, "v002", require_tier3_pass=False)
+
+
+@pytest.mark.parametrize(
+    ("sliced", "required"),
+    [([1, 2], [254]), ([1], [2]), ([1], []), ([1, 2], [1])],
+)
+def test_staging_rejects_omitted_or_redirected_slicer_slots(
+    tmp_path: Path, sliced: list[int], required: list[int]
+) -> None:
+    project = create_project(slug="redirect", goal="test", repo_root=tmp_path)
+    folder = next_iteration(project, summary="tested", repo_root=tmp_path)
+    populate_valid_iteration(project, folder)
+    report_path = folder / IterationFiles.QA_SLICE
+    report = SlicerQAReport.model_validate_json(report_path.read_bytes())
+    report.filament_slots = sliced
+    report.filament_usage = [
+        report.filament_usage[0].model_copy(update={"slot": slot, "used_g": 16.0 / len(sliced)})
+        for slot in sliced
+    ]
+    report_path.write_text(report.model_dump_json())
+    log_valid_pass_review(project, folder)
+    with pytest.raises(PrintGuardError, match=r"omit slicer slots|slot 254"):
+        stage_print_job(project, folder.name, {"required_ams_slots": required})
+    assert not (project / "prints/p001/staged.json").exists()
+
+
+def test_extra_slots_cannot_change_the_selected_ams_and_only_one_filament_can_use_vt(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    project, folder, art, ticket = staged_petg_cf_ticket
+    telemetry = idle_telemetry(
+        primary_ams_id=1,
+        ams_trays=[
+            AmsTrayInfo(ams_id=0, slot=4, material_type="PETG-CF"),
+            AmsTrayInfo(ams_id=1, slot=4, present=False),
+            AmsTrayInfo(ams_id=1, slot=2, material_type="PETG-CF"),
+        ],
+        vt_tray=AmsTrayInfo(slot=254, material_type="PETG-CF"),
+    )
+    extra = stage_print_job(project, folder.name, {"required_ams_slots": [4, 6]})
+    assert extra.filament_slots == [4]
+    gate = verify_print_execution(extra, art["plate_path"], full_checklist_ack(), telemetry)
+    assert not gate.allowed and any("slot 4" in reason for reason in gate.reasons)
+
+    adapter = MockP2SAdapter(ams_trays=[
+        AmsTrayInfo(slot=4, material_type="PETG-CF"),
+        AmsTrayInfo(slot=6, material_type="PLA"),
+    ])
+    assert adapter.start_print(extra, art["plate_path"], full_checklist_ack()).allowed
+    assert adapter.command_log[-1]["ams_mapping"] == [-1, -1, -1, 3]
+
+    external = stage_print_job(project, folder.name, {"required_ams_slots": [254]})
+    assert verify_print_execution(
+        external, art["plate_path"], full_checklist_ack(), telemetry
+    ).allowed
+    for changed in (
+        external.model_copy(update={"filament_slots": [1, 2]}),
+        ticket.model_copy(update={"required_ams_slots": [2]}),
+    ):
+        assert not verify_print_execution(
+            changed, art["plate_path"], full_checklist_ack(), telemetry
+        ).allowed
+
+
+def test_drying_on_secondary_unit_interlocks_print_without_external_power(
+    staged_petg_cf_ticket: tuple[Path, Path, dict[str, Any], StagedPrintTicket],
+) -> None:
+    _, _, art, ticket = staged_petg_cf_ticket
+    snapshot = parse_p2s_telemetry_payload(
+        {
+            "gcode_state": "IDLE",
+            "nozzle_diameter": 0.4,
+            "ams": {"ams": [
+                {"id": "0", "dry_time": 0, "tray": [{"id": "3", "tray_type": "PETG-CF"}]},
+                {"id": "1", "dry_time": "40"},
+            ]},
+        }
+    )
+    assert snapshot.primary_ams_id == 0
+    assert snapshot.ams_dry_time_remaining_min == 40
+    gate = verify_print_execution(ticket, art["plate_path"], full_checklist_ack(), snapshot)
+    assert not gate.allowed and any("24V/4A" in reason for reason in gate.reasons)
+    powered = snapshot.model_copy(update={"has_external_24v_adapter": True})
+    assert verify_print_execution(ticket, art["plate_path"], full_checklist_ack(), powered).allowed
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +495,7 @@ def _petg_only_trays() -> list[AmsTrayInfo]:
             65.0,
             8.0,
             [
+                *_petg_only_trays()[:3],
                 AmsTrayInfo(
                     slot=4, present=True, material_type="PETG", tray_sub_brands="Generic PETG"
                 )
@@ -413,11 +507,11 @@ def _petg_only_trays() -> list[AmsTrayInfo]:
             True,
             (),
         ),
-        # 14a. N3: Boundary 48.0 C allowed with PLA loaded
+        # 14a. Boundary 48.0 C allowed with no lower reported spool limit
         (
             48.0,
             6.0,
-            default_p2s_ams_trays(),
+            [AmsTrayInfo(slot=1, material_type="PLA", drying_temp_c=48)],
             False,
             False,
             PrinterRunState.IDLE,
@@ -523,7 +617,7 @@ def test_validate_ams_drying_edge_types_boundary_48_01_and_stage_ticket() -> Non
     assert res_str_adapter.allowed is False
     assert any("24V/4A" in r for r in res_str_adapter.reasons)
 
-    # 14b. N3: 48.01 C blocked with precise formatting & empty-tray warning
+    # 14b. Even human confirmation cannot replace missing live tray telemetry.
     res_4801 = validate_ams_drying(
         temp_c=48.01,
         duration_h=6.0,
@@ -534,7 +628,83 @@ def test_validate_ams_drying_edge_types_boundary_48_01_and_stage_ticket() -> Non
     )
     assert res_4801.allowed is False
     assert any("48.01" in r for r in res_4801.reasons)
-    assert any("No AMS tray telemetry" in w for w in res_4801.warnings)
+    assert any("No tray telemetry" in reason for reason in res_4801.reasons)
+
+
+@pytest.mark.parametrize(
+    ("temp_c", "trays", "state", "adapter", "reason"),
+    [
+        (65.01, _petg_only_trays(), "IDLE", True, "65"),
+        (85.0, _petg_only_trays(), "IDLE", False, "65"),
+        (48.01, [], "IDLE", False, "No tray telemetry"),
+        (50.0, [AmsTrayInfo(slot=1, material_type="mystery")], "IDLE", True, "unknown"),
+        (50.0, [AmsTrayInfo(slot=254, material_type="PETG")], "IDLE", True, "No tray"),
+        (65.0, [AmsTrayInfo(slot=1, material_type="PETG", drying_temp_c=55)], "IDLE", True, "55"),
+        (48.0, default_p2s_ams_trays(), "IDLE", True, "45"),
+        (45.0, _petg_only_trays(), "FINISH", False, "IDLE"),
+        (45.0, _petg_only_trays(), "FAILED", True, "FAILED"),
+        (45.0, _petg_only_trays(), "UNKNOWN", True, "UNKNOWN"),
+    ],
+)
+def test_dryer_never_overrides_limits_with_confirmation(
+    temp_c: float, trays: list[AmsTrayInfo], state: str, adapter: bool, reason: str
+) -> None:
+    gate = validate_ams_drying(temp_c, 8, trays, True, adapter, state)
+    assert not gate.allowed
+    assert any(reason in message for message in gate.reasons)
+
+
+@pytest.mark.parametrize(("material", "temp"), [("petg_cf", 65.01), ("tpu", 49), ("???", 65)])
+def test_cannot_stage_unsupported_drying_profile(material: str, temp: float) -> None:
+    with pytest.raises(ValueError):
+        stage_ams_dry(material, temp, 8)
+
+
+@pytest.mark.parametrize(
+    "trays",
+    [
+        _petg_only_trays()[3:],
+        [*_petg_only_trays()[1:], AmsTrayInfo(slot=2, present=False)],
+        [*_petg_only_trays(), AmsTrayInfo(slot=4, present=False)],
+        [*_petg_only_trays()[1:], AmsTrayInfo(ams_id=1, slot=1, present=False)],
+        [*_petg_only_trays()[1:], AmsTrayInfo(slot=254, present=False)],
+    ],
+    ids=["one-slot", "duplicate", "extra", "another-unit", "external-spool"],
+)
+def test_hot_drying_requires_all_four_physical_trays(trays: list[AmsTrayInfo]) -> None:
+    gate = validate_ams_drying(65, 8, trays, True, True, "IDLE", ams_id=0)
+    assert not gate.allowed
+    assert any("all four slots" in reason for reason in gate.reasons)
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [None, {}, {"id": "oops"}, {"id": 2.5}, {"id": 2, "present": "?"},
+     {"id": 2, "present": False, "tray_type": "PLA", "remain": 80}],
+)
+def test_damaged_tray_is_not_an_empty_tray(damaged: object) -> None:
+    def can_dry(tray: object, unit: str = "0") -> bool:
+        rows = [{"id": 0}, {"id": 1, "present": False}, tray, {"id": 3, "tray_type": "PETG"}]
+        snapshot = parse_p2s_telemetry_payload(
+            {"gcode_state": "IDLE", "ams": {"ams": [{"id": unit, "tray": rows}]}}
+        )
+        return validate_ams_drying(
+            65, 8, snapshot.ams_trays, True, False, snapshot.state, ams_id=0
+        ).allowed
+
+    assert can_dry({"id": 2, "present": False})
+    assert not can_dry(damaged)
+    assert not can_dry({"id": 2}, unit="unknown")
+
+
+def test_spool_temperature_applies_even_below_pla_limit() -> None:
+    trays = [
+        AmsTrayInfo(ams_id=0, slot=1, material_type="PLA", drying_temp_c=45),
+        AmsTrayInfo(ams_id=0, slot=2, present=False, drying_temp_c=40),
+        AmsTrayInfo(ams_id=1, slot=1, material_type="PLA", drying_temp_c=40),
+    ]
+    assert validate_ams_drying(45, 8, trays, True, False, "IDLE", ams_id=0).allowed
+    assert not validate_ams_drying(46, 8, trays, True, False, "IDLE", ams_id=0).allowed
 
 
 # ---------------------------------------------------------------------------
@@ -618,9 +788,16 @@ def test_print_guard_plate_aliases_explicit_mismatch_primary_ams_and_app_pause(
     ams1_trays = [
         AmsTrayInfo(ams_id=0, slot=1, present=False),
         AmsTrayInfo(ams_id=1, slot=1, present=True, material_type="PETG-CF"),
+        *(AmsTrayInfo(ams_id=1, slot=slot, present=False) for slot in (2, 3, 4)),
     ]
     tel_ams1 = idle_telemetry(primary_ams_id=1, ams_trays=ams1_trays)
-    slot1_ticket = ticket.model_copy(update={"required_ams_slots": [1]})
+    slot1_ticket = ticket.model_copy(
+        update={
+            "required_ams_slots": [1],
+            "filament_slots": [1],
+            "filament_usage": [ticket.filament_usage[0].model_copy(update={"slot": 1})],
+        }
+    )
     assert (
         verify_print_execution(
             slot1_ticket, art["plate_path"], full_checklist_ack(), tel_ams1
@@ -640,9 +817,7 @@ def test_print_guard_plate_aliases_explicit_mismatch_primary_ams_and_app_pause(
         ).allowed
         is True
     )
-    mock_ams1 = MockP2SAdapter(
-        ams_trays=[AmsTrayInfo(ams_id=1, slot=1, present=True, material_type="PETG-CF")]
-    )
+    mock_ams1 = MockP2SAdapter(ams_trays=ams1_trays)
     mock_ams1._telemetry = mock_ams1._telemetry.model_copy(update={"primary_ams_id": 1})
     dry_ams1 = mock_ams1.start_ams_drying(
         temp_c=65.0, duration_h=8.0, human_pla_removed_confirmed=True

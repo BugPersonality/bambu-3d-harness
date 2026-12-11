@@ -328,6 +328,9 @@ async def test_stage_print_job_no_bypass_auto_locks_and_waiver_t1_only(
             assert waive_data["waived"] is True
             assert waive_data["iteration_locked"] is True
             ticket_b_id = waive_data["ticket_id"]
+            from harness.printer.submission import print_selection, read_print_ticket
+
+            selection = print_selection(read_print_ticket(proj_b, ticket_b_id))
             assert any(ctx.action == "app_waive_tier3_review" for ctx in touch_prompts)
             assert any(item.target == "v001" for item in load_project_state(proj_b).locked)
             assert any(e.event_type == "tier3_waived" for e in read_ledger(proj_b))
@@ -336,6 +339,7 @@ async def test_stage_print_job_no_bypass_auto_locks_and_waiver_t1_only(
                 "/api/ui-actions/app_start_print",
                 headers=hdrs,
                 json={
+                    **selection,
                     "project_id": pid_b,
                     "print_id": ticket_b_id,
                     "checklist_ack": full_checklist_ack_dict(),
@@ -344,7 +348,8 @@ async def test_stage_print_job_no_bypass_auto_locks_and_waiver_t1_only(
             assert start_resp.status_code == 200
             start_data = start_resp.json()["structuredContent"]
             assert start_data["ok"] is True
-            assert start_data["started"] is True
+            assert start_data["started"] is False
+            assert start_data["submission_status"] == "simulated"
             assert any("waived for T1_express" in w for w in start_data["warnings"])
 
 

@@ -16,19 +16,20 @@ from __future__ import annotations
 
 import fcntl
 import json
+import math
 import os
-import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Protocol, runtime_checkable
+from typing import Annotated, Any, Final, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
 from pydantic import Field, field_validator, model_validator
 
 from harness.contracts import HarnessModel, normalize_material_id, utc_now
+from harness.io_atomic import atomic_write_text
 
 MIN_AMS_SLOT: Final[int] = 1
 MAX_AMS_SLOT: Final[int] = 16
@@ -36,7 +37,8 @@ VT_TRAY_SLOT: Final[int] = 254
 SPOOLMAN_URL_ENV: Final[str] = "HARNESS_SPOOLMAN_URL"
 LOCAL_SPOOL_STORE_ENV: Final[str] = "HARNESS_SPOOL_STORE_PATH"
 DEFAULT_SPOOLMAN_TIMEOUT_S: Final[float] = 3.0
-_STORE_SCHEMA_VERSION: Final[int] = 1
+_STORE_SCHEMA_VERSION: Final[int] = 2
+Amount = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 def is_valid_ams_slot(slot: int) -> bool:
@@ -88,6 +90,20 @@ def default_local_spool_store_path() -> Path:
     return (Path.home() / ".local" / "share" / "3d-harness" / "spools.json").resolve()
 
 
+class Reservation(HarnessModel):
+    plate_sha256: str
+    slots: list[int]
+    required_g: Amount
+
+
+class Consumption(HarnessModel):
+    grams: Amount | None
+    cost_rub: Amount | None = None
+    purchase_rub: Amount | None = None
+    purchase_net_g: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recorded_at: datetime = Field(default_factory=utc_now)
+
+
 class SpoolRecord(HarnessModel):
     """Canonical filament spool inventory record across Spoolman and local JSON stores."""
 
@@ -97,9 +113,18 @@ class SpoolRecord(HarnessModel):
     name: str = ""
     color_name: str = ""
     color_hex: str = Field(default="#D9DEE6", pattern=r"^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$")
-    remaining_weight_g: float = Field(ge=0.0)
-    initial_weight_g: float = Field(default=1000.0, gt=0.0)
-    used_weight_g: float = Field(default=0.0, ge=0.0)
+    remaining_weight_g: Amount | None = None
+    upper_weight_g: Amount | None = None
+    interval_width_g: Amount | None = None
+    initial_weight_g: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    used_weight_g: Amount = 0
+    price_rub: Amount | None = None
+    tare_g: Amount | None = None
+    stock_source: str = "unknown"
+    stock_at: datetime | None = None
+    filament_id: int | None = Field(default=None, gt=0)
+    reservations: dict[str, Reservation] = Field(default_factory=dict)
+    consumption: dict[str, Consumption] = Field(default_factory=dict)
     ams_slot: int | None = None
     tray_uuid: str | None = None
     archived: bool = False
@@ -128,9 +153,39 @@ class SpoolRecord(HarnessModel):
 
     @model_validator(mode="after")
     def _sync_weights(self) -> SpoolRecord:
-        if self.remaining_weight_g > self.initial_weight_g:
-            self.initial_weight_g = self.remaining_weight_g
+        low, high = self.remaining_weight_g, self.upper_weight_g
+        if high is not None and (low is None or high < low):
+            raise ValueError("Invalid remaining weight interval")
+        if self.initial_weight_g is not None and (high or low or 0) > self.initial_weight_g:
+            raise ValueError("Remaining weight exceeds original net weight")
         return self
+
+    @property
+    def needs_reconciliation(self) -> bool:
+        return any(event.grams is None for event in self.consumption.values())
+
+    @property
+    def stock_uncertain(self) -> bool:
+        # A newer weighing settles stock but cannot tell us each aborted job's share.
+        return self.stock_source == "legacy_unverified" or any(
+            event.grams is None and (not self.stock_at or event.recorded_at >= self.stock_at)
+            for event in self.consumption.values()
+        )
+
+    def apply_delta(self, grams: float) -> None:
+        """Preserve the measured interval even when its lower end hits zero."""
+        if self.remaining_weight_g is not None:
+            if self.upper_weight_g is None:
+                self.remaining_weight_g = max(0, round(self.remaining_weight_g - grams, 4))
+            else:
+                if self.interval_width_g is None:
+                    self.interval_width_g = self.upper_weight_g - self.remaining_weight_g
+                self.upper_weight_g = max(0, round(self.upper_weight_g - grams, 4))
+                self.remaining_weight_g = max(
+                    0, round(self.upper_weight_g - self.interval_width_g, 4)
+                )
+        self.used_weight_g = max(0, round(self.used_weight_g + grams, 4))
+        self.updated_at = utc_now()
 
 
 class SpoolConsumptionEvent(HarnessModel):
@@ -159,6 +214,7 @@ class SpoolDeductionResult(HarnessModel):
     backend: str
     progress_pct: float = Field(ge=0.0, le=100.0)
     early_stop: bool
+    needs_reconciliation: bool = False
     total_planned_grams: float = Field(ge=0.0)
     total_deducted_grams: float = Field(ge=0.0)
     events: list[SpoolConsumptionEvent] = Field(default_factory=list)
@@ -227,9 +283,7 @@ def _parse_spoolman_spool(payload: Mapping[str, Any]) -> SpoolRecord:
     filament_map: Mapping[str, Any] = filament if isinstance(filament, Mapping) else {}
     vendor_obj = filament_map.get("vendor")
     vendor_name = (
-        str(vendor_obj.get("name", "Bambu Lab"))
-        if isinstance(vendor_obj, Mapping)
-        else "Bambu Lab"
+        str(vendor_obj.get("name", "Bambu Lab")) if isinstance(vendor_obj, Mapping) else "Bambu Lab"
     )
 
     raw_extra = payload.get("extra")
@@ -257,21 +311,18 @@ def _parse_spoolman_spool(payload: Mapping[str, Any]) -> SpoolRecord:
             tray_uuid = candidate.strip()
             break
 
-    initial_w = float(
-        payload.get("initial_weight")
-        or filament_map.get("weight")
-        or 1000.0
-    )
-    if initial_w <= 0.0:
-        initial_w = 1000.0
+    net = payload.get("initial_weight") or filament_map.get("weight")
+    initial_w = float(net) if net and float(net) > 0 else None
     used_w = max(0.0, float(payload.get("used_weight") or 0.0))
     remaining_raw = payload.get("remaining_weight")
     if remaining_raw is not None:
         remaining_w = max(0.0, float(remaining_raw))
-    else:
+    elif initial_w is not None and payload.get("used_weight") is not None:
         remaining_w = max(0.0, initial_w - used_w)
+    else:
+        remaining_w = None
 
-    material_raw = str(filament_map.get("material") or filament_map.get("name") or "pla_basic")
+    material_raw = str(filament_map.get("material") or filament_map.get("name") or "unknown")
     color_hex = _normalize_hex_color(filament_map.get("color_hex"))
     name = str(filament_map.get("name") or "")
     color_name = str(extra_decoded.get("color_name") or name)
@@ -294,7 +345,11 @@ def _parse_spoolman_spool(payload: Mapping[str, Any]) -> SpoolRecord:
         color_name=color_name,
         color_hex=color_hex,
         remaining_weight_g=remaining_w,
-        initial_weight_g=max(initial_w, remaining_w),
+        initial_weight_g=initial_w,
+        filament_id=filament_map.get("id"),
+        tare_g=payload.get("spool_weight"),
+        stock_source="spoolman" if remaining_w is not None else "unknown",
+        stock_at=updated_at,
         used_weight_g=used_w,
         ams_slot=ams_slot,
         tray_uuid=tray_uuid,
@@ -327,9 +382,7 @@ class SpoolmanHttpAdapter:
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get(SPOOLMAN_URL_ENV, "")
         if not raw_url.strip():
-            raise ValueError(
-                f"Spoolman base URL not provided and {SPOOLMAN_URL_ENV} is unset"
-            )
+            raise ValueError(f"Spoolman base URL not provided and {SPOOLMAN_URL_ENV} is unset")
         if timeout_s <= 0.0:
             raise ValueError(f"timeout_s must be positive, got {timeout_s}")
 
@@ -426,9 +479,7 @@ class SpoolmanHttpAdapter:
         return None
 
     def upsert_spool(self, spool: SpoolRecord) -> SpoolRecord:
-        extra_payload: dict[str, str] = {
-            str(k): json.dumps(v) for k, v in spool.extra.items()
-        }
+        extra_payload: dict[str, str] = {str(k): json.dumps(v) for k, v in spool.extra.items()}
         if spool.ams_slot is not None:
             extra_payload["ams_slot"] = json.dumps(spool.ams_slot)
         if spool.tray_uuid is not None:
@@ -437,13 +488,20 @@ class SpoolmanHttpAdapter:
             extra_payload["color_name"] = json.dumps(spool.color_name)
 
         body: dict[str, Any] = {
-            "remaining_weight": round(spool.remaining_weight_g, 3),
-            "initial_weight": round(spool.initial_weight_g, 3),
-            "used_weight": round(spool.used_weight_g, 3),
             "archived": spool.archived,
             "extra": extra_payload,
         }
-        existing = self.get_spool(spool.spool_id)
+        if spool.initial_weight_g is not None:
+            body["initial_weight"] = round(spool.initial_weight_g, 3)
+        if spool.remaining_weight_g is not None:
+            if spool.upper_weight_g is not None or spool.needs_reconciliation:
+                raise ValueError("Reconcile remaining weight before updating Spoolman")
+            body["remaining_weight"] = round(spool.remaining_weight_g, 3)
+        elif spool.used_weight_g:
+            body["used_weight"] = round(spool.used_weight_g, 3)
+        if spool.filament_id is not None:
+            body["filament_id"] = spool.filament_id
+        existing = self.get_spool(spool.spool_id) if spool.spool_id.isdecimal() else None
         if existing is not None:
             resp = self._client.patch(
                 self._url(f"/api/v1/spool/{spool.spool_id}"),
@@ -451,6 +509,8 @@ class SpoolmanHttpAdapter:
                 timeout=self._timeout_s,
             )
         else:
+            if spool.filament_id is None:
+                raise ValueError("Creating a Spoolman spool requires filament_id")
             resp = self._client.post(
                 self._url("/api/v1/spool"),
                 json=body,
@@ -469,7 +529,7 @@ class SpoolmanHttpAdapter:
         *,
         note: str | None = None,
     ) -> SpoolRecord:
-        if used_grams < 0.0:
+        if not math.isfinite(used_grams) or used_grams < 0.0:
             raise ValueError(f"used_grams must be non-negative, got {used_grams}")
         clean_id = str(spool_id).strip()
         if not clean_id:
@@ -481,8 +541,6 @@ class SpoolmanHttpAdapter:
             return existing
 
         payload: dict[str, Any] = {"use_weight": round(float(used_grams), 4)}
-        if note:
-            payload["note"] = note
         resp = self._client.put(
             self._url(f"/api/v1/spool/{clean_id}/use"),
             json=payload,
@@ -522,8 +580,7 @@ class LocalJsonSpoolStore:
 
     def _ensure_private_dir(self) -> None:
         parent = self._store_path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(parent, 0o700)
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -539,23 +596,41 @@ class LocalJsonSpoolStore:
         finally:
             os.close(fd)
 
-    def _read_records_unlocked(self) -> dict[str, SpoolRecord]:
+    def snapshot(self) -> dict[str, SpoolRecord]:
+        """One atomic file generation, without creating directories or a lock file."""
         if not self._store_path.is_file():
             return {}
         raw_text = self._store_path.read_text(encoding="utf-8")
-        if not raw_text.strip():
-            return {}
         data = json.loads(raw_text)
-        if not isinstance(data, Mapping):
+        if not isinstance(data, Mapping) or data.get("schema_version", 1) not in (
+            1,
+            _STORE_SCHEMA_VERSION,
+        ):
             raise ValueError(f"Corrupt spool store JSON (expected object): {self._store_path}")
-        raw_spools = data.get("spools", [])
+        raw_spools = data.get("spools")
         if not isinstance(raw_spools, list):
             raise ValueError(f"Corrupt spool store JSON ('spools' not list): {self._store_path}")
         out: dict[str, SpoolRecord] = {}
         for item in raw_spools:
             rec = SpoolRecord.model_validate(item)
+            if data.get("schema_version", 1) == 1:
+                # v1 may have inferred the net and remaining grams from a default 1 kg.
+                rec.stock_source = "legacy_unverified"
+                if rec.initial_weight_g is not None:
+                    rec.extra["legacy_net_hint_g"] = rec.initial_weight_g
+                    rec.initial_weight_g = None
+            if rec.spool_id in out:
+                raise ValueError(f"Duplicate spool {rec.spool_id}")
             out[rec.spool_id] = rec
         return out
+
+    @contextmanager
+    def edit(self) -> Iterator[dict[str, SpoolRecord]]:
+        """Commit a complete multi-spool operation or leave the previous snapshot intact."""
+        with self._locked():
+            records = self.snapshot()
+            yield records
+            self._write_records_unlocked(records)
 
     def _write_records_unlocked(self, records: Mapping[str, SpoolRecord]) -> None:
         self._ensure_private_dir()
@@ -563,39 +638,21 @@ class LocalJsonSpoolStore:
             "schema_version": _STORE_SCHEMA_VERSION,
             "updated_at": utc_now().isoformat(),
             "spools": [
-                rec.model_dump(mode="json")
+                SpoolRecord.model_validate(rec.model_dump()).model_dump(mode="json")
                 for _, rec in sorted(records.items(), key=lambda kv: kv[0])
             ],
         }
         serialized = json.dumps(payload, indent=2, sort_keys=True) + "\n"
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{self._store_path.name}.",
-            suffix=".tmp",
-            dir=str(self._store_path.parent),
-        )
-        tmp_path = Path(tmp_name)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(serialized)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_path, self._store_path)
-            os.chmod(self._store_path, 0o600)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        atomic_write_text(self._store_path, serialized)
 
     def list_spools(self, *, include_archived: bool = False) -> list[SpoolRecord]:
-        with self._locked():
-            records = list(self._read_records_unlocked().values())
+        records = list(self.snapshot().values())
         if not include_archived:
             records = [r for r in records if not r.archived]
         return sorted(records, key=lambda r: (r.ams_slot is None, r.ams_slot or 999, r.spool_id))
 
     def get_spool(self, spool_id: str) -> SpoolRecord | None:
-        with self._locked():
-            return self._read_records_unlocked().get(str(spool_id))
+        return self.snapshot().get(str(spool_id))
 
     def find_spool_by_slot(self, ams_slot: int) -> SpoolRecord | None:
         slot = validate_ams_slot(ams_slot)
@@ -614,16 +671,19 @@ class LocalJsonSpoolStore:
         return None
 
     def upsert_spool(self, spool: SpoolRecord) -> SpoolRecord:
-        with self._locked():
-            records = self._read_records_unlocked()
+        with self.edit() as records:
+            previous = records.get(spool.spool_id)
+            if previous and previous.updated_at != spool.updated_at:
+                raise ValueError("Stale spool update, reload first")
             # Ensure at most one active spool claims a given physical AMS slot
             if spool.ams_slot is not None and not spool.archived:
                 for sid, existing in list(records.items()):
                     if sid != spool.spool_id and existing.ams_slot == spool.ams_slot:
-                        records[sid] = existing.model_copy(update={"ams_slot": None})
+                        records[sid] = existing.model_copy(
+                            update={"ams_slot": None, "updated_at": utc_now()}
+                        )
             updated = spool.model_copy(update={"updated_at": utc_now()})
             records[updated.spool_id] = updated
-            self._write_records_unlocked(records)
             return updated
 
     def consume_spool(
@@ -633,32 +693,31 @@ class LocalJsonSpoolStore:
         *,
         note: str | None = None,
     ) -> SpoolRecord:
-        if used_grams < 0.0:
+        return self.consume_once(spool_id, used_grams, note)[0]
+
+    def consume_once(
+        self, spool_id: str, used_grams: float, note: str | None
+    ) -> tuple[SpoolRecord, bool]:
+        if not math.isfinite(used_grams) or used_grams < 0.0:
             raise ValueError(f"used_grams must be non-negative, got {used_grams}")
         clean_id = str(spool_id).strip()
-        with self._locked():
-            records = self._read_records_unlocked()
+        with self.edit() as records:
             current = records.get(clean_id)
             if current is None:
                 raise KeyError(f"Spool {clean_id!r} not found in local store {self._store_path}")
             if used_grams == 0.0:
-                return current
-            new_remaining = max(0.0, round(current.remaining_weight_g - used_grams, 4))
-            new_used = round(current.used_weight_g + used_grams, 4)
-            new_extra = dict(current.extra)
+                return current, False
             if note:
-                new_extra["last_consumption_note"] = note
-            updated = current.model_copy(
-                update={
-                    "remaining_weight_g": new_remaining,
-                    "used_weight_g": new_used,
-                    "extra": new_extra,
-                    "updated_at": utc_now(),
-                }
-            )
-            records[clean_id] = updated
-            self._write_records_unlocked(records)
-            return updated
+                key = f"legacy:{note}"
+                prior = current.consumption.get(key)
+                if prior:
+                    if prior.grams != used_grams:
+                        raise ValueError("Conflicting consumption for this attempt")
+                    return current, False
+                current.consumption[key] = Consumption(grams=used_grams)
+                current.extra["last_consumption_note"] = note
+            current.apply_delta(used_grams)
+            return current, True
 
 
 def create_default_spool_backend(
@@ -675,9 +734,7 @@ def create_default_spool_backend(
     :class:`LocalJsonSpoolStore`.
     """
     configured_url = (
-        spoolman_url
-        if spoolman_url is not None
-        else os.environ.get(SPOOLMAN_URL_ENV, "").strip()
+        spoolman_url if spoolman_url is not None else os.environ.get(SPOOLMAN_URL_ENV, "").strip()
     )
     if configured_url:
         try:
@@ -706,12 +763,20 @@ def _resolve_spool_for_slot(
     tray_uuid = slot_to_tray_uuid.get(slot) if slot_to_tray_uuid else None
     if slot_to_spool_id and slot in slot_to_spool_id:
         rec = backend.get_spool(slot_to_spool_id[slot])
-        if rec is not None:
-            return rec, rec.tray_uuid or tray_uuid
+        if rec is None or rec.archived:
+            return None, tray_uuid
+        if tray_uuid and (rec.tray_uuid or "").casefold() != tray_uuid.casefold():
+            raise ValueError("Spool ID conflicts with tray UUID, reconcile after moving spool")
+        return rec, rec.tray_uuid or tray_uuid
     if tray_uuid:
-        rec = backend.find_spool_by_uuid(tray_uuid)
-        if rec is not None:
-            return rec, rec.tray_uuid or tray_uuid
+        matching = [
+            s
+            for s in backend.list_spools()
+            if (s.tray_uuid or "").casefold() == tray_uuid.casefold()
+        ]
+        if len(matching) > 1:
+            raise ValueError("Multiple spools claim the same tray UUID")
+        return (matching[0] if matching else None), tray_uuid
     rec = backend.find_spool_by_slot(slot)
     if rec is not None:
         return rec, rec.tray_uuid or tray_uuid
@@ -745,7 +810,7 @@ def deduct_print_consumption(
     for raw_slot, grams in planned_grams_by_slot.items():
         slot = validate_ams_slot(raw_slot)
         grams_f = float(grams)
-        if grams_f < 0.0:
+        if not math.isfinite(grams_f) or grams_f < 0.0:
             raise ValueError(f"Planned grams for slot {slot} must be non-negative, got {grams_f}")
         validated_planned[slot] = grams_f
 
@@ -766,6 +831,8 @@ def deduct_print_consumption(
             f"{progress_pct:.1f}% with no observed active_trays; zero filament deducted "
             "to avoid charging untouched spools."
         )
+    elif early_stop:
+        warnings.append("Partial progress is an estimate. Reconcile consumption by weighing.")
 
     total_planned = round(sum(validated_planned.values()), 4)
     total_deducted = 0.0
@@ -850,7 +917,22 @@ def deduct_print_consumption(
             continue
 
         try:
-            updated = backend.consume_spool(spool.spool_id, deduct_g, note=note)
+            if isinstance(backend, LocalJsonSpoolStore):
+                updated, applied = backend.consume_once(spool.spool_id, deduct_g, note)
+                if not applied:
+                    events.append(
+                        SpoolConsumptionEvent(
+                            ams_slot=slot,
+                            spool_id=spool.spool_id,
+                            planned_grams=planned_g,
+                            deducted_grams=0,
+                            remaining_weight_g=updated.remaining_weight_g,
+                            skipped_reason="duplicate_attempt",
+                        )
+                    )
+                    continue
+            else:
+                updated = backend.consume_spool(spool.spool_id, deduct_g, note=note)
         except (httpx.HTTPError, OSError, KeyError, ValueError) as exc:
             errors.append(f"Failed deducting {deduct_g:.2f} g from spool {spool.spool_id}: {exc}")
             events.append(
@@ -868,7 +950,7 @@ def deduct_print_consumption(
             )
             continue
 
-        if updated.remaining_weight_g <= 0.0:
+        if updated.remaining_weight_g is not None and updated.remaining_weight_g <= 0.0:
             warnings.append(
                 f"Spool {updated.spool_id} (slot {slot}) reached 0.0 g remaining weight"
             )
@@ -892,6 +974,7 @@ def deduct_print_consumption(
         backend=backend.backend_name,
         progress_pct=float(progress_pct),
         early_stop=early_stop,
+        needs_reconciliation=early_stop or bool(errors) or bool(warnings),
         total_planned_grams=total_planned,
         total_deducted_grams=total_deducted,
         events=events,

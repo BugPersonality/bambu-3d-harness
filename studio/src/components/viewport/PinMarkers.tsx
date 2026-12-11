@@ -5,7 +5,6 @@ import { cadToThreeMm } from "../../lib/coords";
 interface PinMarkersProps {
   pins: FeedbackPin[];
   draftPin: DraftPinState | null;
-  nextPinNumber: number;
   onSelectPin?: (pin: FeedbackPin) => void;
   htmlPortal?: React.RefObject<HTMLElement | null>;
 }
@@ -13,7 +12,6 @@ interface PinMarkersProps {
 export function PinMarkers({
   pins,
   draftPin,
-  nextPinNumber,
   onSelectPin,
   htmlPortal,
 }: PinMarkersProps) {
@@ -64,7 +62,7 @@ export function PinMarkers({
             style={{ pointerEvents: "none" }}
           >
             <div className="h-6 min-w-6 px-1.5 rounded-full bg-pink-500 border-2 border-white text-[10px] font-bold text-white flex items-center justify-center shadow-lg animate-pulse">
-              #{nextPinNumber}
+              +
             </div>
           </Html>
         </group>

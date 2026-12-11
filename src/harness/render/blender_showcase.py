@@ -238,6 +238,7 @@ class BlenderShowcaseResult(HarnessModel):
     output_dir: str
     config_path: str
     rendered_images: list[str] = Field(default_factory=list)
+    scene_path: str | None = None
     message: str = ""
     returncode: int | None = None
     stdout_tail: str = ""
@@ -775,10 +776,13 @@ def resolve_showcase_output_dir(
 
 
 def load_showcase_manifest(manifest_path: Path | str) -> ShowcaseManifest:
-    """Load and validate a JSON :class:`ShowcaseManifest` from disk."""
+    """Load a showcase manifest with mesh paths relative to its directory."""
     resolved = Path(manifest_path).expanduser().resolve()
     raw = json.loads(resolved.read_text(encoding="utf-8"))
-    return ShowcaseManifest.model_validate(raw)
+    manifest = ShowcaseManifest.model_validate(raw)
+    for part in manifest.parts:
+        part.mesh_path = str((resolved.parent / Path(part.mesh_path).expanduser()).resolve())
+    return manifest
 
 
 def resolve_showcase_config(
@@ -813,7 +817,9 @@ def resolve_showcase_config(
     safe_filename = Path(raw_filename).name
     if not safe_filename.lower().endswith(".png"):
         safe_filename = f"{safe_filename}.png"
-    output_image_path = (resolved_out_dir / safe_filename).resolve()
+    output_image_path = resolved_out_dir / safe_filename
+    if output_image_path.is_symlink():
+        raise ValueError("Showcase output image must not be a symbolic link")
 
     # Resolve unified ExplodeConfig with CLI > manifest > default precedence
     m_exp = m.explode
@@ -961,6 +967,7 @@ def render_blender_showcase(
     output_dir: Path | str | None = None,
     blender_bin: Path | str | None = None,
     worker_script: Path | str | None = None,
+    save_scene: bool = False,
     timeout_s: float = DEFAULT_BLENDER_TIMEOUT_S,
     subprocess_runner: SubprocessRunner | None = None,
 ) -> BlenderShowcaseResult:
@@ -978,7 +985,13 @@ def render_blender_showcase(
     )
     out_dir_path = Path(resolved_cfg.output_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
-    config_path = (out_dir_path / SHOWCASE_CONFIG_FILENAME).resolve()
+    scene_path = out_dir_path / "showcase.blend" if save_scene else None
+    config_path = out_dir_path / SHOWCASE_CONFIG_FILENAME
+    out_img = Path(resolved_cfg.output_image_path)
+    if scene_path is not None:
+        for target in (scene_path, out_img, config_path):
+            if target.exists() or target.is_symlink():
+                raise FileExistsError(f"Keep the existing {target}. Choose a new output directory.")
     atomic_write_text(config_path, resolved_cfg.model_dump_json(indent=2) + "\n")
 
     detected_blender = detect_blender_executable(blender_bin)
@@ -1024,6 +1037,9 @@ def render_blender_showcase(
         "--config",
         str(config_path),
     ]
+    if scene_path is not None:
+        cmd.extend(["--scene", str(scene_path)])
+    previous_image = out_img.stat() if out_img.is_file() else None
     runner = subprocess_runner or subprocess.run
     try:
         proc = runner(
@@ -1056,7 +1072,6 @@ def render_blender_showcase(
 
     stdout_tail = (proc.stdout or "")[-2000:]
     stderr_tail = (proc.stderr or "")[-2000:]
-    out_img = Path(resolved_cfg.output_image_path)
 
     if proc.returncode != 0:
         return BlenderShowcaseResult(
@@ -1072,7 +1087,14 @@ def render_blender_showcase(
             stderr_tail=stderr_tail,
         )
 
-    if not out_img.is_file() or out_img.stat().st_size == 0:
+    current_image = out_img.stat() if out_img.is_file() else None
+    if current_image is None or current_image.st_size == 0 or (
+        previous_image is not None
+        and current_image.st_ino == previous_image.st_ino
+        and current_image.st_mtime_ns == previous_image.st_mtime_ns
+        and current_image.st_ctime_ns == previous_image.st_ctime_ns
+        and current_image.st_size == previous_image.st_size
+    ):
         return BlenderShowcaseResult(
             ok=False,
             status="render_failed",
@@ -1080,15 +1102,25 @@ def render_blender_showcase(
             output_dir=str(out_dir_path),
             config_path=str(config_path),
             rendered_images=[],
-            message=f"Blender exited 0 but expected image was not written: {out_img}",
+            message=f"Blender exited 0 but no new showcase image was written: {out_img}",
             returncode=0,
             stdout_tail=stdout_tail,
             stderr_tail=stderr_tail,
         )
 
+    if scene_path is not None and (
+        scene_path.is_symlink() or not scene_path.is_file() or scene_path.stat().st_size == 0
+    ):
+        return BlenderShowcaseResult(
+            ok=False, status="render_failed", blender_path=str(detected_blender),
+            output_dir=str(out_dir_path), config_path=str(config_path),
+            message=f"Blender did not save the requested scene: {scene_path}",
+        )
+
     return BlenderShowcaseResult(
         ok=True,
         status="rendered",
+        scene_path=str(scene_path) if scene_path is not None else None,
         blender_path=str(detected_blender),
         output_dir=str(out_dir_path),
         config_path=str(config_path),

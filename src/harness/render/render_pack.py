@@ -2262,6 +2262,18 @@ def generate_render_pack_for_iteration_dir(
         renders_dir = resolved_iter / IterationFiles.RENDERS_DIR
         is_sub_asset = False
 
+    # MCP holds the project lock during a render. A nested state request would
+    # wait on that same lock. Always hand the renderer its exact asset URL.
+    if project_id and pw_glb_url is None:
+        preview = resolved_iter / IterationFiles.PREVIEW_GLB
+        source = (
+            preview if not is_sub_asset and model_path is None and preview.is_file()
+            else model_file
+        ).resolve()
+        if source.is_relative_to(resolved_iter):
+            relative = source.relative_to(resolved_iter).as_posix()
+            pw_glb_url = f"/projects/{project_id}/iterations/{iteration}/{relative}"
+
     model_sha256: str | None = sha256_file(model_file) if model_file.is_file() else None
     mesh = load_mesh_cad_mm(model_file, process=False)
     verts = np.asarray(mesh.vertices, dtype=np.float64)
@@ -2419,7 +2431,7 @@ def generate_render_pack_for_iteration_dir(
     max_workers = max(2, min(6, os.cpu_count() or 4))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         pw_future: Future[dict[str, Image.Image] | None] | None = None
-        if backend in {"auto", "playwright"} and project_id is not None:
+        if backend in {"auto", "playwright"} and project_id is not None and pw_glb_url:
             asset_root, studio_dir, html_path = _resolve_playwright_paths(
                 resolved_root, project_dir, studio_html_path
             )

@@ -6,9 +6,9 @@ import hashlib
 import inspect
 import json
 import os
-import shutil
 import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -31,23 +31,27 @@ from harness.config import (
 )
 from harness.contracts import (
     CriticReviewRecord,
-    GeometryQAReport,
     IterationParams,
     LedgerEntry,
+    PlateMaterials,
     ProjectPhase,
     ProjectState,
     ReviewVerdict,
     Severity,
     SlicerQAReport,
     VqaCheckItem,
-    utc_now,
 )
-from harness.guards._artifact_proofs import resolve_contained, resolve_iter_artifact
+from harness.guards._artifact_proofs import (
+    is_single_plate_archive,
+    resolve_contained,
+    verify_geometry_qa_artifact,
+)
 from harness.guards.circuit_breaker import (
+    CIRCUIT_BREAKER_FILENAME,
     PROJECT_CUMULATIVE_MILESTONE,
     CircuitBreaker,
     CircuitBreakerDecision,
-    ProjectFailureCap,
+    ProjectBreakers,
     evaluate_human_breaker_unlock,
     format_scoped_milestone,
 )
@@ -61,6 +65,13 @@ from harness.io_atomic import (
     sha256_file,
     validate_png_bytes,
 )
+from harness.mcp.cad_publication import (
+    INCOMPLETE,
+    QATarget,
+    begin_publication,
+    build_inputs,
+    generated_paths,
+)
 from harness.mcp.runtime import (
     HarnessFastMCP,
     error_result,
@@ -72,7 +83,6 @@ from harness.project import (
     ProjectError,
     append_ledger,
     get_iteration_dir,
-    load_project_state,
     next_iteration,
     read_decisions,
     read_ledger,
@@ -80,6 +90,7 @@ from harness.project import (
 )
 from harness.render.render_pack import RENDER_MANIFEST_FILENAME, RENDER_SHEET_NAMES
 from harness.render.render_pack import generate_render_pack as run_render_pack
+from harness.selection import plate_views, verified_slice, view_directory, view_revision
 from harness.studio_state import resolve_strict_project_dir
 from harness.validators.geometry_checks import PLATE_BOUNDS_TOL_MM
 from harness.validators.geometry_qa import run_geometry_qa as run_tier1_geometry_qa
@@ -92,8 +103,6 @@ RenderOnPassLiteral = Literal["never", "python", "auto"]
 CriticVerdictLiteral = Literal["PASS", "CONCERNS", "FAIL"]
 PrintSequenceLiteral = Literal["by layer", "by object"]
 
-CIRCUIT_BREAKER_FILENAME = "circuit-breaker.json"
-
 _CAD_PRIMARY_ARTIFACTS: tuple[str, ...] = (
     IterationFiles.MODEL_STEP,
     IterationFiles.MODEL_STL,
@@ -105,6 +114,7 @@ _CAD_OPTIONAL_ARTIFACTS: tuple[str, ...] = (
     "assembly.glb",
     "assembly.stl",
     "assembly.3mf",
+    "assembly.step",
 )
 _CAD_OUTPUT_NAMES: tuple[str, ...] = (
     IterationFiles.MODEL_PY,
@@ -124,6 +134,7 @@ _STAGE_SKIP_SYMLINK_NAMES: frozenset[str] = frozenset(
         IterationFiles.PARAMS_JSON,
         IterationFiles.RENDERS_DIR,
         "plates",
+        INCOMPLETE,
     }
 )
 _PLATE_ARTIFACT_SUFFIXES: frozenset[str] = frozenset({".glb", ".3mf", ".stl", ".step"})
@@ -144,6 +155,10 @@ class ReviewEvidenceInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    view_revision: str | None = Field(
+        default=None,
+        description="Reviewed Studio view SHA-256 from get_iteration_evidence, required for PASS.",
+    )
     model_sha256: str | None = Field(
         default=None, description="64-hex SHA-256 of the primary model artifact."
     )
@@ -164,52 +179,13 @@ class ReviewEvidenceInput(BaseModel):
     )
 
 
-def _rollback_fresh_iteration(proj_dir: Path, ver: str, iter_dir: Path) -> None:
-    """Remove an unlocked freshly allocated iteration directory and state entry on build failure."""
-    with flock_directory(proj_dir):
-        try:
-            state = load_project_state(proj_dir)
-        except (OSError, ValidationError, ValueError):
-            return
-        if any(item.kind == "iteration" and item.target == ver for item in state.locked):
-            return
-        target_ref = next((ref for ref in state.iterations if ref.version == ver), None)
-        if target_ref is None or target_ref.is_locked:
-            return
-        remaining = [ref for ref in state.iterations if ref.version != ver]
-        new_active = state.active_version
-        if new_active == ver:
-            if target_ref.parent_version and any(
-                ref.version == target_ref.parent_version for ref in remaining
-            ):
-                new_active = target_ref.parent_version
-            else:
-                new_active = remaining[-1].version if remaining else None
-        updated = state.model_copy(
-            update={
-                "iterations": remaining,
-                "active_version": new_active,
-                "updated_at": utc_now(),
-            }
-        )
-        atomic_write_text(
-            proj_dir / ProjectFiles.STATE,
-            updated.model_dump_json(indent=2) + "\n",
-        )
-        if iter_dir.is_dir():
-            shutil.rmtree(iter_dir, ignore_errors=True)
-
-
 def _assert_rebuild_targets_unlocked(proj_dir: Path, iter_dir: Path) -> None:
-    """Verify ``iter_dir`` and all CAD/QA/render rebuild targets are unlocked."""
-    assert_path_unlocked(iter_dir, project_dir=proj_dir)
-    for fname in (
-        *_CAD_OUTPUT_NAMES,
-        IterationFiles.PARAMS_JSON,
-        *_REBUILD_INVALIDATION_FILES,
-    ):
-        assert_path_unlocked(iter_dir / fname, project_dir=proj_dir)
-    assert_path_unlocked(iter_dir / IterationFiles.RENDERS_DIR, project_dir=proj_dir)
+    """A rebuild replaces both generated trees, including any locked descendants."""
+    assert_path_unlocked(iter_dir, project_dir=proj_dir, for_delete=True)
+    for name in _STAGE_SKIP_SYMLINK_NAMES:
+        path = iter_dir / name
+        if path.is_symlink():
+            raise ProjectError(f"Linked CAD output: {name}")
 
 
 def _link_readonly_iter_inputs(iter_dir: Path, stage_dir: Path) -> None:
@@ -235,7 +211,7 @@ def _link_readonly_iter_inputs(iter_dir: Path, stage_dir: Path) -> None:
 
 
 def _collect_staged_cad_outputs(stage_dir: Path, source_code: str) -> dict[str, bytes]:
-    """Read newly written regular CAD outputs from ``stage_dir`` into memory for atomic commit."""
+    """Read newly written regular CAD outputs from ``stage_dir`` into memory for publication."""
     staged: dict[str, bytes] = {IterationFiles.MODEL_PY: source_code.encode("utf-8")}
     for fname in (*_CAD_PRIMARY_ARTIFACTS, *_CAD_OPTIONAL_ARTIFACTS):
         cand = stage_dir / fname
@@ -250,6 +226,8 @@ def _collect_staged_cad_outputs(stage_dir: Path, source_code: str) -> dict[str, 
                 continue
             if child.suffix.lower() not in _PLATE_ARTIFACT_SUFFIXES:
                 continue
+            if child.name == IterationFiles.PLATE_GCODE_3MF:
+                continue
             resolved = child.resolve()
             if not resolved.is_relative_to(stage_real):
                 continue
@@ -259,58 +237,6 @@ def _collect_staged_cad_outputs(stage_dir: Path, source_code: str) -> dict[str, 
             staged[rel.as_posix()] = resolved.read_bytes()
 
     return staged
-
-
-def _build_refreshed_iteration_params(
-    *,
-    iter_dir: Path,
-    version: str,
-    material: str,
-    part_materials: list[str] | None,
-    summary: str,
-    parameters: dict[str, Any] | None,
-    repo_root: Path,
-) -> IterationParams:
-    """Build refreshed ``IterationParams`` preserving prior parameters/notes if omitted."""
-    existing_params: dict[str, Any] = {}
-    existing_notes = ""
-    params_path = iter_dir / IterationFiles.PARAMS_JSON
-    if params_path.is_file():
-        try:
-            prev = IterationParams.model_validate_json(params_path.read_text(encoding="utf-8"))
-            existing_params = dict(prev.parameters)
-            existing_notes = prev.notes
-        except (OSError, ValidationError, ValueError):
-            pass
-
-    cal_hash: str | None = None
-    cal_path = get_calibration_path(repo_root)
-    if cal_path.is_file():
-        cal_hash = sha256_file(cal_path)
-
-    return IterationParams(
-        version=version,
-        material=material,
-        part_materials=list(part_materials) if part_materials is not None else [material],
-        calibration_profile_sha256=cal_hash,
-        parameters=dict(parameters) if parameters is not None else existing_params,
-        notes=summary if summary else existing_notes,
-    )
-
-
-def _invalidate_stale_verification_artifacts(iter_dir: Path) -> None:
-    """Remove stale QA, slice, render, and review outputs after rebuilding an iteration."""
-    for fname in _REBUILD_INVALIDATION_FILES:
-        (iter_dir / fname).unlink(missing_ok=True)
-    renders_dir = iter_dir / IterationFiles.RENDERS_DIR
-    if renders_dir.is_dir() and not renders_dir.is_symlink():
-        for child in renders_dir.iterdir():
-            if child.is_dir() and not child.is_symlink():
-                shutil.rmtree(child, ignore_errors=True)
-            else:
-                child.unlink(missing_ok=True)
-    else:
-        renders_dir.mkdir(parents=True, exist_ok=True)
 
 
 def _load_iteration_params_for_breaker(
@@ -329,22 +255,6 @@ def _load_iteration_params_for_breaker(
     return {"material": fallback_material} if fallback_material else {}
 
 
-def _load_project_failure_cap(
-    envelope: Mapping[str, Any],
-    project_id: str,
-) -> ProjectFailureCap:
-    """Load persisted cross-plate ``ProjectFailureCap`` from a breaker envelope, or create fresh."""
-    raw_cap = envelope.get("project_failure_cap")
-    if isinstance(raw_cap, Mapping):
-        try:
-            loaded = ProjectFailureCap.from_dict(raw_cap)
-            if loaded.project_id == project_id:
-                return loaded
-        except (ValidationError, ValueError, TypeError):
-            pass
-    return ProjectFailureCap(project_id=project_id)
-
-
 def _record_project_circuit_breaker(
     proj_dir: Path,
     *,
@@ -357,30 +267,10 @@ def _record_project_circuit_breaker(
     error_signature: str | None = None,
 ) -> CircuitBreakerDecision:
     """Persistently record one QA/review attempt in ``<proj_dir>/circuit-breaker.json``."""
-    cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
     cap_decision: CircuitBreakerDecision | None = None
-    cap_milestones_snapshot: list[str] = []
-    cap_max_failures = 0
     with flock_directory(proj_dir):
-        envelope: dict[str, Any] = {"schema_version": "1.0", "milestones": {}}
-        if cb_path.is_file():
-            try:
-                raw = json.loads(cb_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and isinstance(raw.get("milestones"), dict):
-                    envelope = raw
-            except (OSError, ValueError):
-                pass
-
-        milestones = envelope.setdefault("milestones", {})
-        breaker: CircuitBreaker | None = None
-        existing_entry = milestones.get(milestone)
-        if isinstance(existing_entry, dict):
-            try:
-                loaded = CircuitBreaker.from_dict(existing_entry)
-                if loaded.project_id == proj_dir.name and loaded.milestone == milestone:
-                    breaker = loaded
-            except (ValidationError, ValueError, TypeError):
-                breaker = None
+        store = ProjectBreakers.load(proj_dir)
+        breaker = store.milestones.get(milestone)
         if breaker is None:
             breaker = CircuitBreaker(project_id=proj_dir.name, milestone=milestone)
 
@@ -397,11 +287,11 @@ def _record_project_circuit_breaker(
             error_signature=error_signature,
             passed=passed,
         )
-        milestones[milestone] = breaker.to_dict()
+        store.milestones[milestone] = breaker
 
         # Cross-plate cumulative failure cap: counts every failed attempt across all part_tags
         # without resetting on a single-plate PASS (only a verified human decision resets it).
-        project_cap = _load_project_failure_cap(envelope, proj_dir.name)
+        project_cap = store.failure_cap
         cap_was_tripped = project_cap.is_tripped
         if not passed:
             cap_decision = project_cap.record_failure(
@@ -410,60 +300,57 @@ def _record_project_circuit_breaker(
                 defect_classes=defect_classes,
                 state_hash=decision.state_hash,
             )
-            cap_milestones_snapshot = project_cap.failed_milestones
-            cap_max_failures = project_cap.max_failures
-            envelope["project_failure_cap"] = project_cap.to_dict()
-        elif "project_failure_cap" in envelope:
-            envelope["project_failure_cap"] = project_cap.to_dict()
+        store.save(proj_dir)
 
-        atomic_write_text(cb_path, json.dumps(envelope, indent=2) + "\n")
-
-    if decision.tripped and not was_tripped:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="circuit_breaker",
-                project_id=proj_dir.name,
-                actor="mcp",
-                iteration=iteration,
-                status="blocked",
-                summary=(
-                    f"Circuit breaker tripped on {milestone} ({decision.reason}, "
-                    f"attempt #{decision.attempt_number})"
+        if decision.tripped and not was_tripped:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="circuit_breaker",
+                    project_id=proj_dir.name,
+                    actor="mcp",
+                    iteration=iteration,
+                    status="blocked",
+                    summary=(
+                        f"Circuit breaker tripped on {milestone} ({decision.reason}, "
+                        f"attempt #{decision.attempt_number})"
+                    ),
+                    details={
+                        "milestone": milestone,
+                        "trip_id": breaker.trip_id,
+                        "reason": decision.reason,
+                        "attempt_number": decision.attempt_number,
+                        "best_iteration": decision.best_iteration,
+                        "rollback_recommended": decision.rollback_recommended,
+                    },
                 ),
-                details={
-                    "milestone": milestone,
-                    "reason": decision.reason,
-                    "attempt_number": decision.attempt_number,
-                    "best_iteration": decision.best_iteration,
-                    "rollback_recommended": decision.rollback_recommended,
-                },
-            ),
-        )
+            )
 
-    if cap_decision is not None and cap_decision.tripped and not cap_was_tripped:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="circuit_breaker",
-                project_id=proj_dir.name,
-                actor="mcp",
-                iteration=iteration,
-                status="blocked",
-                summary=(
-                    f"Cross-plate project CircuitBreaker tripped ({cap_decision.reason}, "
-                    f"{cap_decision.attempt_number}/{cap_max_failures} cumulative failures)"
+        if cap_decision is not None and cap_decision.tripped and not cap_was_tripped:
+            append_ledger(
+                proj_dir,
+                LedgerEntry(
+                    event_type="circuit_breaker",
+                    project_id=proj_dir.name,
+                    actor="mcp",
+                    iteration=iteration,
+                    status="blocked",
+                    summary=(
+                        f"Cross-plate project CircuitBreaker tripped ({cap_decision.reason}, "
+                        f"{cap_decision.attempt_number}/{project_cap.max_failures} "
+                        "cumulative failures)"
+                    ),
+                    details={
+                        "milestone": PROJECT_CUMULATIVE_MILESTONE,
+                        "trip_id": project_cap.trip_id,
+                        "trigger_milestone": milestone,
+                        "reason": cap_decision.reason,
+                        "attempt_number": cap_decision.attempt_number,
+                        "max_failures": project_cap.max_failures,
+                        "failed_milestones": project_cap.failed_milestones,
+                    },
                 ),
-                details={
-                    "milestone": PROJECT_CUMULATIVE_MILESTONE,
-                    "trigger_milestone": milestone,
-                    "reason": cap_decision.reason,
-                    "attempt_number": cap_decision.attempt_number,
-                    "max_failures": cap_max_failures,
-                    "failed_milestones": cap_milestones_snapshot,
-                },
-            ),
-        )
+            )
 
     if decision.tripped:
         return decision
@@ -509,36 +396,27 @@ def _normalize_critic_evidence(
     if not isinstance(raw_obj, Mapping):
         raise ValueError("evidence must decode to a JSON object/dict")
 
+    sha_fields = (
+        "view_revision", "model_sha256", "qa_geometry_sha256", "qa_slice_sha256", "plate_sha256"
+    )
     # Allow callers who accidentally wrap {"evidence": {...}} directly from EVIDENCE_JSON
     if (
         "evidence" in raw_obj
         and isinstance(raw_obj["evidence"], Mapping)
-        and not any(
-            k in raw_obj
-            for k in (
-                "model_sha256",
-                "qa_geometry_sha256",
-                "qa_slice_sha256",
-                "plate_sha256",
-                "render_sha256",
-            )
-        )
+        and not any(key in raw_obj for key in (*sha_fields, "render_sha256"))
     ):
         raw_obj = raw_obj["evidence"]
 
-    out: dict[str, Any] = {}
-    for sha_key in ("model_sha256", "qa_geometry_sha256", "qa_slice_sha256", "plate_sha256"):
-        if sha_key in raw_obj:
-            val = raw_obj[sha_key]
-            if val is None:
-                out[sha_key] = None
-            elif isinstance(val, str):
-                cleaned = _strip_outer_quotes(val)
-                out[sha_key] = (
-                    None if (not cleaned or cleaned.lower() in {"null", "none"}) else cleaned
-                )
+    # Keep unknown fields and malformed view revisions for Pydantic to reject.
+    out: dict[str, Any] = dict(raw_obj)
+    for key in sha_fields:
+        value = raw_obj.get(key)
+        if isinstance(value, str):
+            cleaned = _strip_outer_quotes(value)
+            if key != "view_revision" and cleaned.lower() in {"", "null", "none"}:
+                out[key] = None
             else:
-                out[sha_key] = val
+                out[key] = cleaned
 
     if "render_sha256" in raw_obj:
         raw_renders = raw_obj["render_sha256"]
@@ -566,16 +444,6 @@ def _normalize_critic_evidence(
                     clean_renders[ck] = cv
             out["render_sha256"] = clean_renders
 
-    # Forward any unexpected keys so Pydantic extra="forbid" still rejects invalid fields cleanly
-    for k, v in raw_obj.items():
-        if k not in {
-            "model_sha256",
-            "qa_geometry_sha256",
-            "qa_slice_sha256",
-            "plate_sha256",
-            "render_sha256",
-        }:
-            out[k] = v
     return out
 
 
@@ -806,7 +674,7 @@ def _format_breaker_banner(
     opts_part = f" Options: {' | '.join(opt_bits)}." if opt_bits else ""
     return (
         f"[CIRCUIT BREAKER TRIPPED: {reason}{ms_part} on attempt #{attempt}{best_part}; "
-        f"escalate with A/B options and record a post-trip human decision to unlock.{opts_part}]"
+        f"review the options with the operator using harness breaker status.{opts_part}]"
     )
 
 
@@ -861,103 +729,88 @@ def _check_and_unlock_tripped_breakers(
     proj_dir: Path,
     *,
     part_tag: str | None = None,
+    plate_tags: Sequence[str] = (),
     override_breaker_decision_id: str | None = None,
+    lock_held: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Enforce mechanical CircuitBreaker gate before CAD builds.
-
-    Returns ``(None, None)`` when clear (or unlocked by a newer human decision in
-    ``ledger.jsonl`` or matching ``override_breaker_decision_id``). Returns
-    ``(details_dict, error_message)`` when a scoped milestone remains tripped.
-    """
-    cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
-    if not cb_path.is_file():
-        return None, None
-
+    """Enforce the persisted CircuitBreaker gate and consume exact operator approvals."""
     target_milestones = {
-        format_scoped_milestone(base, part_tag)
+        format_scoped_milestone(base, tag)
+        for tag in (part_tag, *plate_tags)
         for base in ("cad_build", "geometry_qa", "critic_review")
     }
-    clean_override = (
-        override_breaker_decision_id.strip()
-        if isinstance(override_breaker_decision_id, str) and override_breaker_decision_id.strip()
-        else None
-    )
-
-    with flock_directory(proj_dir):
+    with nullcontext() if lock_held else flock_directory(proj_dir):
         try:
-            envelope = json.loads(cb_path.read_text(encoding="utf-8"))
+            store = ProjectBreakers.load(proj_dir)
         except (OSError, ValueError):
-            return None, None
-        if not isinstance(envelope, dict) or not isinstance(envelope.get("milestones"), dict):
-            return None, None
+            return (
+                {"reason": "invalid_breaker_state"},
+                "Build blocked. CircuitBreaker state is unreadable or invalid.",
+            )
 
-        milestones = envelope["milestones"]
-        tripped_entries: list[tuple[str, CircuitBreaker]] = []
-        for ms_key in sorted(target_milestones):
-            entry = milestones.get(ms_key)
-            if not isinstance(entry, dict):
-                continue
-            try:
-                cb = CircuitBreaker.from_dict(entry)
-            except (ValidationError, ValueError, TypeError):
-                continue
-            if cb.is_tripped:
-                tripped_entries.append((ms_key, cb))
-
-        project_cap = _load_project_failure_cap(envelope, proj_dir.name)
+        tripped_entries = [
+            (key, breaker)
+            for key, breaker in sorted(store.milestones.items())
+            if key in target_milestones and breaker.is_tripped
+        ]
+        project_cap = store.failure_cap
         project_cap_tripped = project_cap.is_tripped
 
         if not tripped_entries and not project_cap_tripped:
             return None, None
 
-        decisions = read_decisions(proj_dir)
-        ledger_entries = read_ledger(proj_dir)
+        try:
+            decisions = read_decisions(proj_dir)
+            ledger_entries = read_ledger(proj_dir)
+        except (OSError, ValueError):
+            return (
+                {"reason": "invalid_breaker_journal"},
+                "Build blocked. CircuitBreaker approval history is unreadable or invalid.",
+            )
 
         still_blocked_milestones: list[tuple[str, CircuitBreaker, str | None]] = []
-        unlocked_keys: list[str] = []
-        envelope_dirty = False
+        milestone_unlocked = False
+        cap_unlocked = False
 
         for ms_key, cb in tripped_entries:
             unlock_check = evaluate_human_breaker_unlock(
+                project_id=proj_dir.name,
                 milestone=ms_key,
                 tripped_at=cb.tripped_at,
+                trip_id=cb.trip_id,
                 decisions=decisions,
                 ledger_entries=ledger_entries,
-                override_decision_id=clean_override,
+                override_decision_id=override_breaker_decision_id,
             )
             if unlock_check.unlocked:
                 cb.reset()
-                milestones[ms_key] = cb.to_dict()
-                unlocked_keys.append(ms_key)
-                envelope_dirty = True
+                milestone_unlocked = True
             else:
                 still_blocked_milestones.append((ms_key, cb, unlock_check.rejection_reason))
 
         project_cap_blocked_reason: str | None = None
         if project_cap_tripped:
             cap_unlock = evaluate_human_breaker_unlock(
+                project_id=proj_dir.name,
                 milestone=PROJECT_CUMULATIVE_MILESTONE,
                 tripped_at=project_cap.tripped_at,
+                trip_id=project_cap.trip_id,
                 decisions=decisions,
                 ledger_entries=ledger_entries,
-                override_decision_id=clean_override,
+                override_decision_id=override_breaker_decision_id,
             )
             if cap_unlock.unlocked:
                 project_cap.reset()
-                envelope["project_failure_cap"] = project_cap.to_dict()
-                unlocked_keys.append(PROJECT_CUMULATIVE_MILESTONE)
-                envelope_dirty = True
+                cap_unlocked = True
             else:
                 project_cap_blocked_reason = cap_unlock.rejection_reason
-        elif unlocked_keys and project_cap.cumulative_failures > 0:
+        elif milestone_unlocked and project_cap.cumulative_failures > 0:
             # A verified human decision unlocked a tripped milestone, restarting the
             # cross-plate failures-without-human-decision window cleanly.
             project_cap.reset()
-            envelope["project_failure_cap"] = project_cap.to_dict()
-            envelope_dirty = True
 
-        if envelope_dirty:
-            atomic_write_text(cb_path, json.dumps(envelope, indent=2) + "\n")
+        if milestone_unlocked or cap_unlocked:
+            store.save(proj_dir)
 
         if not still_blocked_milestones and project_cap_blocked_reason is None:
             return None, None
@@ -968,6 +821,7 @@ def _check_and_unlock_tripped_breakers(
 
         if still_blocked_milestones:
             block_ms, block_cb, rejection_reason = still_blocked_milestones[0]
+            trip_id = block_cb.trip_id
             best = block_cb.best_snapshot
             best_iter = best.iteration if best is not None else None
             block_reason = block_cb.tripped_reason
@@ -979,6 +833,7 @@ def _check_and_unlock_tripped_breakers(
             )
         else:
             block_ms = PROJECT_CUMULATIVE_MILESTONE
+            trip_id = project_cap.trip_id
             best_iter = None
             block_reason = project_cap.tripped_reason
             attempt_count = project_cap.cumulative_failures
@@ -1005,6 +860,7 @@ def _check_and_unlock_tripped_breakers(
         )
         details: dict[str, Any] = {
             "milestone": block_ms,
+            "trip_id": trip_id,
             "reason": block_reason,
             "best_iteration": best_iter,
             "escalation": escalation_dict,
@@ -1025,14 +881,7 @@ def _clear_existing_cad_build_breaker_on_success(
     params: dict[str, Any],
 ) -> None:
     """Record ``passed=True`` on ``cad_build`` ONLY when that milestone already exists on disk."""
-    cb_path = proj_dir / CIRCUIT_BREAKER_FILENAME
-    if not cb_path.is_file():
-        return
-    try:
-        raw = json.loads(cb_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or milestone not in raw.get("milestones", {}):
-            return
-    except (OSError, ValueError):
+    if milestone not in ProjectBreakers.load(proj_dir).milestones:
         return
     _record_project_circuit_breaker(
         proj_dir,
@@ -1052,7 +901,7 @@ def handle_build_cad_iteration(
     script_path: str | None = None,
     preset: str | None = None,
     iteration: str | None = None,
-    material: str = "pla_basic",
+    material: str | None = None,
     part_materials: list[str] | None = None,
     part_slots: list[int] | None = None,
     summary: str = "",
@@ -1060,16 +909,16 @@ def handle_build_cad_iteration(
     timeout_s: int = 120,
     run_qa: bool = False,
     render_on_pass: str = "never",
-    center_xy: bool = True,
+    center_xy: bool | None = None,
     part_colors_hex: list[str] | None = None,
     copy_script_from: dict[str, str] | None = None,
     part_tag: str | None = None,
     override_breaker_decision_id: str | None = None,
 ) -> types.CallToolResult:
-    """Validate, stage-execute in an isolated temp dir, and atomically commit a CAD iteration.
+    """Validate, stage-execute in an isolated temp dir, and publish a CAD iteration.
 
     When ``run_qa=True``, runs Tier 1 Geometry QA and Tier 2 Slicer QA immediately after
-    atomic commit, skipping renders on Geometry QA ``FAIL`` and optionally generating the
+    publication, skipping renders on Geometry QA ``FAIL`` and optionally generating the
     Render Pack via ``render_on_pass`` (``'python'`` or ``'auto'``) on ``PASS``/``WARN``.
     """
     if render_on_pass not in {"never", "python", "auto"}:
@@ -1089,25 +938,75 @@ def handle_build_cad_iteration(
         if isinstance(iteration, str) and VERSION_RE.fullmatch(iteration.strip())
         else None
     )
+    inputs_before = None
+    previous: IterationParams | None = None
+    try:
+        if existing_iter_dir is not None and existing_iter_dir.is_dir():
+            with flock_directory(proj_dir):
+                inputs_before = build_inputs(existing_iter_dir)
+                previous = IterationParams.model_validate_json(
+                    (existing_iter_dir / IterationFiles.PARAMS_JSON).read_bytes()
+                )
+                if previous.version != existing_iter_dir.name:
+                    raise ProjectError("Draft parameters belong to another iteration")
+                if material is None and "material" not in previous.model_fields_set:
+                    raise ProjectError("This draft has no saved material. Specify material.")
+                if (
+                    "part_slots" not in previous.model_fields_set
+                    and IterationFiles.MODEL_3MF in inputs_before
+                    and part_slots is None
+                ):
+                    raise ProjectError(
+                        "This draft predates saved slot assignments. Provide part_slots, "
+                        "or [] to use the material defaults."
+                    )
+    except (OSError, ValueError) as exc:
+        return error_result(str(exc), error_code="cad_prepare_failed")
+    if previous is not None:
+        if parameters is None:
+            parameters = previous.parameters
+        if material is None or material == previous.material:
+            if part_materials is None and "part_materials" in previous.model_fields_set:
+                part_materials = previous.part_materials or None
+            if part_slots is None:
+                part_slots = previous.part_slots
+        if part_colors_hex is None:
+            part_colors_hex = previous.part_colors_hex
+        if center_xy is None:
+            center_xy = previous.center_xy
+    if material is None:
+        material = previous.material if previous else "pla_basic"
+    if center_xy is None:
+        center_xy = True
     resolved_part_tag = _resolve_part_tag(
         part_tag,
         iter_dir=existing_iter_dir if (existing_iter_dir and existing_iter_dir.is_dir()) else None,
         parameters=parameters,
     )
 
-    # Step 0: Mechanical CircuitBreaker gate (blocks retries on tripped scoped milestones
-    # unless a newer ledger decision or explicit override_breaker_decision_id unlocks)
-    breaker_block_details, breaker_block_msg = _check_and_unlock_tripped_breakers(
-        proj_dir,
-        part_tag=resolved_part_tag,
-        override_breaker_decision_id=override_breaker_decision_id,
-    )
-    if breaker_block_msg is not None:
-        return error_result(
-            breaker_block_msg,
-            error_code="circuit_breaker_tripped",
-            details=breaker_block_details,
+    # A renamed part or a new plate must not bypass a pending operator decision.
+    scopes = {Path(p).parts[1] for p in (inputs_before or {}) if p.startswith("plates/")}
+    if previous and (old_tag := _resolve_part_tag(None, parameters=previous.parameters)):
+        scopes.add(old_tag)
+
+    def blocked_build(*, lock_held: bool = False) -> types.CallToolResult | None:
+        details, message = _check_and_unlock_tripped_breakers(
+            proj_dir,
+            part_tag=resolved_part_tag,
+            plate_tags=sorted(scopes),
+            override_breaker_decision_id=override_breaker_decision_id,
+            lock_held=lock_held,
         )
+        if message is None:
+            return None
+        return error_result(
+            message,
+            error_code="circuit_breaker_tripped",
+            details=details,
+        )
+
+    if blocked := blocked_build():
+        return blocked
 
     # Step 1: Validate all script/preset/copy_script_from inputs & AST BEFORE touching disk/state
     copied_from_meta: dict[str, str] | None = None
@@ -1207,6 +1106,7 @@ def handle_build_cad_iteration(
             optional_kwargs={
                 "center_xy": center_xy,
                 "part_colors_hex": part_colors_hex,
+                "parameters": {k: v for k, v in (parameters or {}).items() if k != "part_tag"},
             },
             repo_root=server.repo_root,
             proj_dir=proj_dir,
@@ -1290,6 +1190,11 @@ def handle_build_cad_iteration(
 
         runner_meta = run_res.runner_meta
         staged_files = _collect_staged_cad_outputs(stage_dir, effective_source_code)
+        if not any(staged_files.get(name) for name in _CAD_PRIMARY_ARTIFACTS):
+            return error_result(
+                "The CAD worker did not produce a model. Draft left unchanged.",
+                error_code="cad_build_failed",
+            )
 
     # Persist part_tag in params.json when explicitly provided so downstream QA/critic auto-scope
     effective_parameters = dict(parameters) if parameters is not None else None
@@ -1299,8 +1204,13 @@ def handle_build_cad_iteration(
         else:
             effective_parameters.setdefault("part_tag", resolved_part_tag)
 
-    # Step 4: Allocate fresh iteration (only after exit 0) and atomically commit staged outputs
-    allocated_fresh = False
+    plate_names = sorted({Path(p).parts[1] for p in staged_files if p.startswith("plates/")})
+    plate_ids = [f"plate:{name}" for name in plate_names] or ["default"]
+    scopes.update(plate_names)
+    if blocked := blocked_build():
+        return blocked
+
+    # Step 4: Allocate fresh iteration (only after exit 0) and publish staged outputs
     try:
         if target_iter_dir is None:
             iter_dir = next_iteration(
@@ -1313,7 +1223,6 @@ def handle_build_cad_iteration(
                 actor="mcp",
             )
             ver = iter_dir.name
-            allocated_fresh = True
         else:
             iter_dir = target_iter_dir
     except (LockViolationError, ProjectError, OSError) as exc:
@@ -1324,13 +1233,47 @@ def handle_build_cad_iteration(
     primary_sha: str | None = None
 
     def _commit_cad_build(cur_state: ProjectState) -> ProjectState:
-        nonlocal primary_sha
+        nonlocal primary_sha, blocked
+        blocked = blocked_build(lock_held=True)
+        if blocked:
+            raise ProjectError("Repair stop became active before publication")
         _assert_rebuild_targets_unlocked(proj_dir, iter_dir)
         target_ref = next((ref for ref in cur_state.iterations if ref.version == ver), None)
-        if target_ref is not None and target_ref.is_locked:
+        if cur_state.project_id != proj_dir.name or target_ref is None:
+            raise ProjectError(f"Iteration {ver!r} is no longer registered in this project.")
+        if target_ref.is_locked:
             raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot commit CAD build.")
 
         with flock_directory(iter_dir):
+            current = build_inputs(iter_dir)
+            if (is_rebuild and inputs_before != current) or (
+                not is_rebuild and current.keys() != {IterationFiles.PARAMS_JSON}
+            ):
+                raise ProjectError("Draft changed during the CAD build. Discarding stale result.")
+            cal_path = get_calibration_path(server.repo_root)
+            refreshed_params = IterationParams(
+                version=ver,
+                material=material,
+                part_materials=part_materials or [],
+                part_slots=part_slots,
+                part_colors_hex=part_colors_hex,
+                center_xy=center_xy,
+                plate_ids=plate_ids,
+                view_materials=runner_meta.get("view_materials", {}),
+                calibration_profile_sha256=sha256_file(cal_path) if cal_path.is_file() else None,
+                parameters=effective_parameters or {},
+                notes=summary or (previous.notes if previous else ""),
+            )
+            obsolete = generated_paths(iter_dir)
+            begin_publication(iter_dir)
+            for name in _REBUILD_INVALIDATION_FILES:
+                (iter_dir / name).unlink(missing_ok=True)
+            for path in obsolete:
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+            (iter_dir / IterationFiles.RENDERS_DIR).mkdir()
             for rel_name, raw_bytes in staged_files.items():
                 dst = iter_dir / rel_name
                 assert_path_unlocked(dst, project_dir=proj_dir)
@@ -1338,23 +1281,13 @@ def handle_build_cad_iteration(
 
             if is_rebuild:
                 # Remove stale CAD outputs not emitted by this rebuild (e.g. old model.step)
-                for fname in _CAD_PRIMARY_ARTIFACTS:
+                for fname in (*_CAD_PRIMARY_ARTIFACTS, *_CAD_OPTIONAL_ARTIFACTS):
                     if fname not in staged_files:
                         (iter_dir / fname).unlink(missing_ok=True)
-                refreshed_params = _build_refreshed_iteration_params(
-                    iter_dir=iter_dir,
-                    version=ver,
-                    material=material,
-                    part_materials=part_materials,
-                    summary=summary,
-                    parameters=effective_parameters,
-                    repo_root=server.repo_root,
-                )
-                atomic_write_text(
-                    iter_dir / IterationFiles.PARAMS_JSON,
-                    refreshed_params.model_dump_json(indent=2) + "\n",
-                )
-                _invalidate_stale_verification_artifacts(iter_dir)
+            atomic_write_text(
+                iter_dir / IterationFiles.PARAMS_JSON,
+                refreshed_params.model_dump_json(indent=2) + "\n",
+            )
 
         for fname in _CAD_PRIMARY_ARTIFACTS:
             fpath = iter_dir / fname
@@ -1396,12 +1329,28 @@ def handle_build_cad_iteration(
             state_updates["phase"] = ProjectPhase.MODEL
         return cur_state.model_copy(update=state_updates)
 
+    qa_views: dict[str, str] = {}
+
+    def finish_build() -> None:
+        (iter_dir / INCOMPLETE).unlink()
+        if run_qa:
+            for view in plate_views(iter_dir):
+                qa_views[view] = view_revision(iter_dir, view)
+
     try:
-        update_project_state(proj_dir, _commit_cad_build)
-    except (LockViolationError, ProjectError, OSError) as exc:
-        if allocated_fresh:
-            _rollback_fresh_iteration(proj_dir, ver, iter_dir)
+        update_project_state(proj_dir, _commit_cad_build, after_save=finish_build)
+    except LockViolationError as exc:
         return error_result(str(exc), error_code="cad_iteration_locked")
+    except ProjectError as exc:
+        if blocked:
+            return blocked
+        return error_result(str(exc), error_code="cad_commit_blocked")
+    except (OSError, ValueError) as exc:
+        return error_result(
+            f"Publication of {ver} failed: {exc}",
+            error_code="cad_publish_failed",
+            details={"iteration": ver, "incomplete": (iter_dir / INCOMPLETE).exists()},
+        )
 
     _clear_existing_cad_build_breaker_on_success(
         proj_dir,
@@ -1462,14 +1411,18 @@ def handle_build_cad_iteration(
         f"({len(artifacts)} artifacts exported{bbox_str})."
     )
 
-    if run_qa:
+    for view_id, expected_revision in qa_views.items():
+        qa_payload: dict[str, Any] = response_payload
+        if view_id != "default":
+            response_text += f"\n{view_id}"
+            qa_payload = response_payload.setdefault("qa_by_view", {}).setdefault(view_id, {})
         qa_geom_res = handle_run_geometry_qa(
             server,
             project_id=proj_dir.name,
             iteration=ver,
-            material=material,
-            part_materials=part_materials,
             part_tag=resolved_part_tag,
+            view_id=view_id,
+            expected_revision=expected_revision,
         )
         qa_geom_payload = qa_geom_res.structuredContent or {}
         geom_ok = not qa_geom_res.isError and bool(qa_geom_payload.get("ok") is True)
@@ -1493,6 +1446,8 @@ def handle_build_cad_iteration(
             server,
             project_id=proj_dir.name,
             iteration=ver,
+            view_id=view_id,
+            expected_revision=expected_revision,
         )
         qa_slice_payload = qa_slice_res.structuredContent or {}
         slice_status = str(
@@ -1507,35 +1462,36 @@ def handle_build_cad_iteration(
                 project_id=proj_dir.name,
                 iteration=ver,
                 backend=typed_render_on_pass,
+                view_asset=view_id if view_id != "default" else None,
+                expected_revision=expected_revision,
             )
             render_pack_payload = rp_res.structuredContent or {}
         elif not geom_ok and typed_render_on_pass != "never":
             render_skipped = True
 
-        ev_res = handle_get_iteration_evidence(
-            server,
-            project_id=proj_dir.name,
-            iteration=ver,
-        )
-        ev_payload = ev_res.structuredContent or {}
+        if view_id == "default":
+            ev_res = handle_get_iteration_evidence(server, project_id=proj_dir.name, iteration=ver)
+            ev_payload = ev_res.structuredContent or {}
+            if ev_payload.get("view_revision") == expected_revision and isinstance(
+                ev_payload.get("evidence"), dict
+            ):
+                qa_payload["evidence"] = ev_payload["evidence"]
 
-        response_payload["qa_geometry"] = qa_geom_payload
-        response_payload["qa_slice"] = qa_slice_payload
-        response_payload["findings"] = findings_list
-        response_payload["high_risk_regions_cad_mm"] = high_risk_regions
-        response_payload["thin_regions_cad_mm"] = thin_regions
-        response_payload["render_pack"] = render_pack_payload
-        response_payload["bbox_min_mm"] = qa_geom_payload.get("bbox_min_mm")
-        response_payload["bbox_max_mm"] = qa_geom_payload.get("bbox_max_mm")
-        response_payload["plate_centering_ok"] = qa_geom_payload.get("plate_centering_ok")
+        qa_payload["qa_geometry"] = qa_geom_payload
+        qa_payload["qa_slice"] = qa_slice_payload
+        qa_payload["findings"] = findings_list
+        qa_payload["high_risk_regions_cad_mm"] = high_risk_regions
+        qa_payload["thin_regions_cad_mm"] = thin_regions
+        qa_payload["render_pack"] = render_pack_payload
+        qa_payload["bbox_min_mm"] = qa_geom_payload.get("bbox_min_mm")
+        qa_payload["bbox_max_mm"] = qa_geom_payload.get("bbox_max_mm")
+        qa_payload["plate_centering_ok"] = qa_geom_payload.get("plate_centering_ok")
         geom_cb = qa_geom_payload.get("circuit_breaker")
         if isinstance(geom_cb, dict):
-            response_payload["circuit_breaker"] = geom_cb
+            qa_payload["circuit_breaker"] = geom_cb
         if render_skipped:
-            response_payload["render_skipped"] = True
-            response_payload["render_skip_reason"] = "geometry_qa_failed"
-        if isinstance(ev_payload.get("evidence"), dict):
-            response_payload["evidence"] = ev_payload["evidence"]
+            qa_payload["render_skipped"] = True
+            qa_payload["render_skip_reason"] = "geometry_qa_failed"
 
         qa_summary_parts = [
             f"Tier 1 QA: {geom_status.upper()} ({len(findings_list)} findings)",
@@ -1591,57 +1547,50 @@ def handle_run_geometry_qa(
     ams_mode: bool = True,
     plate_coordinates: bool = False,
     part_tag: str | None = None,
+    view_id: str = "default",
+    expected_revision: str | None = None,
 ) -> types.CallToolResult:
     """Run deterministic Tier 1 B-Rep, manifold, overhang, Z-slice wall, and stability QA."""
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
         ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
         iter_dir = get_iteration_dir(proj_dir, ver)
-        qa_path = iter_dir / IterationFiles.QA_GEOMETRY
-        assert_path_unlocked(iter_dir, project_dir=proj_dir)
-        assert_path_unlocked(qa_path, project_dir=proj_dir)
-        assert_path_unlocked(
-            iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET4_FOOTPRINT,
-            project_dir=proj_dir,
-        )
-    except (AssetSecurityError, FileNotFoundError, ProjectError, LockViolationError) as exc:
+        with flock_directory(proj_dir):
+            target = QATarget.capture(iter_dir, view_id, slice_qa=False)
+            target.check_revision(expected_revision)
+    except (AssetSecurityError, OSError, ValueError) as exc:
         return error_result(str(exc), error_code="geometry_qa_blocked")
 
-    model_file: Path | None = None
-    for name in (
-        IterationFiles.MODEL_3MF,
-        IterationFiles.MODEL_STL,
-        IterationFiles.PREVIEW_GLB,
-    ):
-        cand = iter_dir / name
-        if cand.is_file():
-            model_file = cand
-            break
-    if model_file is None:
-        return error_result(
-            f"No model artifact (.3mf, .stl, preview.glb) found in {ver}",
-            error_code="model_missing",
-        )
-
-    step_cand = iter_dir / IterationFiles.MODEL_STEP
+    model_file = target.model
+    step_cand = model_file.parent / IterationFiles.MODEL_STEP
     step_file = step_cand if step_cand.is_file() else None
 
     resolved_mat = material or "pla_basic"
     params_path = iter_dir / IterationFiles.PARAMS_JSON
-    if material is None and params_path.is_file():
+    if material is None and (params_path.is_file() or view_id != "default"):
         try:
-            p_data = json.loads(params_path.read_text(encoding="utf-8"))
-            if isinstance(p_data, dict) and p_data.get("material"):
-                resolved_mat = str(p_data["material"])
-            if part_materials is None and isinstance(p_data.get("part_materials"), list):
-                part_materials = [str(m) for m in p_data["part_materials"]]
-        except (OSError, ValueError):
-            pass
+            params = IterationParams.model_validate_json(params_path.read_bytes())
+            settings = params.view_materials.get(view_id)
+            if settings is None:
+                if view_id != "default":
+                    raise ValueError(f"No recorded material for {view_id}. Specify material.")
+                settings = PlateMaterials(
+                    material=params.material, part_materials=params.part_materials
+                )
+            resolved_mat = settings.material
+            if part_materials is None:
+                part_materials = settings.part_materials or [resolved_mat]
+        except (OSError, ValueError) as exc:
+            return error_result(str(exc), error_code="geometry_qa_blocked")
 
-    resolved_part_tag = _resolve_part_tag(part_tag, iter_dir=iter_dir)
+    resolved_part_tag = (
+        target.model.parent.name
+        if view_id != "default"
+        else _resolve_part_tag(part_tag, iter_dir=iter_dir)
+    )
     geom_milestone = format_scoped_milestone("geometry_qa", resolved_part_tag)
 
-    footprint_dst = iter_dir / IterationFiles.RENDERS_DIR / IterationFiles.SHEET4_FOOTPRINT
+    footprint_dst = target.attachment
     footprint_bytes: bytes | None = None
     try:
         cal_profile = load_calibration_profile(repo_root=server.repo_root)
@@ -1660,6 +1609,10 @@ def handle_run_geometry_qa(
             if tmp_footprint.is_file():
                 footprint_bytes = tmp_footprint.read_bytes()
     except Exception as exc:
+        try:
+            target.publish(None, None)
+        except (OSError, ValueError) as blocked:
+            return error_result(str(blocked), error_code="geometry_qa_blocked")
         return error_result(f"Geometry QA error: {exc}", error_code="geometry_qa_error")
 
     rel_updates: dict[str, Any] = {"model_path": str(model_file.relative_to(proj_dir))}
@@ -1673,39 +1626,9 @@ def handle_run_geometry_qa(
             rel_updates["footprint_image_path"] = str(fp.relative_to(proj_dir.resolve()))
     portable_report = report.model_copy(update=rel_updates)
 
-    qa_sha = ""
-
-    def _persist_geom_qa(cur_state: ProjectState) -> ProjectState:
-        nonlocal qa_sha
-        assert_path_unlocked(iter_dir, project_dir=proj_dir)
-        assert_path_unlocked(qa_path, project_dir=proj_dir)
-        assert_path_unlocked(footprint_dst, project_dir=proj_dir)
-        target_ref = next((r for r in cur_state.iterations if r.version == ver), None)
-        if target_ref is not None and target_ref.is_locked:
-            raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot persist geometry QA.")
-        if footprint_bytes is not None:
-            atomic_write_bytes(footprint_dst, footprint_bytes)
-        atomic_write_text(qa_path, portable_report.model_dump_json(indent=2) + "\n")
-        qa_sha = sha256_file(qa_path)
-        new_iters = [
-            ref.model_copy(
-                update={
-                    "qa_geometry_ok": portable_report.ok,
-                    "model_sha256": portable_report.model_sha256,
-                }
-            )
-            if ref.version == ver
-            else ref
-            for ref in cur_state.iterations
-        ]
-        state_updates: dict[str, Any] = {"iterations": new_iters}
-        if cur_state.phase in {ProjectPhase.INTAKE, ProjectPhase.CONCEPT, ProjectPhase.MODEL}:
-            state_updates["phase"] = ProjectPhase.QA
-        return cur_state.model_copy(update=state_updates)
-
     try:
-        update_project_state(proj_dir, _persist_geom_qa)
-    except (LockViolationError, ProjectError) as exc:
+        qa_sha = target.publish(portable_report, footprint_bytes)
+    except (OSError, ValueError) as exc:
         return error_result(str(exc), error_code="geometry_qa_blocked")
 
     fail_codes = sorted(
@@ -1756,6 +1679,7 @@ def handle_run_geometry_qa(
     )
     payload["plate_centering_ok"] = plate_centering_ok
     payload["qa_geometry_sha256"] = qa_sha
+    payload.update(view_id=view_id, view_revision=target.revision)
     cb_dict = cb_decision.model_dump(mode="json")
     payload["circuit_breaker"] = cb_dict
     if resolved_part_tag is not None:
@@ -1776,6 +1700,8 @@ def handle_run_geometry_qa(
             artifact_sha256=qa_sha,
             summary=f"Tier 1 Geometry QA {portable_report.status.upper()} on {ver}",
             details={
+                "view_id": view_id,
+                "view_revision": target.revision,
                 "findings_count": len(portable_report.findings),
                 "plate_centering_ok": plate_centering_ok,
                 "milestone": geom_milestone,
@@ -1791,7 +1717,7 @@ def handle_run_geometry_qa(
         list(portable_report.bbox_max_mm) if portable_report.bbox_max_mm is not None else None
     )
     lines = [
-        f"Tier 1 Geometry QA on {proj_dir.name}/{ver}: {portable_report.status.upper()} "
+        f"Tier 1 Geometry QA on {proj_dir.name}/{ver}/{view_id}: {portable_report.status.upper()} "
         f"(ok={portable_report.ok}, findings={len(portable_report.findings)}).",
         f"Bounds: bbox_min_mm={bmin_out}, "
         f"bbox_max_mm={bmax_out}, "
@@ -1812,6 +1738,8 @@ def handle_run_slicer_qa(
     timeout_s: int = 180,
     print_sequence: str = "by layer",
     arrange: bool = False,
+    view_id: str = "default",
+    expected_revision: str | None = None,
 ) -> types.CallToolResult:
     """Run headless Bambu Studio CLI slicing (or return honest ``slicer_unavailable``)."""
     if print_sequence not in {"by layer", "by object"}:
@@ -1823,26 +1751,13 @@ def handle_run_slicer_qa(
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
         ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
         iter_dir = get_iteration_dir(proj_dir, ver)
-        slice_qa_path = iter_dir / IterationFiles.QA_SLICE
-        plate_out_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
-        assert_path_unlocked(iter_dir, project_dir=proj_dir)
-        assert_path_unlocked(slice_qa_path, project_dir=proj_dir)
-        assert_path_unlocked(plate_out_path, project_dir=proj_dir)
-    except (AssetSecurityError, FileNotFoundError, ProjectError, LockViolationError) as exc:
+        with flock_directory(proj_dir):
+            target = QATarget.capture(iter_dir, view_id, slice_qa=True)
+            target.check_revision(expected_revision)
+    except (AssetSecurityError, OSError, ValueError) as exc:
         return error_result(str(exc), error_code="slicer_qa_blocked")
 
-    model_file: Path | None = None
-    for name in (IterationFiles.MODEL_3MF, IterationFiles.MODEL_STL):
-        cand = iter_dir / name
-        if cand.is_file():
-            model_file = cand
-            break
-    if model_file is None:
-        return error_result(
-            f"No sliceable .3mf or .stl found in {ver}",
-            error_code="model_missing",
-        )
-
+    model_file = target.model
     clamped_timeout = max(10, min(int(timeout_s), 600))
     plate_bytes: bytes | None = None
     try:
@@ -1861,51 +1776,37 @@ def handle_run_slicer_qa(
                 timeout_s=clamped_timeout,
                 profile=cal_profile,
             )
-            if tmp_plate.is_file():
-                plate_bytes = tmp_plate.read_bytes()
+            if (
+                report.ok
+                and report.source == "bambu_cli"
+                and report.model_sha256 == target.model_sha
+                and (report.slicer_version or "").strip().lower() not in {"", "unknown"}
+                and not tmp_plate.is_symlink()
+                and is_single_plate_archive(tmp_plate)
+            ):
+                candidate = tmp_plate.read_bytes()
+                if sha256_bytes(candidate) == report.plate_sha256:
+                    plate_bytes = candidate
     except Exception as exc:
+        try:
+            target.publish(None, None)
+        except (OSError, ValueError) as blocked:
+            return error_result(str(blocked), error_code="slicer_qa_blocked")
         return error_result(f"Slicer QA error: {exc}", error_code="slicer_qa_error")
 
     if plate_bytes is not None:
         report = report.model_copy(
-            update={"plate_path": str(plate_out_path.relative_to(proj_dir))}
+            update={"plate_path": str(target.attachment.relative_to(proj_dir))}
         )
-    elif report.plate_path:
-        pp = Path(report.plate_path).resolve()
-        if pp.is_relative_to(proj_dir.resolve()):
-            report = report.model_copy(
-                update={"plate_path": str(pp.relative_to(proj_dir.resolve()))}
-            )
-
-    slice_sha = ""
-
-    def _persist_slice_qa(cur_state: ProjectState) -> ProjectState:
-        nonlocal slice_sha
-        assert_path_unlocked(iter_dir, project_dir=proj_dir)
-        assert_path_unlocked(slice_qa_path, project_dir=proj_dir)
-        assert_path_unlocked(plate_out_path, project_dir=proj_dir)
-        target_ref = next((r for r in cur_state.iterations if r.version == ver), None)
-        if target_ref is not None and target_ref.is_locked:
-            raise ProjectError(f"Iteration {ver!r} is LOCKED; cannot persist slicer QA.")
-        if plate_bytes is not None:
-            atomic_write_bytes(plate_out_path, plate_bytes)
-        atomic_write_text(slice_qa_path, report.model_dump_json(indent=2) + "\n")
-        slice_sha = sha256_file(slice_qa_path)
-        new_iters = [
-            ref.model_copy(update={"qa_slice_ok": report.ok}) if ref.version == ver else ref
-            for ref in cur_state.iterations
-        ]
-        state_updates: dict[str, Any] = {"iterations": new_iters}
-        if report.status != "slicer_unavailable" and cur_state.phase in {
-            ProjectPhase.MODEL,
-            ProjectPhase.QA,
-        }:
-            state_updates["phase"] = ProjectPhase.SLICE
-        return cur_state.model_copy(update=state_updates)
+    else:
+        changes: dict[str, Any] = {"plate_path": None, "plate_sha256": None}
+        if report.ok:
+            changes.update(ok=False, status="fail", message="No verified CLI plate was produced.")
+        report = report.model_copy(update=changes)
 
     try:
-        update_project_state(proj_dir, _persist_slice_qa)
-    except (LockViolationError, ProjectError) as exc:
+        slice_sha = target.publish(report, plate_bytes)
+    except (OSError, ValueError) as exc:
         return error_result(str(exc), error_code="slicer_qa_blocked")
     ledger_status: Literal["ok", "warn", "fail"] = (
         "ok"
@@ -1923,6 +1824,9 @@ def handle_run_slicer_qa(
             artifact_sha256=slice_sha,
             summary=f"Tier 2 Slicer QA {report.status.upper()} on {ver}",
             details={
+                "view_id": view_id,
+                "view_revision": target.revision,
+                "source": report.source,
                 "plate_sha256": report.plate_sha256,
                 "print_sequence": print_sequence,
                 "arrange": arrange,
@@ -1931,11 +1835,13 @@ def handle_run_slicer_qa(
     )
     payload = report.model_dump(mode="json")
     payload["qa_slice_sha256"] = slice_sha
+    payload.update(view_id=view_id, view_revision=target.revision)
     payload["print_sequence"] = print_sequence
     payload["arrange"] = arrange
 
     lines = [
-        f"Tier 2 Slicer QA on {proj_dir.name}/{ver}: {report.status.upper()} — {report.message}",
+        f"Tier 2 Slicer QA on {proj_dir.name}/{ver}/{view_id}: {report.status.upper()} "
+        f"({report.source}) — {report.message}",
         _format_slicer_metrics_line(payload),
     ]
     warns = payload.get("warnings")
@@ -1957,6 +1863,7 @@ def handle_generate_render_pack(
     extra_slices: Sequence[ExtraSliceSpec | dict[str, Any]] | None = None,
     slices_only: bool = False,
     view_asset: str | None = None,
+    expected_revision: str | None = None,
 ) -> types.CallToolResult:
     """Render 4 diagnostic PNG sheets (plus optional targeted ``sheet5_targeted_slices.png``)."""
     if backend not in {"auto", "playwright", "python"}:
@@ -2004,7 +1911,14 @@ def handle_generate_render_pack(
             rp_kwargs["slices_only"] = True
         if clean_view_asset is not None:
             rp_kwargs["view_asset"] = clean_view_asset
-        manifest = run_render_pack(proj_dir, ver, **rp_kwargs)
+        with flock_directory(proj_dir):
+            iter_dir = view_directory(get_iteration_dir(proj_dir, ver), "default")
+            if (
+                expected_revision
+                and view_revision(iter_dir, clean_view_asset or "default") != expected_revision
+            ):
+                raise ProjectError("Draft changed before rendering")
+            manifest = run_render_pack(proj_dir, ver, **rp_kwargs)
     except Exception as exc:
         return error_result(str(exc), error_code="render_pack_failed")
 
@@ -2064,15 +1978,15 @@ def handle_get_iteration_evidence(
     try:
         proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
         ver = resolve_active_or_explicit_iteration(proj_dir, iteration)
-        iter_dir = get_iteration_dir(proj_dir, ver).resolve()
-        if not iter_dir.is_dir():
-            return error_result(
-                f"Iteration {ver!r} does not exist in {proj_dir.name}",
-                error_code="iteration_not_found",
-            )
-    except (AssetSecurityError, FileNotFoundError, ProjectError) as exc:
+        with flock_directory(proj_dir):
+            iter_dir = view_directory(get_iteration_dir(proj_dir, ver), "default")
+            return _iteration_evidence(proj_dir, ver, iter_dir)
+    except (OSError, ValueError) as exc:
         return error_result(str(exc), error_code="iteration_evidence_unavailable")
 
+
+def _iteration_evidence(proj_dir: Path, ver: str, iter_dir: Path) -> types.CallToolResult:
+    revision = view_revision(iter_dir, "default")
     resolved_proj = proj_dir.resolve()
     artifacts: dict[str, str] = {}
 
@@ -2094,37 +2008,20 @@ def handle_get_iteration_evidence(
         if cand.is_file() and not cand.is_symlink():
             artifacts[name] = str(cand.relative_to(resolved_proj))
 
-    # 1. Tier 1 qa-geometry.json + primary model binding
-    qa_geom_sha: str | None = None
-    geom_ok: bool | None = None
-    geom_report: GeometryQAReport | None = None
-    geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-    if geom_path.is_file() and not geom_path.is_symlink():
-        try:
-            geom_bytes = geom_path.read_bytes()
-            qa_geom_sha = sha256_bytes(geom_bytes)
-            geom_report = GeometryQAReport.model_validate_json(geom_bytes.decode("utf-8"))
-            geom_ok = geom_report.ok
-        except (OSError, UnicodeDecodeError, ValidationError, ValueError):
-            pass
-
-    model_file: Path | None = None
-    if geom_report is not None and geom_report.model_path:
-        resolved_model = resolve_iter_artifact(resolved_proj, iter_dir, geom_report.model_path)
-        if resolved_model is not None and resolved_model.is_file():
-            model_file = resolved_model
-    if model_file is None:
+    geom = verify_geometry_qa_artifact(proj_dir, iter_dir, ver, check_step_file=True)
+    qa_geom_sha = geom.qa_sha256
+    geom_ok = not geom.reasons if qa_geom_sha else None
+    model_sha = geom.model_sha256
+    if model_sha is None:
         for name in (
             IterationFiles.MODEL_3MF,
             IterationFiles.MODEL_STL,
             IterationFiles.MODEL_STEP,
             IterationFiles.PREVIEW_GLB,
         ):
-            cand = iter_dir / name
-            if cand.is_file() and not cand.is_symlink():
-                model_file = cand
+            if name in artifacts:
+                model_sha = sha256_file(iter_dir / name)
                 break
-    model_sha: str | None = sha256_file(model_file) if model_file is not None else None
 
     # 2. Tier 2 qa-slice.json + optional plate.gcode.3mf binding
     qa_slice_sha: str | None = None
@@ -2143,18 +2040,14 @@ def handle_get_iteration_evidence(
         except (OSError, UnicodeDecodeError, ValidationError, ValueError):
             slicer_status = "invalid"
 
-    if slicer_status != "slicer_unavailable":
-        plate_file: Path | None = None
-        if slice_report is not None and slice_report.plate_path:
-            resolved_plate = resolve_iter_artifact(resolved_proj, iter_dir, slice_report.plate_path)
-            if resolved_plate is not None and resolved_plate.is_file():
-                plate_file = resolved_plate
-        if plate_file is None:
-            default_plate = iter_dir / IterationFiles.PLATE_GCODE_3MF
-            if default_plate.is_file() and not default_plate.is_symlink():
-                plate_file = default_plate
-        if plate_file is not None:
-            plate_sha = sha256_file(plate_file)
+    current_slice = verified_slice(proj_dir, iter_dir, "default")
+    if current_slice:
+        plate_sha = current_slice.plate_sha256
+    else:
+        if slice_ok:
+            slicer_status = "unverified"
+        slice_ok = False if qa_slice_sha else None
+        artifacts.pop(IterationFiles.PLATE_GCODE_3MF, None)
 
     # 3. Diagnostic render PNGs + optional render_manifest.json
     render_sha256: dict[str, str] = {}
@@ -2187,6 +2080,7 @@ def handle_get_iteration_evidence(
     slicer_available = detect_bambu_studio_cli() is not None
 
     evidence: dict[str, Any] = {
+        "view_revision": revision,
         "model_sha256": model_sha,
         "qa_geometry_sha256": qa_geom_sha,
         "qa_slice_sha256": qa_slice_sha,
@@ -2198,6 +2092,7 @@ def handle_get_iteration_evidence(
         "project_id": proj_dir.name,
         "iteration": ver,
         "iteration_dir": str(iter_dir.relative_to(resolved_proj)),
+        "view_revision": revision,
         "slicer_available": slicer_available,
         "slicer_status": slicer_status,
         "geometry_qa_ok": geom_ok,
@@ -2264,6 +2159,7 @@ def handle_log_critic_review(
         record = CriticReviewRecord.model_validate(
             {
                 "iteration": iteration,
+                "view_revision": evidence_payload.pop("view_revision", None),
                 "reviewer_role": reviewer_role_stamp,
                 "verdict": verdict,
                 "summary": summary,
@@ -2341,9 +2237,10 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         title="Build CAD Iteration",
         description=(
             "Build or rebuild a CAD iteration in an isolated temp-staged subprocess and "
-            "atomically commit model.py, params.json, STEP/STL, Bambu 3MF, and glTF 2.0 "
+            "publish model.py, params.json, STEP/STL, Bambu 3MF, and glTF 2.0 "
             "preview.glb on exit 0. Script build_part(material=...) may return build123d "
-            "shapes or manifold3d.Manifold / trimesh.Trimesh; parameters populates params.json. "
+            "shapes or manifold3d.Manifold / trimesh.Trimesh. Declare a parameters keyword "
+            "in build_part to receive design dimensions from params.json. "
             "Recommended single-call pipeline: pass run_qa=True, render_on_pass='python' for "
             "fast iterative drafts, or run_qa=True, render_on_pass='auto' for release candidates."
         ),
@@ -2386,9 +2283,9 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             ),
         ] = None,
         material: Annotated[
-            MaterialLiteral,
-            Field(description="Primary material ID: pla_basic, petg_cf, pla_plus, or tpu."),
-        ] = "pla_basic",
+            MaterialLiteral | None,
+            Field(description="Keep draft material when omitted. New builds default to pla_basic."),
+        ] = None,
         part_materials: Annotated[
             list[str] | None,
             Field(description="Optional per-body material IDs for multi-body exports."),
@@ -2406,14 +2303,14 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             Field(description="Optional per-body hex RGB colors (e.g. ['#1E1E22', '#E8833A'])."),
         ] = None,
         center_xy: Annotated[
-            bool,
+            bool | None,
             Field(
                 description=(
-                    "Auto-center exported model XY around (0, 0) on P2S bed (default True; "
-                    "set False only for deliberate asymmetric/plate-fixed layouts)."
+                    "Auto-center around the bed origin. Omit to keep the draft setting. "
+                    "New builds default to True."
                 )
             ),
-        ] = True,
+        ] = None,
         summary: Annotated[
             str, Field(description="Short change summary recorded in params.json and state.json.")
         ] = "",
@@ -2421,7 +2318,8 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             dict[str, Any] | None,
             Field(
                 description=(
-                    "Key design dimensions/parameters persisted in iterations/vNNN/params.json."
+                    "Pass dimensions to build_part(parameters=...) and save in params.json. "
+                    "Omit to reuse the draft's values, pass {} to reset. part_tag is metadata."
                 )
             ),
         ] = None,
@@ -2438,8 +2336,9 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             str | None,
             Field(
                 description=(
-                    "Optional post-trip human decision ID (author='human', timestamp > tripped_at) "
-                    "to unlock a tripped CircuitBreaker for this milestone."
+                    "Optional decision ID previously recorded by the operator with "
+                    "harness breaker approve for this exact stop. Omit to use matching approvals "
+                    "already recorded for each stop."
                 )
             ),
         ] = None,
@@ -2451,7 +2350,7 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             Field(
                 description=(
                     "When True, immediately run Tier 1 Geometry QA + Tier 2 Slicer QA after "
-                    "commit and return findings + live evidence digests in one call."
+                    "publication. Nested plates get independent results in qa_by_view."
                 )
             ),
         ] = False,
@@ -2514,6 +2413,12 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             bool,
             Field(description="True if coordinates are exact plate positions (cutter keep-out)."),
         ] = False,
+        view_id: Annotated[
+            str, Field(description="Use default for a single model or plate:<name> for one plate.")
+        ] = "default",
+        expected_revision: Annotated[
+            str | None, Field(description="Reject a changed Studio view before checking it.")
+        ] = None,
         part_tag: Annotated[
             str | None,
             Field(
@@ -2532,6 +2437,8 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             part_materials=part_materials,
             ams_mode=ams_mode,
             plate_coordinates=plate_coordinates,
+            view_id=view_id,
+            expected_revision=expected_revision,
             part_tag=part_tag,
         )
 
@@ -2548,6 +2455,12 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         timeout_s: Annotated[
             int, Field(description="Slicer timeout in seconds (clamped 10..600).")
         ] = 180,
+        view_id: Annotated[
+            str, Field(description="Use default for a single model or plate:<name> for one plate.")
+        ] = "default",
+        expected_revision: Annotated[
+            str | None, Field(description="Reject a changed Studio view before slicing it.")
+        ] = None,
         print_sequence: Annotated[
             PrintSequenceLiteral,
             Field(description="Slicer print sequence: 'by layer' (default) or 'by object'."),
@@ -2565,6 +2478,8 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
             iteration=iteration,
             timeout_s=timeout_s,
             print_sequence=print_sequence,
+            view_id=view_id,
+            expected_revision=expected_revision,
             arrange=arrange,
         )
 
@@ -2634,7 +2549,7 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         name="get_iteration_evidence",
         title="Get Iteration Evidence Hashes (Read-Only)",
         description=(
-            "Compute live on-disk SHA-256 digests (model, qa-geometry, qa-slice, plate, and "
+            "Compute view_revision and live SHA-256 digests (model, QA reports, plate, and "
             "render PNGs) plus project-relative artifact paths for fail-closed log_critic_review. "
             "Compact EVIDENCE_JSON is embedded directly in TextContent."
         ),
@@ -2657,8 +2572,9 @@ def register_cad_qa_tools(server: HarnessFastMCP) -> None:
         description=(
             "Persist a Tier 3 CriticReviewRecord via fail-closed SHA-256 proof verification "
             "(obtain exact live digests from get_iteration_evidence) with CircuitBreaker tracking. "
-            "Accepts evidence and vqa_checks as structured dict/list OR JSON-encoded strings; "
-            "evidence may be omitted on FAIL/CONCERNS (PASS stays 100% fail-closed)."
+            "PASS requires evidence.view_revision and hashes from get_iteration_evidence. "
+            "Accepts evidence and vqa_checks as objects or JSON strings. Evidence may be omitted "
+            "on FAIL/CONCERNS."
         ),
     )
     def tool_log_critic_review(

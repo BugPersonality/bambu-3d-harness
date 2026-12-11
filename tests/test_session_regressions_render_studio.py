@@ -79,7 +79,15 @@ def test_render_pack_atomic_writes_and_render_manifest_json(
     monkeypatch.setattr(render_pack_mod, "atomic_write_bytes", _spy_bytes)
     monkeypatch.setattr(render_pack_mod, "atomic_write_text", _spy_text)
 
-    manifest = generate_render_pack(proj_dir, "v001", repo_root=repo, backend="python")
+    # A renderer running under the project lock must never need a second state read.
+    requested: list[str] = []
+
+    def capture(**kwargs: Any) -> None:
+        requested.append(kwargs["glb_rel_url"])
+
+    monkeypatch.setattr(render_pack_mod, "try_playwright_captures", capture)
+    manifest = generate_render_pack(proj_dir, "v001", repo_root=repo, backend="auto")
+    assert requested == [f"/projects/{proj_dir.name}/iterations/v001/model.stl"]
 
     assert [s.name for s in manifest.sheets] == list(RENDER_SHEET_NAMES)
     assert [p.name for p in atomic_bytes_paths] == list(RENDER_SHEET_NAMES)

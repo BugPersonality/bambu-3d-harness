@@ -33,12 +33,14 @@ from harness.project import (
     sha256_file,
 )
 from harness.render.render_pack import RENDER_SHEET_NAMES
+from harness.selection import view_revision
 from harness.validators.slicer_qa import parse_sliced_3mf
 from tests.factories import (
     STUDIO_DIST_HTML,
     build_desk_clip_gcode_3mf,
     invoke_pre_tool_hook,
     mcp_session,
+    mock_cli_report,
     read_glb_json_chunk,
     render_desk_clip_script,
     valid_png_bytes,
@@ -278,9 +280,7 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
             assert v1_slice.toolchanges == ["M620 S0A"]
             assert v1_slice.toolchange_count == 1
             assert v1_slice.flush_warning is False
-            v1_slice = v1_slice.model_copy(
-                update={"plate_path": str(v1_plate.relative_to(proj_dir))}
-            )
+            v1_slice = mock_cli_report(v1_slice, v1_plate, proj_dir)
             v1_slice_path = v1_dir / IterationFiles.QA_SLICE
             v1_slice_path.write_text(v1_slice.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
@@ -310,6 +310,7 @@ async def run_stage1_v1_setup(repo_root: Path, *, verify_full: bool) -> str:
             assert len(read_decisions(proj_dir)) == 1
 
             v1_evidence: dict[str, Any] = {
+                "view_revision": view_revision(v1_dir, "default"),
                 "model_sha256": v1_model_sha,
                 "qa_geometry_sha256": sha256_file(qa_v1_path),
                 "qa_slice_sha256": sha256_file(v1_slice_path),
@@ -427,6 +428,8 @@ async def run_stage2_lock_and_v2_revision(
                     "project_id": pid,
                     "iteration": "v001",
                     "pin": {
+                        "view_id": "default",
+                        "view_revision": view_revision(v1_dir, "default"),
                         "pin_number": 1,
                         "cad_mm": [6.3, 18.0, 22.0],
                         "normal_cad": [0.0, 0.0, 1.0],
@@ -547,9 +550,7 @@ async def run_stage2_lock_and_v2_revision(
             v2_slice = parse_sliced_3mf(v2_plate, model_sha256=v2_model_sha)
             assert isinstance(v2_slice, SlicerQAReport)
             assert v2_slice.ok is True and v2_slice.status == "pass"
-            v2_slice = v2_slice.model_copy(
-                update={"plate_path": str(v2_plate.relative_to(proj_dir))}
-            )
+            v2_slice = mock_cli_report(v2_slice, v2_plate, proj_dir)
             v2_slice_path = v2_dir / IterationFiles.QA_SLICE
             v2_slice_path.write_text(v2_slice.model_dump_json(indent=2) + "\n", encoding="utf-8")
 
@@ -613,6 +614,7 @@ async def run_stage2_lock_and_v2_revision(
                         },
                     ],
                     "evidence": {
+                        "view_revision": view_revision(v2_dir, "default"),
                         "model_sha256": v2_model_sha,
                         "qa_geometry_sha256": sha256_file(v2_dir / IterationFiles.QA_GEOMETRY),
                         "qa_slice_sha256": sha256_file(v2_slice_path),

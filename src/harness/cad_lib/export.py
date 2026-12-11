@@ -73,6 +73,7 @@ from harness.mesh.threemf import (
     ThreeMFPartSpec,
     ZColorBand,
     is_valid_ams_slot,
+    resolve_part_material,
     write_bambu_3mf,
 )
 from harness.mesh.threemf import inject_bambu_3mf_metadata as _inject_bambu_3mf_metadata
@@ -451,18 +452,10 @@ def export_iteration_artifacts(
             raise ValueError(f"AMS slot index must be in 1..16 or 254 (vt_tray), got {slot}")
         resolved_slots.append(slot)
 
-        if part_materials and idx < len(part_materials):
-            p_mat = normalize_material_id(part_materials[idx])
-        elif ams_overrides and slot in ams_overrides and ams_overrides[slot].material_id:
-            ov_mat = ams_overrides[slot].material_id
-            assert ov_mat is not None
-            p_mat = normalize_material_id(ov_mat)
-        else:
-            try:
-                p_mat = normalize_material_id(get_ams_slot_config(slot, profile=cal).material_id)
-            except KeyError:
-                p_mat = base_mat
-        resolved_materials.append(p_mat)
+        requested = part_materials[idx] if part_materials and idx < len(part_materials) else None
+        if requested is None and base_mat != MaterialId.PLA_BASIC:
+            requested = base_mat
+        resolved_materials.append(resolve_part_material(slot, cal, ams_overrides, requested))
 
         explicit_hex = (
             part_colors_hex[idx]

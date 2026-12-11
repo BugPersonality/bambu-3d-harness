@@ -33,19 +33,21 @@ from typing import Any, Final, Literal
 
 from pydantic import ValidationError
 
-from harness.config import PrintFiles, ProjectFiles, get_watchdog_advisory_only
+from harness.config import PRINT_ID_RE, PrintFiles, ProjectFiles, get_watchdog_advisory_only
 from harness.contracts import (
     AirQualityTimerState,
     EdgeCvVerdict,
     HmsAlert,
     LedgerEntry,
     PlateObjectInfo,
+    PrinterConnectionMode,
     PrinterRunState,
     PrinterTelemetrySnapshot,
     PrintMonitorStatus,
     PrintTelemetryLog,
     PrintTelemetrySample,
     PrintWatchdogConfig,
+    ProjectPhase,
     Severity,
     StagedPrintTicket,
     WatchdogEvent,
@@ -54,12 +56,13 @@ from harness.contracts import (
     utc_now,
 )
 from harness.io_atomic import atomic_write_text, flock_directory, sha256_file
-from harness.printer.base import PrinterAdapter
+from harness.printer.base import PrinterAdapter, submitted_job_name
 from harness.printer.edge_cv import (
     EdgeDefectDetector,
     EwmaDefectSmoother,
     NoOpEdgeDefectDetector,
 )
+from harness.printer.submission import read_print_ticket
 from harness.printer.telemetry import (
     CAMERA_DEGRADED_HMS_CODES,
     CLUMPING_HMS_CODES,
@@ -70,7 +73,7 @@ from harness.printer.telemetry import (
     USER_PAUSE_STAGE_CODES,
     decode_print_error,
 )
-from harness.project import append_ledger
+from harness.project import append_ledger, update_project_state
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,26 @@ def _infer_hms_defect_tag(code: str) -> str | None:
     return None
 
 
+def matches_print_job(ticket: StagedPrintTicket, telemetry: PrinterTelemetrySnapshot) -> bool:
+    """Local pNNN IDs repeat across projects. A submission alone is not a running job."""
+    status = "simulated" if telemetry.mode is PrinterConnectionMode.MOCK else "started"
+    return (
+        ticket.status == status
+        and telemetry.online
+        and telemetry.active_job_name == submitted_job_name(ticket)
+    )
+
+
+def _bed_safe(completed: bool, telemetry: PrinterTelemetrySnapshot | None) -> bool:
+    return (
+        completed
+        and telemetry is not None
+        and telemetry.online
+        and telemetry.state is PrinterRunState.FINISH
+        and 0 < telemetry.bed_temp_c < PETG_CF_SAFE_REMOVE_TEMP_C
+    )
+
+
 class PrintWatchdog:
     """Event-driven Phase P5 Live Print Watchdog subscribed to a :class:`PrinterAdapter`."""
 
@@ -167,6 +190,7 @@ class PrintWatchdog:
         self._adapter = adapter
         self._project_dir = project_dir.resolve()
         self._ticket = ticket
+        self._submitted_name = submitted_job_name(ticket) if ticket.status == "submitted" else None
         self._project_id = project_dir.resolve().name
         self._print_id = ticket.ticket_id
         self._print_dir = self._project_dir / ProjectFiles.PRINTS_DIR / self._print_id
@@ -307,14 +331,14 @@ class PrintWatchdog:
             self._snapshots_dir.mkdir(parents=True, exist_ok=True)
             now_dt = self._now_fn()
             now_mono = self._clock()
-            self._started_at = now_dt
-            self._started_mono = now_mono
             self._updated_at = now_dt
             self._active = True
             self._finalized = False
-            self._health = WatchdogHealth.PREPARING
-
-            if initial_telemetry is not None:
+            self._health = WatchdogHealth.IDLE
+            if initial_telemetry is not None and matches_print_job(self._ticket, initial_telemetry):
+                self._started_at = now_dt
+                self._started_mono = now_mono
+                self._health = WatchdogHealth.PREPARING
                 self._last_telemetry = initial_telemetry
                 self._prev_state = initial_telemetry.state
                 self._record_peaks_and_sample(initial_telemetry, now_dt, now_mono, force=True)
@@ -335,7 +359,7 @@ class PrintWatchdog:
             self._adapter.add_telemetry_listener(self._on_telemetry)
             self._subscribed = True
 
-        if evaluate_initial:
+        if evaluate_initial or (self._submitted_name and initial_telemetry is not None):
             snap = initial_telemetry or self._adapter.get_telemetry()
             self.handle_telemetry(snap)
 
@@ -768,14 +792,13 @@ class PrintWatchdog:
         post_print_active = False
         post_print_remaining_s = 0
         petg_cooldown_active = False
-        bed_safe = True
+        bed_safe = _bed_safe(self._health is WatchdogHealth.COMPLETED, telemetry)
 
         if self._finished_mono is not None:
             since_finish = max(0, int(now_mono - self._finished_mono))
             post_print_remaining_s = max(0, POST_PRINT_PURIFY_TARGET_S - since_finish)
             post_print_active = post_print_remaining_s > 0
             if is_petg:
-                bed_safe = bed_temp_c < PETG_CF_SAFE_REMOVE_TEMP_C
                 petg_cooldown_active = not bed_safe
 
         if emit_events:
@@ -823,10 +846,8 @@ class PrintWatchdog:
                 mins = (post_print_remaining_s + 59) // 60
                 parts.append(f"Run HEPA H13 + carbon purifier for {mins} more min")
             if petg_cooldown_active:
-                parts.append(
-                    f"Wait for Textured PEI bed to cool ({bed_temp_c:.1f} °C -> < 35 °C)"
-                )
-            advisory = "; ".join(parts) if parts else "Post-print air purge & plate cooldown clear."
+                parts.append(f"Wait for Textured PEI bed to cool ({bed_temp_c:.1f} °C -> < 35 °C)")
+            advisory = "; ".join(parts) if parts else "Post-print air purge complete."
         elif is_petg:
             advisory = (
                 "PETG-CF active (15 m² office): crack window now + run HEPA H13 & carbon "
@@ -917,7 +938,11 @@ class PrintWatchdog:
             effective_action = "skip_object" if recommended_action == "skip_object" else "pause"
         elif telemetry.state is PrinterRunState.RUNNING:
             try:
-                paused = bool(self._call_adapter_suppressed(self._adapter.pause_print))
+                sent = bool(self._call_adapter_suppressed(self._adapter.pause_print))
+                paused = sent and telemetry.mode is PrinterConnectionMode.MOCK
+                if not paused:
+                    effective_title = "Pause requested" if sent else "Pause declined"
+                    effective_message = f"{message} Check the printer for confirmation."
             except Exception as exc:
                 logger.warning("Watchdog auto-pause adapter call failed: %s", exc)
                 paused = False
@@ -991,11 +1016,7 @@ class PrintWatchdog:
                     WatchdogHealth.CANCELLED,
                     WatchdogHealth.FAILED,
                 }:
-                    self._health = (
-                        WatchdogHealth.COMPLETED
-                        if telemetry.progress_pct >= 99
-                        else WatchdogHealth.IDLE
-                    )
+                    self._health = WatchdogHealth.IDLE
 
             self._compute_air_timers(telemetry, now_mono, emit_events=True)
             self._update_ticket_and_ledger_on_terminal(telemetry)
@@ -1051,7 +1072,7 @@ class PrintWatchdog:
                     existing = StagedPrintTicket.model_validate_json(
                         staged_path.read_text(encoding="utf-8")
                     )
-                    if existing.status == "started":
+                    if existing == self._ticket and existing.status == "started":
                         updated = existing.model_copy(update={"status": new_ticket_status})
                         atomic_write_text(
                             staged_path, updated.model_dump_json(indent=2) + "\n"
@@ -1079,6 +1100,49 @@ class PrintWatchdog:
                     ),
                 )
 
+    def _confirm_running(self, telemetry: PrinterTelemetrySnapshot) -> bool:
+        """Do not attribute unrelated traffic, or a stale FINISH, to a submitted job."""
+        if self._ticket.status != "submitted":
+            return matches_print_job(self._ticket, telemetry)
+        if (
+            not telemetry.online
+            or telemetry.mode is PrinterConnectionMode.MOCK
+            or telemetry.state is not PrinterRunState.RUNNING
+            or telemetry.active_job_name != self._submitted_name
+        ):
+            return False
+        path = self._print_dir / PrintFiles.STAGED_JSON
+        with flock_directory(self._project_dir):
+            if read_print_ticket(self._project_dir, self._print_id) != self._ticket:
+                return False
+            confirmed = self._ticket.model_copy(update={"status": "started"})
+            atomic_write_text(path, confirmed.model_dump_json(indent=2) + "\n")
+            self._ticket = confirmed
+        append_ledger(
+            self._project_dir,
+            LedgerEntry(
+                project_id=self._project_id,
+                event_type="print_started",
+                ticket_id=self._print_id,
+                actor="watchdog",
+                iteration=confirmed.iteration,
+                artifact_sha256=confirmed.plate_sha256,
+                summary="Device reported RUNNING for the submitted job.",
+            ),
+        )
+        update_project_state(
+            self._project_dir,
+            lambda state: (
+                state.model_copy(update={"phase": ProjectPhase.PRINT})
+                if (
+                    state.phase is ProjectPhase.PREFLIGHT
+                    and state.active_version == confirmed.iteration
+                )
+                else state
+            ),
+        )
+        return True
+
     def handle_telemetry(self, telemetry: PrinterTelemetrySnapshot) -> PrintMonitorStatus:
         """Process a single live telemetry snapshot deterministically (0 LLM tokens).
 
@@ -1086,6 +1150,10 @@ class PrintWatchdog:
         short-held (never held across blocking camera, MQTT, or Edge CV I/O).
         """
         with self._process_lock:
+            if not self._confirm_running(telemetry):
+                with self._lock:
+                    self._last_telemetry = None
+                return self.get_status(live_telemetry=telemetry)
             is_terminal = False
             with self._lock:
                 now_dt = self._now_fn()
@@ -1879,7 +1947,7 @@ class PrintWatchdog:
                 print_id=self._print_id,
                 iteration=self._ticket.iteration,
                 material_ids=list(self._ticket.material_ids),
-                started_at=self._started_at or self._now_fn(),
+                started_at=self._started_at,
                 finished_at=self._finished_at,
                 duration_s=duration_s,
                 final_health=self._health,
@@ -1912,6 +1980,8 @@ class PrintWatchdog:
             self._print_dir.mkdir(parents=True, exist_ok=True)
             log = self.build_telemetry_log()
             tel_path = self._print_dir / PrintFiles.TELEMETRY_JSON
+            if self._started_at is None and (self._submitted_name or tel_path.exists()):
+                return log
             atomic_write_text(tel_path, log.model_dump_json(indent=2) + "\n")
             self._write_snapshots_index()
             self._telemetry_log_rel_path = (
@@ -1928,11 +1998,13 @@ class PrintWatchdog:
         """Return a live :class:`PrintMonitorStatus` for MCP & 3D Studio."""
         with self._lock:
             tel = live_telemetry or self._last_telemetry
+            if tel is not None and not matches_print_job(self._ticket, tel):
+                tel = None
             now_mono = self._clock()
             air = self._compute_air_timers(tel, now_mono, emit_events=False)
 
             state = tel.state if tel is not None else PrinterRunState.UNKNOWN
-            online = tel.online if tel is not None else False
+            online = self._active and tel is not None and tel.online
             has_blocking_fault = bool(
                 tel is not None
                 and (
@@ -1985,12 +2057,12 @@ class PrintWatchdog:
             ]
 
             return PrintMonitorStatus(
-                active=self._active,
+                active=self._active and tel is not None,
                 advisory_only=self._advisory_only,
                 project_id=self._project_id,
                 print_id=self._print_id,
                 iteration=self._ticket.iteration,
-                health=self._health,
+                health=self._health if tel is not None or not self._active else WatchdogHealth.IDLE,
                 updated_at=self._updated_at,
                 started_at=self._started_at,
                 finished_at=self._finished_at,
@@ -2028,63 +2100,61 @@ def load_persisted_print_monitor_status(
 ) -> PrintMonitorStatus | None:
     """Reconstruct a read-only :class:`PrintMonitorStatus` from disk when no live watchdog runs."""
     prints_dir = project_dir / ProjectFiles.PRINTS_DIR
-    if not prints_dir.is_dir():
+    if not prints_dir.is_dir() or prints_dir.is_symlink():
         return None
-
-    target_dir: Path | None = None
-    if print_id is not None:
-        cand = prints_dir / print_id
-        if cand.is_dir():
-            target_dir = cand
-    else:
-        candidates = sorted(
+    if print_id is None:
+        print_id = max(
             (
-                d
+                d.name
                 for d in prints_dir.iterdir()
-                if d.is_dir() and (d / PrintFiles.STAGED_JSON).is_file()
+                if PRINT_ID_RE.fullmatch(d.name)
+                and not d.is_symlink()
+                and (d / PrintFiles.STAGED_JSON).is_file()
             ),
-            key=lambda p: p.name,
-            reverse=True,
+            default=None,
         )
-        if candidates:
-            target_dir = candidates[0]
-
-    if target_dir is None:
+    if print_id is None:
+        return None
+    try:
+        ticket = read_print_ticket(project_dir, print_id)
+    except (OSError, ValueError):
         return None
 
-    staged_path = target_dir / PrintFiles.STAGED_JSON
-    tel_path = target_dir / PrintFiles.TELEMETRY_JSON
-    ticket: StagedPrintTicket | None = None
-    if staged_path.is_file():
-        with contextlib.suppress(OSError, ValidationError, ValueError):
-            ticket = StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-
+    tel_path = prints_dir / print_id / PrintFiles.TELEMETRY_JSON
     tel_log: PrintTelemetryLog | None = None
-    if tel_path.is_file():
+    if (
+        ticket.status in {"started", "completed", "cancelled", "simulated"}
+        and tel_path.is_file()
+        and not tel_path.is_symlink()
+    ):
         with contextlib.suppress(OSError, ValidationError, ValueError):
-            tel_log = PrintTelemetryLog.model_validate_json(tel_path.read_text(encoding="utf-8"))
+            history = PrintTelemetryLog.model_validate_json(tel_path.read_bytes())
+            if (
+                history.project_id == ticket.project_id
+                and history.print_id == ticket.ticket_id
+                and history.iteration == ticket.iteration
+            ):
+                tel_log = history
 
-    if ticket is None and tel_log is None:
-        return None
-
-    pid = project_dir.name
-    resolved_print_id = target_dir.name
-    material_ids = (
-        list(tel_log.material_ids)
-        if tel_log is not None
-        else (list(ticket.material_ids) if ticket is not None else [])
+    mat_profile = _classify_material_profile(ticket.material_ids)
+    completed = (
+        tel_log is not None
+        and tel_log.finished_at is not None
+        and tel_log.final_health is WatchdogHealth.COMPLETED
+        and tel_log.final_printer_state is PrinterRunState.FINISH
+        and ticket.status in {"completed", "simulated"}
     )
-    mat_profile = _classify_material_profile(material_ids)
-    bed_temp = live_telemetry.bed_temp_c if live_telemetry is not None else 0.0
-    bed_safe = True if mat_profile != "petg_cf" else (bed_temp < PETG_CF_SAFE_REMOVE_TEMP_C)
-
-    plate_objects = list(ticket.plate_objects) if ticket is not None else []
-    label_enabled = bool(ticket.label_object_enabled) if ticket is not None else False
-    skipped_set: set[int] = {o.identify_id for o in plate_objects if o.skipped}
-    if tel_log is not None and tel_log.skipped_object_ids:
-        skipped_set |= set(tel_log.skipped_object_ids)
-    if live_telemetry is not None and live_telemetry.skipped_object_ids:
-        skipped_set |= set(live_telemetry.skipped_object_ids)
+    if live_telemetry and (
+        live_telemetry.active_job_name != submitted_job_name(ticket)
+        or (live_telemetry.mode is PrinterConnectionMode.MOCK) != (ticket.status == "simulated")
+        or not completed
+    ):
+        live_telemetry = None
+    bed_safe = _bed_safe(completed, live_telemetry)
+    plate_objects = ticket.plate_objects
+    skipped_set = {o.identify_id for o in plate_objects if o.skipped}
+    if tel_log is not None:
+        skipped_set.update(tel_log.skipped_object_ids)
     skipped = sorted(skipped_set)
 
     milestones = list(tel_log.milestones) if tel_log is not None else []
@@ -2100,20 +2170,12 @@ def load_persisted_print_monitor_status(
         for s in (tel_log.samples[-MAX_TEMP_HISTORY_POINTS:] if tel_log is not None else [])
     ]
 
-    state = live_telemetry.state if live_telemetry is not None else PrinterRunState.UNKNOWN
-    online = live_telemetry.online if live_telemetry is not None else False
-    remaining_objs = [o for o in plate_objects if o.identify_id not in skipped_set]
-
     return PrintMonitorStatus(
         active=False,
         advisory_only=get_watchdog_advisory_only(),
-        project_id=pid,
-        print_id=resolved_print_id,
-        iteration=(
-            tel_log.iteration
-            if tel_log is not None
-            else (ticket.iteration if ticket is not None else None)
-        ),
+        project_id=ticket.project_id,
+        print_id=print_id,
+        iteration=ticket.iteration,
         health=tel_log.final_health if tel_log is not None else WatchdogHealth.IDLE,
         started_at=tel_log.started_at if tel_log is not None else None,
         finished_at=tel_log.finished_at if tel_log is not None else None,
@@ -2132,31 +2194,20 @@ def load_persisted_print_monitor_status(
                 and mat_profile == "petg_cf"
                 and not bed_safe
             ),
-            bed_temp_c=bed_temp,
+            bed_temp_c=live_telemetry.bed_temp_c if live_telemetry else 0.0,
             bed_safe_to_remove=bed_safe,
-            advisory_text=ticket.air_quality_advisory if ticket is not None else "",
+            advisory_text=ticket.air_quality_advisory,
         ),
         events=events,
         active_alerts=active_alerts,
         plate_objects=[
             o.model_copy(update={"skipped": o.identify_id in skipped_set}) for o in plate_objects
         ],
-        label_object_enabled=label_enabled,
+        label_object_enabled=ticket.label_object_enabled,
         skipped_object_ids=skipped,
-        can_pause=online and state is PrinterRunState.RUNNING,
-        can_resume=online and state is PrinterRunState.PAUSE,
-        can_stop=online
-        and state in {PrinterRunState.PREPARE, PrinterRunState.RUNNING, PrinterRunState.PAUSE},
-        can_skip_objects=(
-            online
-            and state in {PrinterRunState.RUNNING, PrinterRunState.PAUSE}
-            and label_enabled
-            and len(plate_objects) >= 2
-            and len(remaining_objs) >= 2
-        ),
         temp_history=temp_history,
         telemetry_log_rel_path=(
-            f"{ProjectFiles.PRINTS_DIR}/{resolved_print_id}/{PrintFiles.TELEMETRY_JSON}"
+            f"{ProjectFiles.PRINTS_DIR}/{print_id}/{PrintFiles.TELEMETRY_JSON}"
             if tel_log is not None
             else None
         ),
@@ -2180,4 +2231,5 @@ __all__ = [
     "POST_PRINT_PURIFY_TARGET_S",
     "PrintWatchdog",
     "load_persisted_print_monitor_status",
+    "matches_print_job",
 ]

@@ -51,6 +51,7 @@ from harness.project import (
     sha256_file,
 )
 from harness.render.render_pack import RENDER_SHEET_NAMES
+from harness.selection import view_revision
 from tests.factories import (
     full_checklist_ack_dict,
     log_valid_pass_review,
@@ -231,6 +232,14 @@ def test_tools_printer_checklist_ack_and_stage_edges(tmp_path: Path) -> None:
             assert not st_res.isError
             assert load_project_state(proj_dir).phase is terminal_phase
 
+        # A coupon ticket must not advance a newer model without evidence.
+        for index in range(2, 12):
+            next_iteration(proj_dir, summary=f"Draft {index}", repo_root=repo)
+        set_project_phase(proj_dir, ProjectPhase.REVIEW)
+        assert not tools_printer.handle_stage_print_job(srv, pid, "v001").isError
+        state = load_project_state(proj_dir)
+        assert state.active_version == "v011" and state.phase is ProjectPhase.REVIEW
+
 
 def test_tools_printer_app_start_print_error_paths_and_single_verification(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -245,12 +254,20 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
         print_id = st_res.structuredContent["ticket"]["ticket_id"]
         staged_path = proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON
         orig_json = staged_path.read_text(encoding="utf-8")
+        ticket = st_res.structuredContent["ticket"]
+
+        def start() -> Any:
+            return tools_printer.handle_app_start_print(
+                srv, pid, print_id, full_checklist_ack_dict(),
+                iteration=ticket["iteration"],
+                view_id=ticket["view_id"],
+                view_revision=ticket["view_revision"],
+                plate_sha256=ticket["plate_sha256"],
+            )
 
         # 1. Corrupt ticket JSON
         staged_path.write_text("{corrupt", encoding="utf-8")
-        r_corrupt = tools_printer.handle_app_start_print(
-            srv, pid, print_id, full_checklist_ack_dict()
-        )
+        r_corrupt = start()
         assert r_corrupt.isError and r_corrupt.structuredContent is not None
         assert r_corrupt.structuredContent["error"] == "corrupt_ticket"
 
@@ -260,11 +277,25 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
             parsed_ticket.model_copy(update={"project_id": "2026-12-09-other"}).model_dump_json(),
             encoding="utf-8",
         )
-        r_mismatch = tools_printer.handle_app_start_print(
-            srv, pid, print_id, full_checklist_ack_dict()
-        )
+        r_mismatch = start()
         assert r_mismatch.isError and r_mismatch.structuredContent is not None
         assert r_mismatch.structuredContent["error"] == "ticket_project_mismatch"
+
+        staged_path.write_text(
+            parsed_ticket.model_copy(update={"ticket_id": "p999"}).model_dump_json(),
+            encoding="utf-8",
+        )
+        assert start().structuredContent["error"] == "ticket_mismatch"
+        staged_path.write_text(orig_json, encoding="utf-8")
+        with monkeypatch.context() as patch:
+            patch.setattr(srv.adapter, "start_print", lambda *_a, **_kw: pytest.fail("adapter"))
+            qa = iter_dir / IterationFiles.QA_SLICE
+            original_qa = qa.read_bytes()
+            qa.chmod(0o644)
+            qa.write_bytes(b"{}")
+            assert start().structuredContent["error"] == "safety_gate_blocked"
+            qa.write_bytes(original_qa)
+            qa.chmod(0o444)
 
         # 3. plate_rel_path traversal escape
         staged_path.write_text(
@@ -273,9 +304,7 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
             ).model_dump_json(),
             encoding="utf-8",
         )
-        r_escape = tools_printer.handle_app_start_print(
-            srv, pid, print_id, full_checklist_ack_dict()
-        )
+        r_escape = start()
         assert r_escape.isError and r_escape.structuredContent is not None
         assert r_escape.structuredContent["error"] == "plate_path_escape"
 
@@ -287,10 +316,15 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
             "_execute_start_print",
             lambda **_kw: (_ for _ in ()).throw(RuntimeError("FTPS reset by peer")),
         )
-        r_err = tools_printer.handle_app_start_print(srv, pid, print_id, full_checklist_ack_dict())
+        r_err = start()
         assert r_err.isError and r_err.structuredContent is not None
         assert r_err.structuredContent["error"] == "printer_adapter_error"
-        assert any(e.event_type == "print_failed" for e in read_ledger(proj_dir))
+        assert r_err.structuredContent["submission_status"] == "unknown"
+        assert StagedPrintTicket.model_validate_json(staged_path.read_bytes()).status == "unknown"
+        assert any(
+            e.event_type == "print_submission" and e.details["submission_status"] == "unknown"
+            for e in read_ledger(proj_dir)
+        )
 
         # 5. Single verification (no duplicate verify_print_execution!) + double-start blocked
         monkeypatch.setattr(srv.adapter, "_execute_start_print", orig_exec)
@@ -303,13 +337,20 @@ def test_tools_printer_app_start_print_error_paths_and_single_verification(
             return orig_get_tel()
 
         monkeypatch.setattr(srv.adapter, "get_telemetry", _counting_tel)
-        r_ok = tools_printer.handle_app_start_print(srv, pid, print_id, full_checklist_ack_dict())
+        assert start().isError
+        assert tel_calls == 0
+        # A distinct attempt requires a new ticket and fresh human review.
+        staged = tools_printer.handle_stage_print_job(srv, pid, "v001")
+        assert staged.structuredContent
+        ticket = staged.structuredContent["ticket"]
+        print_id = ticket["ticket_id"]
+        r_ok = start()
         assert not r_ok.isError
         # 1 inside start_print + 1 for return payload (previously 3!)
         assert tel_calls == 2
 
         # Second start on already-started ticket is blocked without touching adapter
-        r_dup = tools_printer.handle_app_start_print(srv, pid, print_id, full_checklist_ack_dict())
+        r_dup = start()
         assert r_dup.isError and r_dup.structuredContent is not None
         assert r_dup.structuredContent["started"] is False
         assert iter_dir.is_dir()
@@ -333,11 +374,15 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
         proj_b = create_project(slug="dry-b", goal="Dry B", repo_root=repo, date_str="2026-12-09")
 
         # bool ams_id and non-bool rotate_tray rejected
-        r_bool = tools_printer.handle_app_start_ams_drying(srv, 45.0, 4.0, ams_id=True)
+        r_bool = tools_printer.handle_app_start_ams_drying(
+            srv, 45.0, 4.0, ticket_id="bad", ams_id=True
+        )
         assert r_bool.isError and r_bool.structuredContent is not None
         assert r_bool.structuredContent["error"] == "invalid_ams_id"
 
-        r_rot = tools_printer.handle_app_start_ams_drying(srv, 45.0, 4.0, rotate_tray="yes")  # type: ignore[arg-type]
+        r_rot = tools_printer.handle_app_start_ams_drying(
+            srv, 45.0, 4.0, ticket_id="bad", rotate_tray="yes"  # type: ignore[arg-type]
+        )
         assert r_rot.isError and r_rot.structuredContent is not None
         assert r_rot.structuredContent["error"] == "invalid_rotate_tray"
 
@@ -346,10 +391,13 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
             srv, target_material="petg_cf", temp_c=65.0, duration_h=8.0, project_id=proj_a.name
         )
         assert not s_a.isError
+        assert s_a.structuredContent
+        dry_id = s_a.structuredContent["ticket"]["ticket_id"]
 
         # Blocked dry for Project B MUST NOT corrupt Project A's staged ticket!
         blk_b = tools_printer.handle_app_start_ams_drying(
             srv,
+            ticket_id=dry_id,
             temp_c=65.0,
             duration_h=8.0,
             human_pla_removed_confirmed=True,
@@ -365,9 +413,10 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
 
         # Ad-hoc 45 C / 4 h dry on Project A MUST NOT mark the staged 65 C / 8 h ticket "started"!
         adhoc = tools_printer.handle_app_start_ams_drying(
-            srv, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
+            srv, ticket_id=dry_id, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
         )
-        assert not adhoc.isError
+        assert adhoc.isError and adhoc.structuredContent
+        assert adhoc.structuredContent["error"] == "ticket_mismatch"
         disk_a_after = StagedAmsDryTicket.model_validate_json(
             (proj_a / ProjectFiles.PRINTS_DIR / STAGED_AMS_DRY_FILENAME).read_text(encoding="utf-8")
         )
@@ -376,10 +425,19 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
         assert ticket_a_mem_after is not None and ticket_a_mem_after.status == "staged"
 
         # effective_24v AND gate: hardware=True + caller=False while RUNNING -> BLOCKED!
+        def stage_low() -> str:
+            stage = tools_printer.handle_stage_ams_dry(
+                srv, "pla_basic", 45.0, 4.0, project_id=proj_a.name
+            )
+            assert stage.structuredContent
+            return str(stage.structuredContent["ticket"]["ticket_id"])
+
+        low_id = stage_low()
         adapter.set_external_24v_adapter(True)
         adapter.set_state(PrinterRunState.RUNNING)
         blk_24v = tools_printer.handle_app_start_ams_drying(
             srv,
+            ticket_id=low_id,
             temp_c=45.0,
             duration_h=4.0,
             has_external_24v_adapter=False,
@@ -391,6 +449,7 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
         # hardware=True + caller=True while RUNNING -> ALLOWED!
         ok_24v = tools_printer.handle_app_start_ams_drying(
             srv,
+            ticket_id=low_id,
             temp_c=45.0,
             duration_h=4.0,
             has_external_24v_adapter=True,
@@ -405,11 +464,24 @@ def test_tools_printer_ams_drying_isolation_24v_gate_and_adhoc_mismatch(
             "_execute_start_ams_drying",
             lambda **_kw: (_ for _ in ()).throw(RuntimeError("MQTT publish error")),
         )
+        next_id = stage_low()
+        assert next_id != low_id
+        stale = tools_printer.handle_app_start_ams_drying(
+            srv, ticket_id=low_id, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
+        )
+        assert stale.isError and stale.structuredContent
+        assert stale.structuredContent["error"] == "ticket_mismatch"
         err_dry = tools_printer.handle_app_start_ams_drying(
-            srv, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
+            srv, ticket_id=next_id, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
         )
         assert err_dry.isError and err_dry.structuredContent is not None
         assert err_dry.structuredContent["error"] == "printer_adapter_error"
+        assert err_dry.structuredContent["submission_status"] == "unknown"
+        repeat = tools_printer.handle_app_start_ams_drying(
+            srv, ticket_id=next_id, temp_c=45.0, duration_h=4.0, project_id=proj_a.name
+        )
+        assert repeat.isError and repeat.structuredContent
+        assert repeat.structuredContent["error"] == "ticket_not_staged"
 
         # capture_bed_snapshot invalid print_id and adapter failure
         bad_snap = tools_printer.handle_app_capture_bed_snapshot(
@@ -505,6 +577,7 @@ def test_tools_cad_qa_orphan_rollback_qa_phase_and_strict_review_gates(
         renders_dir2 = iter_dir2 / IterationFiles.RENDERS_DIR
         all_renders = {name: sha256_file(renders_dir2 / name) for name in RENDER_SHEET_NAMES}
         base_evidence = {
+            "view_revision": view_revision(iter_dir2, "default"),
             "model_sha256": sha256_file(iter_dir2 / IterationFiles.MODEL_3MF),
             "qa_geometry_sha256": sha256_file(iter_dir2 / IterationFiles.QA_GEOMETRY),
             "qa_slice_sha256": sha256_file(iter_dir2 / IterationFiles.QA_SLICE),
@@ -617,17 +690,20 @@ def test_tools_studio_app_png_b64_artifact_bambu_and_concept_phases(
         assert r_fifo.isError and r_fifo.structuredContent is not None
         assert r_fifo.structuredContent["error"] in {"forbidden_artifact", "artifact_not_found"}
 
-        # app_open_in_bambu_studio: bad filename, missing app, launch failure
+        # A caller supplies the visible selection, never an arbitrary path.
+        from harness.selection import view_revision
+
+        revision = view_revision(v1, "default")
         r_bad_fn = tools_studio_app.handle_app_open_in_bambu_studio(
-            srv, proj_dir.name, "v001", filename="../evil.3mf"
+            srv, proj_dir.name, "v001", "plate:../evil.3mf", revision
         )
         assert r_bad_fn.isError and r_bad_fn.structuredContent is not None
-        assert r_bad_fn.structuredContent["error"] == "invalid_filename"
+        assert r_bad_fn.structuredContent["error"] == "invalid_selection"
 
         fake_app = tmp_path / "BambuStudio.app"
         monkeypatch.setenv(ENV_BAMBU_STUDIO_APP, str(fake_app))
         r_unavail = tools_studio_app.handle_app_open_in_bambu_studio(
-            srv, proj_dir.name, "v001", filename="model.3mf"
+            srv, proj_dir.name, "v001", "default", revision
         )
         assert not r_unavail.isError and r_unavail.structuredContent is not None
         assert r_unavail.structuredContent["status"] == "bambu_studio_unavailable"
@@ -639,7 +715,7 @@ def test_tools_studio_app_png_b64_artifact_bambu_and_concept_phases(
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("open failed")),
         )
         r_launch_err = tools_studio_app.handle_app_open_in_bambu_studio(
-            srv, proj_dir.name, "v001", filename="model.3mf"
+            srv, proj_dir.name, "v001", "default", revision
         )
         assert r_launch_err.isError and r_launch_err.structuredContent is not None
         assert r_launch_err.structuredContent["error"] == "bambu_launch_failed"

@@ -8,9 +8,8 @@ one-way from :mod:`harness.asset_server` (no circular import).
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -25,181 +24,31 @@ from harness.config import (
     STAGED_AMS_DRY_FILENAME,
     VERSION_RE,
     IterationFiles,
-    PrintFiles,
     ProjectFiles,
     get_projects_dir,
 )
 from harness.contracts import (
-    CriticReviewRecord,
     FeedbackSubmission,
-    GeometryQAReport,
     PrinterConnectionMode,
     PrinterTelemetrySnapshot,
     PrintMonitorStatus,
-    SlicerQAReport,
     StagedAmsDryTicket,
     StagedPrintTicket,
     StudioStatePayload,
 )
+from harness.guards.print_guard import verify_staged_evidence
+from harness.io_atomic import flock_directory
 from harness.printer.watchdog import load_persisted_print_monitor_status
 from harness.project import (
     list_projects,
     load_project_state,
     read_decisions,
+    read_print_history,
     resolve_project_dir,
 )
+from harness.selection import current_reports
+from harness.studio_views import studio_artifacts
 from harness.validators.slicer_qa import detect_bambu_studio_cli
-
-_PLATE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_PLATE_UPPER_TOKENS: Final[frozenset[str]] = frozenset({"pla", "petg", "cf", "tpu", "ams", "cad"})
-_ASSEMBLY_GLB_NAME: Final[str] = "assembly.glb"
-_ASSEMBLY_STL_NAME: Final[str] = "assembly.stl"
-_ASSEMBLY_3MF_NAME: Final[str] = "assembly.3mf"
-_PLATES_DIR_NAME: Final[str] = "plates"
-
-
-def _is_contained_regular_file(path: Path, root_real: Path) -> bool:
-    """Return True if ``path`` exists, is a regular file, and resolves inside ``root_real``."""
-    try:
-        resolved = Path(os.path.realpath(path))
-        return resolved.is_relative_to(root_real) and resolved.is_file()
-    except OSError:
-        return False
-
-
-def _format_plate_label(plate_name: str) -> str:
-    """Turn a directory slug like ``plate_a`` into a clean UI pill label ``Plate A``."""
-    cleaned = plate_name.replace("-", " ").replace("_", " ").strip()
-    words: list[str] = []
-    for word in cleaned.split():
-        lower = word.lower()
-        if len(word) == 1 or lower in _PLATE_UPPER_TOKENS:
-            words.append(word.upper())
-        else:
-            words.append(word.capitalize())
-    return " ".join(words) or plate_name
-
-
-def _discover_iteration_view_assets(
-    iter_dir: Path,
-    url_prefix: str,
-    *,
-    root_glb_url: str | None,
-    root_stl_url: str | None,
-    root_3mf_url: str | None,
-) -> list[dict[str, Any]]:
-    """Detect optional ``assembly.glb`` and ``plates/<name>/*`` views inside ``iter_dir``."""
-    iter_real = Path(os.path.realpath(iter_dir))
-
-    assembly_entry: dict[str, Any] | None = None
-    asm_glb = iter_dir / _ASSEMBLY_GLB_NAME
-    if _is_contained_regular_file(asm_glb, iter_real):
-        asm_stl = iter_dir / _ASSEMBLY_STL_NAME
-        asm_3mf = iter_dir / _ASSEMBLY_3MF_NAME
-        assembly_entry = {
-            "id": "assembly",
-            "label": "Assembly",
-            "kind": "assembly",
-            "glb_url": f"{url_prefix}/{_ASSEMBLY_GLB_NAME}",
-            "stl_url": (
-                f"{url_prefix}/{_ASSEMBLY_STL_NAME}"
-                if _is_contained_regular_file(asm_stl, iter_real)
-                else None
-            ),
-            "model_3mf_url": (
-                f"{url_prefix}/{_ASSEMBLY_3MF_NAME}"
-                if _is_contained_regular_file(asm_3mf, iter_real)
-                else None
-            ),
-        }
-
-    plate_entries: list[dict[str, Any]] = []
-    plates_dir = iter_dir / _PLATES_DIR_NAME
-    if plates_dir.is_dir():
-        try:
-            plates_real = Path(os.path.realpath(plates_dir))
-            plates_ok = plates_real.is_relative_to(iter_real)
-        except OSError:
-            plates_ok = False
-        if plates_ok:
-            for plate_dir in sorted(plates_dir.iterdir(), key=lambda p: p.name):
-                plate_name = plate_dir.name
-                if (
-                    plate_name.startswith(".")
-                    or not _PLATE_NAME_RE.fullmatch(plate_name)
-                    or not plate_dir.is_dir()
-                ):
-                    continue
-                try:
-                    plate_real = Path(os.path.realpath(plate_dir))
-                    if not plate_real.is_relative_to(iter_real):
-                        continue
-                except OSError:
-                    continue
-
-                p_glb = plate_dir / IterationFiles.PREVIEW_GLB
-                p_stl = plate_dir / IterationFiles.MODEL_STL
-                p_3mf = plate_dir / IterationFiles.MODEL_3MF
-                glb_url = (
-                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.PREVIEW_GLB}"
-                    if _is_contained_regular_file(p_glb, iter_real)
-                    else None
-                )
-                stl_url = (
-                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.MODEL_STL}"
-                    if _is_contained_regular_file(p_stl, iter_real)
-                    else None
-                )
-                m3mf_url = (
-                    f"{url_prefix}/{_PLATES_DIR_NAME}/{plate_name}/{IterationFiles.MODEL_3MF}"
-                    if _is_contained_regular_file(p_3mf, iter_real)
-                    else None
-                )
-                if glb_url or stl_url or m3mf_url:
-                    plate_entries.append(
-                        {
-                            "id": f"plate:{plate_name}",
-                            "label": _format_plate_label(plate_name),
-                            "kind": "plate",
-                            "glb_url": glb_url,
-                            "stl_url": stl_url,
-                            "model_3mf_url": m3mf_url,
-                        }
-                    )
-
-    if assembly_entry is None and not plate_entries:
-        return []
-
-    has_root_model = bool(root_glb_url or root_stl_url or root_3mf_url)
-    views: list[dict[str, Any]] = []
-    if assembly_entry is not None:
-        views.append(assembly_entry)
-        views.extend(plate_entries)
-        if not plate_entries and has_root_model:
-            views.append(
-                {
-                    "id": "default",
-                    "label": "Part",
-                    "kind": "default",
-                    "glb_url": root_glb_url,
-                    "stl_url": root_stl_url,
-                    "model_3mf_url": root_3mf_url,
-                }
-            )
-    else:
-        if has_root_model:
-            views.append(
-                {
-                    "id": "default",
-                    "label": "Combined",
-                    "kind": "default",
-                    "glb_url": root_glb_url,
-                    "stl_url": root_stl_url,
-                    "model_3mf_url": root_3mf_url,
-                }
-            )
-        views.extend(plate_entries)
-    return views
 
 
 def resolve_strict_project_dir(
@@ -231,6 +80,10 @@ def resolve_strict_project_dir(
         or not (candidate / ProjectFiles.STATE).is_file()
     ):
         raise FileNotFoundError(f"Project not found: {clean_pid}")
+    try:
+        load_project_state(candidate)
+    except (OSError, ValueError) as exc:
+        raise AssetSecurityError(f"Project state is unavailable: {clean_pid}") from exc
     return candidate
 
 
@@ -267,7 +120,7 @@ def _load_feedback_submissions(
             sub = FeedbackSubmission.model_validate_json(path.read_text(encoding="utf-8"))
         except (OSError, ValidationError, ValueError):
             continue
-        if iteration is None or sub.iteration == iteration:
+        if sub.project_id == project_dir.name and (iteration is None or sub.iteration == iteration):
             submissions.append(sub)
 
     submissions.sort(key=lambda s: (s.created_at, s.feedback_id))
@@ -284,42 +137,32 @@ def read_feedback_pins(project_dir: Path, iteration: str | None) -> list[dict[st
 
 
 def count_existing_pins(project_dir: Path, iteration: str) -> int:
-    """Count existing saved ``FeedbackPin`` annotations for ``iteration``."""
-    return sum(len(sub.pins) for sub in _load_feedback_submissions(project_dir, iteration))
+    """Last assigned number, including noncontiguous legacy annotation numbers."""
+    return max(
+        (
+            p.pin_number
+            for sub in _load_feedback_submissions(project_dir, iteration)
+            for p in sub.pins
+        ),
+        default=0,
+    )
 
 
 def read_latest_staged_print(
     project_dir: Path,
     active_iteration: str | None,
 ) -> dict[str, Any] | None:
-    """Return the latest ``StagedPrintTicket`` dict, preferring ``active_iteration``."""
-    prints_dir = project_dir / ProjectFiles.PRINTS_DIR
-    if not prints_dir.is_dir():
-        return None
-
-    tickets: list[StagedPrintTicket] = []
-    for pdir in sorted(prints_dir.iterdir()):
-        staged_path = pdir / PrintFiles.STAGED_JSON
-        if not (pdir.is_dir() and staged_path.is_file()):
-            continue
-        try:
-            tickets.append(
-                StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-            )
-        except (OSError, ValidationError, ValueError):
-            continue
+    """Read the selected version's latest record. Never substitute project history."""
+    tickets = [
+        t for t in read_print_history(project_dir)
+        if t.iteration == active_iteration and t.view_id == "default"
+    ]
 
     if not tickets:
         return None
 
-    if active_iteration is not None:
-        matching = [t for t in tickets if t.iteration == active_iteration]
-        if matching:
-            matching.sort(key=lambda t: (t.created_at, t.ticket_id), reverse=True)
-            return matching[0].model_dump(mode="json")
-
-    tickets.sort(key=lambda t: (t.created_at, t.ticket_id), reverse=True)
-    return tickets[0].model_dump(mode="json")
+    latest = max(tickets, key=lambda t: (t.created_at.timestamp(), t.ticket_id))
+    return latest.model_dump(mode="json")
 
 
 def read_staged_ams_dry(
@@ -329,20 +172,16 @@ def read_staged_ams_dry(
     """Read staged AMS 2 Pro drying ticket from project prints dir or server cache."""
     if project_dir is not None:
         candidate = project_dir / ProjectFiles.PRINTS_DIR / STAGED_AMS_DRY_FILENAME
-        if candidate.is_file():
-            try:
-                ticket = StagedAmsDryTicket.model_validate_json(
-                    candidate.read_text(encoding="utf-8")
-                )
-                if ticket.project_id is None or ticket.project_id == project_dir.name:
-                    return ticket.model_dump(mode="json")
-            except (OSError, ValidationError, ValueError):
-                pass
-    if fallback_ticket is not None and (
-        fallback_ticket.project_id is None
-        or project_dir is None
-        or fallback_ticket.project_id == project_dir.name
-    ):
+        if candidate.parent.is_symlink() or candidate.is_symlink() or not candidate.is_file():
+            return None
+        try:
+            ticket = StagedAmsDryTicket.model_validate_json(candidate.read_bytes())
+        except (OSError, ValueError):
+            return None
+        if ticket.project_id != project_dir.name:
+            return None
+        return ticket.model_dump(mode="json")
+    if fallback_ticket is not None and fallback_ticket.project_id is None:
         return fallback_ticket.model_dump(mode="json")
     return None
 
@@ -414,7 +253,10 @@ def build_studio_state_payload(
     """Assemble and validate the canonical ``StudioStatePayload`` dict for MCP and HTTP."""
     resolved_root = Path(repo_root).expanduser().resolve()
     projects_dir = get_projects_dir(resolved_root)
-    summaries = list_projects(projects_dir=projects_dir, repo_root=resolved_root)
+    unavailable: list[str] = []
+    summaries = list_projects(
+        projects_dir=projects_dir, repo_root=resolved_root, unavailable=unavailable
+    )
 
     project_entries = [
         {
@@ -461,116 +303,87 @@ def build_studio_state_payload(
     }
 
     if project_dir is not None and selected_project_id is not None:
-        state = load_project_state(project_dir)
-        state_dict = state.model_dump(mode="json")
-        decisions = [d.model_dump(mode="json") for d in read_decisions(project_dir)]
+        with flock_directory(project_dir):
+            state = load_project_state(project_dir)
+            state_dict = state.model_dump(mode="json")
+            decisions = [d.model_dump(mode="json") for d in read_decisions(project_dir)]
 
-        if iteration is not None and iteration.strip():
-            clean_iter = iteration.strip()
-            if not VERSION_RE.fullmatch(clean_iter):
-                raise ValueError(f"Invalid iteration tag {clean_iter!r}; expected vNNN")
-            iter_dir_check = project_dir / ProjectFiles.ITERATIONS_DIR / clean_iter
-            if not iter_dir_check.is_dir():
-                raise FileNotFoundError(
-                    f"Iteration {clean_iter!r} not found in project {selected_project_id!r}"
-                )
-            active_iteration = clean_iter
-        elif state.active_version is not None:
-            active_iteration = state.active_version
-        elif state.iterations:
-            active_iteration = state.iterations[-1].version
-
-        if active_iteration is not None:
-            iter_versions = [ref.version for ref in state.iterations]
-            active_ref = next(
-                (ref for ref in state.iterations if ref.version == active_iteration),
-                None,
-            )
-            if active_ref is not None and active_ref.parent_version:
-                cand_prev = project_dir / ProjectFiles.ITERATIONS_DIR / active_ref.parent_version
-                if cand_prev.is_dir():
-                    prev_iteration = active_ref.parent_version
-            if prev_iteration is None and active_iteration in iter_versions:
-                idx = iter_versions.index(active_iteration)
-                if idx > 0:
-                    prev_iteration = iter_versions[idx - 1]
-
-            iter_dir = project_dir / ProjectFiles.ITERATIONS_DIR / active_iteration
-            url_prefix = f"/projects/{selected_project_id}/iterations/{active_iteration}"
-            if (iter_dir / IterationFiles.PREVIEW_GLB).is_file():
-                artifacts["preview_glb_url"] = f"{url_prefix}/{IterationFiles.PREVIEW_GLB}"
-            if (iter_dir / IterationFiles.MODEL_STL).is_file():
-                artifacts["model_stl_url"] = f"{url_prefix}/{IterationFiles.MODEL_STL}"
-            if (iter_dir / IterationFiles.MODEL_3MF).is_file():
-                artifacts["model_3mf_url"] = f"{url_prefix}/{IterationFiles.MODEL_3MF}"
-            if (iter_dir / IterationFiles.PLATE_GCODE_3MF).is_file():
-                artifacts["plate_gcode_3mf_url"] = f"{url_prefix}/{IterationFiles.PLATE_GCODE_3MF}"
-
-            artifacts["view_assets"] = _discover_iteration_view_assets(
-                iter_dir,
-                url_prefix,
-                root_glb_url=artifacts["preview_glb_url"],
-                root_stl_url=artifacts["model_stl_url"],
-                root_3mf_url=artifacts["model_3mf_url"],
-            )
-
-            if prev_iteration is not None:
-                prev_glb = (
-                    project_dir
-                    / ProjectFiles.ITERATIONS_DIR
-                    / prev_iteration
-                    / IterationFiles.PREVIEW_GLB
-                )
-                if prev_glb.is_file():
-                    artifacts["prev_preview_glb_url"] = (
-                        f"/projects/{selected_project_id}/iterations/"
-                        f"{prev_iteration}/{IterationFiles.PREVIEW_GLB}"
+            if iteration is not None and iteration.strip():
+                clean_iter = iteration.strip()
+                if not VERSION_RE.fullmatch(clean_iter):
+                    raise ValueError(f"Invalid iteration tag {clean_iter!r}; expected vNNN")
+                iter_dir_check = project_dir / ProjectFiles.ITERATIONS_DIR / clean_iter
+                if not iter_dir_check.is_dir():
+                    raise FileNotFoundError(
+                        f"Iteration {clean_iter!r} not found in project {selected_project_id!r}"
                     )
+                active_iteration = clean_iter
+            elif state.active_version is not None:
+                active_iteration = state.active_version
+            elif state.iterations:
+                active_iteration = state.iterations[-1].version
 
-            renders_dir = iter_dir / IterationFiles.RENDERS_DIR
-            if renders_dir.is_dir():
-                artifacts["renders"] = [
-                    {
-                        "name": png.name,
-                        "url": f"{url_prefix}/{IterationFiles.RENDERS_DIR}/{png.name}",
-                    }
-                    for png in sorted(renders_dir.glob("*.png"))
+            if active_iteration is not None:
+                iter_versions = [ref.version for ref in state.iterations]
+                active_ref = next(
+                    (ref for ref in state.iterations if ref.version == active_iteration),
+                    None,
+                )
+                if active_ref is not None and active_ref.parent_version:
+                    cand_prev = (
+                        project_dir / ProjectFiles.ITERATIONS_DIR / active_ref.parent_version
+                    )
+                    if cand_prev.is_dir():
+                        prev_iteration = active_ref.parent_version
+                if prev_iteration is None and active_iteration in iter_versions:
+                    idx = iter_versions.index(active_iteration)
+                    if idx > 0:
+                        prev_iteration = iter_versions[idx - 1]
+
+                iter_dir = project_dir / ProjectFiles.ITERATIONS_DIR / active_iteration
+                if active_ref is None or iter_dir.is_symlink() or iter_dir.parent.is_symlink():
+                    raise ValueError(f"Unknown or unsafe iteration {active_iteration}")
+                snapshot = studio_artifacts(project_dir, iter_dir)
+                artifacts = snapshot.model_dump(mode="json")
+                if prev_iteration is not None:
+                    prev = iter_dir.parent / prev_iteration
+                    prev_glb = prev / IterationFiles.PREVIEW_GLB
                     if (
-                        png.is_file()
-                        and not png.name.startswith(".")
-                        and png.name != IterationFiles.SHEET4_FOOTPRINT
-                    )
-                ]
+                        not prev.is_symlink()
+                        and not prev_glb.is_symlink()
+                        and prev_glb.is_file()
+                        and not (prev / ".build-incomplete").exists()
+                    ):
+                        artifacts["prev_preview_glb_url"] = (
+                            f"/projects/{selected_project_id}/iterations/"
+                            f"{prev_iteration}/{IterationFiles.PREVIEW_GLB}"
+                        )
 
-            geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-            if geom_path.is_file():
-                try:
-                    qa_geometry = GeometryQAReport.model_validate_json(
-                        geom_path.read_text(encoding="utf-8")
-                    ).model_dump(mode="json")
-                except (OSError, ValidationError, ValueError):
-                    qa_geometry = None
+                if snapshot.view_revision:
+                    geom, raw_slice, critic = current_reports(project_dir, iter_dir, state)
+                    qa_geometry = geom.model_dump(mode="json") if geom else None
+                    qa_slice = raw_slice.model_dump(mode="json") if raw_slice else None
+                    review = critic.model_dump(mode="json") if critic else None
+                    latest = read_latest_staged_print(project_dir, active_iteration)
+                    if latest and snapshot.preflight_ready:
+                        ticket = StagedPrintTicket.model_validate(latest)
+                        if ticket.status == "staged":
+                            try:
+                                verify_staged_evidence(project_dir, ticket)
+                            except ValueError:
+                                artifacts["readiness_note"] = (
+                                    "Stale ticket. Stage this version again."
+                                )
+                            else:
+                                staged_print = latest
+                        elif (
+                            ticket.view_revision == snapshot.view_revision
+                            and raw_slice
+                            and ticket.plate_sha256 == raw_slice.plate_sha256
+                        ):
+                            staged_print = latest
 
-            slice_path = iter_dir / IterationFiles.QA_SLICE
-            if slice_path.is_file():
-                try:
-                    qa_slice = SlicerQAReport.model_validate_json(
-                        slice_path.read_text(encoding="utf-8")
-                    ).model_dump(mode="json")
-                except (OSError, ValidationError, ValueError):
-                    qa_slice = None
-
-            review_path = iter_dir / IterationFiles.REVIEW_JSON
-            if review_path.is_file():
-                try:
-                    review = CriticReviewRecord.model_validate_json(
-                        review_path.read_text(encoding="utf-8")
-                    ).model_dump(mode="json")
-                except (OSError, ValidationError, ValueError):
-                    review = None
-
-        feedback_pins = read_feedback_pins(project_dir, active_iteration)
-        staged_print = read_latest_staged_print(project_dir, active_iteration)
+            feedback_pins = read_feedback_pins(project_dir, active_iteration)
 
     staged_ams_dict = read_staged_ams_dry(project_dir, fallback_ticket=staged_ams_dry)
     calibration_dict = load_calibration_profile(repo_root=resolved_root).model_dump(mode="json")
@@ -608,6 +421,7 @@ def build_studio_state_payload(
         {
             "asset_base_url": asset_base_url.rstrip("/"),
             "projects": project_entries,
+            "unavailable_projects": unavailable,
             "active_project_id": selected_project_id,
             "active_iteration": active_iteration,
             "prev_iteration": prev_iteration,

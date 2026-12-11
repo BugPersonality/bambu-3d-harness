@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertTriangle,
   Camera,
@@ -16,6 +16,7 @@ import {
 } from "../../lib/amsInterlock";
 
 export interface PrintSafetyGateCardProps {
+  viewReady: boolean;
   payload: StudioStatePayload | null;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
   onOpenBambuStudio: () => Promise<void>;
@@ -50,6 +51,7 @@ const CHECKLIST_ITEMS = [
 ] as const;
 
 export function PrintSafetyGateCard({
+  viewReady,
   payload,
   resolveAssetUrl,
   onOpenBambuStudio,
@@ -57,16 +59,22 @@ export function PrintSafetyGateCard({
   onCaptureBedSnapshot,
 }: PrintSafetyGateCardProps) {
   const stagedPrint = payload?.staged_print ?? null;
-  const qaSlice = payload?.qa_slice ?? null;
+  const qaSlice = payload?.artifacts.slice_verified ? payload.qa_slice : null;
+  const price = payload?.artifacts.material_cost_rub;
+  const canOpen = viewReady && payload?.bambu_studio_available && payload.artifacts.model_3mf_url;
   const telemetry = payload?.telemetry ?? null;
   const calibration = payload?.calibration ?? null;
 
   const [checklist, setChecklist] = useState<PrintChecklistAck>(EMPTY_CHECKLIST);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  useEffect(() => {
-    setChecklist(EMPTY_CHECKLIST);
-  }, [stagedPrint?.ticket_id, payload?.active_project_id, payload?.active_iteration]);
+  const blocked = !payload?.artifacts.preflight_ready
+    ? "Pre-flight incomplete"
+    : !stagedPrint ? "Stage this version first"
+      : stagedPrint.status !== "staged" ? `Ticket · ${stagedPrint.status}`
+        : !viewReady ? "Check preview and unlock Studio"
+          : !telemetry?.online || !["IDLE", "FINISH"].includes(telemetry.state)
+            ? "Wait for P2S to be idle" : null;
 
   const runBusy = async (key: string, fn: () => Promise<void>) => {
     setBusyAction(key);
@@ -83,22 +91,19 @@ export function PrintSafetyGateCard({
     checklist.material_and_ventilation_ok &&
     checklist.nozzle_and_preview_verified;
 
-  const materialIds = stagedPrint?.material_ids ??
-    payload?.qa_geometry?.part_materials ?? [payload?.qa_geometry?.material ?? "pla_basic"];
+  const materialIds = stagedPrint?.material_ids ?? payload?.qa_geometry?.part_materials ??
+    qaSlice?.filament_usage.map((u) => u.material) ?? [];
   const isPetgCf = materialIds.some((m) => /petg|cf/i.test(m));
-
-  const estimatedTimeS = stagedPrint?.estimated_time_s ?? qaSlice?.estimated_time_s ?? 0;
-  const totalWeightG = stagedPrint?.total_weight_g ?? qaSlice?.total_weight_g ?? 0;
-  const flushRatio = stagedPrint?.flush_ratio ?? qaSlice?.flush_ratio ?? 0;
+  const isPla = materialIds.length > 0 && materialIds.every((m) => /pla/i.test(m));
+  const estimatedTimeS = qaSlice?.estimated_time_s;
+  const totalWeightG = qaSlice?.total_weight_g;
+  const flushRatio = qaSlice?.flush_ratio ?? 0;
   const flushWarnRatio = resolveFlushWarnRatio(calibration);
   const flushWarning = flushRatio > flushWarnRatio || Boolean(qaSlice?.flush_warning);
   const nozzleStatus = evaluatePrintNozzleStatus(telemetry, stagedPrint, calibration);
-  const nozzleBlocked = Boolean(stagedPrint && nozzleStatus.blockedReason);
   const plateStatus = evaluatePrintPlateStatus(telemetry, stagedPrint, calibration);
-  const plateBlocked = Boolean(stagedPrint && plateStatus.blockedReason);
-  const filamentUsage = stagedPrint?.filament_usage?.length
-    ? stagedPrint.filament_usage
-    : (qaSlice?.filament_usage ?? []);
+  const startBlocked = blocked || nozzleStatus.blockedReason || plateStatus.blockedReason;
+  const filamentUsage = qaSlice?.filament_usage ?? [];
 
   const rawBedSnapshot = telemetry?.bed_snapshot_path ?? null;
   const isSafeWebSnapshot =
@@ -116,7 +121,7 @@ export function PrintSafetyGateCard({
     <section className="rounded-xl bg-slate-900/90 border border-slate-700/80 p-3 space-y-3">
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-1.5 font-semibold text-slate-100">
-          <ShieldCheck className="w-4 h-4 text-emerald-400" />
+          <ShieldCheck className="w-4 h-4 text-slate-400" />
           <span>Pre-Flight Safety Gate</span>
         </div>
         <span className="rounded-md bg-slate-950 border border-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-300">
@@ -124,22 +129,42 @@ export function PrintSafetyGateCard({
         </span>
       </div>
 
+      <p className="text-[11px] leading-relaxed text-slate-300">
+        {payload?.artifacts.readiness_note || "Refresh this version to check the selected plate."}
+      </p>
+      <button
+        type="button"
+        disabled={!canOpen || !!busyAction}
+        onClick={() => void runBusy("bambu", onOpenBambuStudio)}
+        className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 py-2 text-xs font-medium text-slate-100 cursor-pointer transition disabled:opacity-50"
+      >
+        <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
+        {!payload?.artifacts.model_3mf_url ? "Select a plate with a 3MF"
+          : !payload.bambu_studio_available ? "Bambu Studio unavailable"
+            : !viewReady ? "Check preview and unlock Studio" : "Open in Bambu Studio"}
+      </button>
+
       {/* Print Economics Summary */}
-      <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
+      <div className="grid grid-cols-4 gap-1.5 font-mono text-[11px]">
         <div className="rounded-lg bg-slate-950/80 p-2 border border-slate-800">
           <div className="text-[10px] text-slate-500">Est. Time</div>
-          <div className="text-slate-100">{formatDuration(estimatedTimeS)}</div>
+          <div className="text-slate-100">{estimatedTimeS ? formatDuration(estimatedTimeS) : "—"}</div>
         </div>
         <div className="rounded-lg bg-slate-950/80 p-2 border border-slate-800">
           <div className="text-[10px] text-slate-500">Total Mass</div>
           <div className="text-slate-100">
-            {totalWeightG > 0 ? `${totalWeightG.toFixed(1)} g` : "—"}
+            {totalWeightG && totalWeightG > 0 ? `${totalWeightG.toFixed(1)} g` : "—"}
           </div>
         </div>
         <div className="rounded-lg bg-slate-950/80 p-2 border border-slate-800">
           <div className="text-[10px] text-slate-500">AMS Flush</div>
           <div className={flushWarning ? "text-amber-300 font-bold" : "text-emerald-300"}>
-            {(flushRatio * 100).toFixed(1)}%
+            {qaSlice ? `${(flushRatio * 100).toFixed(1)}%` : "—"}
+          </div>
+        </div>
+        <div className="rounded-lg bg-slate-950/80 p-2 border border-slate-800">
+          <div className="text-[10px] text-slate-500">Material</div>
+          <div className="text-slate-100">{price != null ? `${price.toFixed(2)} ₽` : "Unknown"}
           </div>
         </div>
       </div>
@@ -289,12 +314,13 @@ export function PrintSafetyGateCard({
           <div className="font-semibold">
             {isPetgCf
               ? "15 m² Office Air Quality · PETG-CF Discipline"
-              : "15 m² Office Air Quality · PLA Basic (Low-Emission)"}
+              : isPla ? "15 m² Office Air Quality · PLA" : "15 m² Office Air Quality"}
           </div>
           <p className="opacity-90 mt-0.5 leading-relaxed">
             {stagedPrint?.air_quality_advisory ||
               (isPetgCf
                 ? "Crack window for micro-ventilation, run HEPA H13 + granular carbon purifier on High during print + 20 min after. Verify 0.4 mm hardened steel nozzle & 65 °C dried PETG-CF. NEVER dry-sand carbon fiber indoors."
+                : !isPla ? "Verify material and ventilation requirements before printing."
                 : "Run HEPA H13 + granular carbon purifier beside P2S, enable post-print purification, and crack window for sessions > 2 h.")}
           </p>
         </div>
@@ -309,7 +335,7 @@ export function PrintSafetyGateCard({
           </span>
           <button
             type="button"
-            disabled={busyAction === "snapshot"}
+            disabled={!!busyAction}
             onClick={() => void runBusy("snapshot", onCaptureBedSnapshot)}
             className="rounded px-2 py-0.5 text-[10px] bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 cursor-pointer disabled:opacity-50"
           >
@@ -335,7 +361,7 @@ export function PrintSafetyGateCard({
       {/* 4 Mandatory Physical Human Checklist Checkboxes */}
       <div className="space-y-1.5 pt-1">
         <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
-          Mandatory Human Pre-Flight Checklist (4/4)
+          Mandatory Human Pre-Flight Checklist ({Object.values(checklist).filter(Boolean).length}/4)
         </div>
         {CHECKLIST_ITEMS.map((item) => (
           <label
@@ -344,6 +370,7 @@ export function PrintSafetyGateCard({
           >
             <input
               type="checkbox"
+              disabled={!!startBlocked || !!busyAction}
               checked={checklist[item.key]}
               onChange={(e) =>
                 setChecklist((prev) => ({ ...prev, [item.key]: e.target.checked }))
@@ -361,52 +388,19 @@ export function PrintSafetyGateCard({
         ))}
       </div>
 
-      {/* App-Only Hardware Buttons */}
       <div className="flex flex-col gap-2 pt-1">
         <button
           type="button"
-          disabled={busyAction === "bambu"}
-          onClick={() => void runBusy("bambu", onOpenBambuStudio)}
-          className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 py-2 text-xs font-medium text-slate-100 cursor-pointer transition disabled:opacity-50"
-        >
-          <ExternalLink className="w-3.5 h-3.5 text-sky-400" />
-          <span>
-            Open in Bambu Studio
-            {payload && !payload.bambu_studio_available ? " (not installed)" : ""}
-          </span>
-        </button>
-
-        <button
-          type="button"
           data-testid="confirm-start-print-btn"
-          disabled={
-            !stagedPrint ||
-            stagedPrint.status !== "staged" ||
-            nozzleBlocked ||
-            plateBlocked ||
-            !allChecklistChecked ||
-            busyAction === "start_print"
-          }
+          disabled={!!startBlocked || !allChecklistChecked || !!busyAction}
           onClick={() => void runBusy("start_print", () => onStartPrint(checklist))}
           className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 disabled:border disabled:border-slate-700 py-2 text-xs font-semibold text-slate-950 cursor-pointer disabled:cursor-not-allowed transition"
         >
           <Play className="w-3.5 h-3.5" />
           <span>
-            {busyAction === "start_print"
-              ? "Verifying SHA-256 & Starting…"
-              : !stagedPrint
-                ? "Stage Print Job First"
-                : stagedPrint.status !== "staged"
-                  ? `Print Ticket ${stagedPrint.status}`
-                  : nozzleBlocked
-                    ? nozzleStatus.unknown
-                      ? "Unknown Nozzle — Verify Hardware"
-                      : "Nozzle Mismatch — Blocked"
-                    : plateBlocked
-                      ? "Build Plate Mismatch — Blocked"
-                      : !allChecklistChecked
-                        ? "Complete 4/4 Checks to Start"
-                        : "Confirm & Start Print"}
+            {busyAction === "start_print" ? "Submitting…"
+              : blocked || (startBlocked ? "Resolve hardware mismatch first"
+                : allChecklistChecked ? "Confirm & Start Print" : "Complete all four checks")}
           </span>
         </button>
       </div>

@@ -41,11 +41,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from harness.config import (
-    PRINT_ID_RE,
     STUDIO_HTML_HARD_CAP_BYTES,
     STUDIO_LOOPBACK_HOST,
-    PrintFiles,
-    ProjectFiles,
     get_projects_dir,
     get_studio_html_path,
     resolve_repo_root,
@@ -800,7 +797,14 @@ class _AssetRequestHandler(BaseHTTPRequestHandler):
             return
 
         if tool_name in STANDALONE_PHYSICAL_ACTUATION_ACTIONS:
-            auth_ctx = self.server.owner.build_local_auth_context(tool_name, body)
+            try:
+                auth_ctx = self.server.owner.build_local_auth_context(tool_name, body)
+            except (ValueError, OSError):
+                self._send_error_json(
+                    HTTPStatus.CONFLICT, "selection_changed",
+                    detail="Refresh Studio and review this ticket again.", allow_cors=False,
+                )
+                return
             auth_res = self.server.owner.verify_local_auth(auth_ctx)
             if not auth_res.approved:
                 status = (
@@ -1190,54 +1194,38 @@ class LoopbackAssetServer:
         )
 
         if tool_name == "app_start_print":
-            material: str | None = None
-            est_time_s: int | float | None = None
-            total_weight_g: float | None = None
-            plate_sha256: str | None = None
-            if project_id and print_id and PRINT_ID_RE.fullmatch(print_id):
-                try:
-                    clean_pid = validate_project_id(project_id)
-                    projects_root = Path(os.path.realpath(get_projects_dir(self.repo_root)))
-                    proj_dir = Path(os.path.realpath(projects_root / clean_pid))
-                    if proj_dir.parent == projects_root and proj_dir.name == clean_pid:
-                        staged_path = (
-                            proj_dir / ProjectFiles.PRINTS_DIR / print_id / PrintFiles.STAGED_JSON
-                        )
-                        if staged_path.is_file():
-                            ticket_data = json.loads(staged_path.read_text(encoding="utf-8"))
-                            if isinstance(ticket_data, dict):
-                                mats = ticket_data.get("material_ids")
-                                if isinstance(mats, list) and mats:
-                                    material = ", ".join(str(m) for m in mats)
-                                raw_t = ticket_data.get("estimated_time_s")
-                                if isinstance(raw_t, (int, float)) and not isinstance(raw_t, bool):
-                                    est_time_s = raw_t
-                                raw_w = ticket_data.get("total_weight_g")
-                                if isinstance(raw_w, (int, float)) and not isinstance(raw_w, bool):
-                                    total_weight_g = float(raw_w)
-                                raw_sha = ticket_data.get("plate_sha256")
-                                if isinstance(raw_sha, str) and raw_sha.strip():
-                                    plate_sha256 = raw_sha.strip()
-                except (AssetSecurityError, OSError, ValueError):
-                    pass
+            from harness.printer.submission import print_selection, read_print_ticket
+            from harness.studio_state import resolve_strict_project_dir
+
+            if not project_id or not print_id:
+                raise ValueError("Missing print target")
+            project = resolve_strict_project_dir(self.repo_root, project_id)
+            ticket = read_print_ticket(project, print_id)
+            if (
+                ticket.status != "staged" or not ticket.view_revision
+                or any(arguments.get(k) != v for k, v in print_selection(ticket).items())
+            ):
+                raise ValueError("Print target changed")
             return LocalAuthContext(
-                action=tool_name,
-                project_id=project_id,
-                ticket_id=print_id,
-                material=material,
-                estimated_time_s=est_time_s,
-                total_weight_g=total_weight_g,
-                plate_sha256=plate_sha256,
+                action=tool_name, project_id=project.name, ticket_id=ticket.ticket_id,
+                iteration=ticket.iteration,
+                view_id=ticket.view_id,
+                view_revision=ticket.view_revision,
+                material=", ".join(ticket.material_ids), estimated_time_s=ticket.estimated_time_s,
+                total_weight_g=ticket.total_weight_g, plate_sha256=ticket.plate_sha256,
             )
 
         if tool_name == "app_start_ams_drying":
             temp_c = arguments.get("temp_c")
             duration_h = arguments.get("duration_h")
             raw_ams = arguments.get("ams_id")
-            ams_label = str(raw_ams) if raw_ams is not None else "primary"
+            if type(raw_ams) is not int or raw_ams < 0:
+                raise ValueError("Select the target AMS before confirmation")
+            ams_label = str(raw_ams)
             return LocalAuthContext(
                 action=tool_name,
                 project_id=project_id,
+                ticket_id=str(arguments.get("ticket_id") or ""),
                 summary=f"AMS {ams_label} dry {temp_c}C for {duration_h}h",
             )
 

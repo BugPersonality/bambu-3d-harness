@@ -130,8 +130,7 @@ export function GcodeScrubber({
           {error || parseError || "No sliced plate.gcode.3mf available for this iteration"}
         </div>
         <p className="text-xs text-slate-400 max-w-md">
-          Run Tier 2 Bambu Studio CLI slicing (<code>run_slicer_qa</code>) or export a{" "}
-          <code>plate.gcode.3mf</code> to scrub toolpaths, AMS M620 toolchanges, and travel moves.
+          Verify the slice for this plate with <code>run_slicer_qa</code> and refresh Studio.
         </p>
       </div>
     );

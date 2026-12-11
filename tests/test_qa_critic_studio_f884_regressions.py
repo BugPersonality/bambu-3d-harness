@@ -15,6 +15,7 @@ import trimesh
 from PIL import Image
 from shapely.geometry import box as shapely_box
 
+from harness.breaker_cli import authorize_breaker_resume
 from harness.cad_sandbox import run_cad_subprocess as real_run_cad_subprocess
 from harness.contracts import (
     CeremonyTier,
@@ -45,6 +46,7 @@ from harness.mcp.tools_project import (
 )
 from harness.mcp_server import create_mcp_server
 from harness.mesh.slicing import filter_persistent_thin_regions
+from harness.printer.local_auth import CallbackLocalAuthVerifier
 from harness.printer.p2s_adapter import MockP2SAdapter
 from harness.project import append_decision, create_project, get_iteration_dir, next_iteration
 from harness.render.rasterizer import (
@@ -703,32 +705,36 @@ async def test_log_critic_review_json_strings_quoted_keys_and_fail_closed_pass(
         # 5D: PASS via live MCP wire protocol with JSON-string evidence, accidental double-quoted
         #     render_sha256 keys/values, and JSON-string vqa_checks SUCCEEDS cleanly!
         quoted_renders = {f'"{k}"': f'"{v}"' for k, v in ev_json["render_sha256"].items()}
-        quoted_ev_str = json.dumps(
-            {
-                "model_sha256": f'"{ev_json["model_sha256"]}"',
-                "qa_geometry_sha256": f'"{ev_json["qa_geometry_sha256"]}"',
-                "qa_slice_sha256": f'"{ev_json["qa_slice_sha256"]}"',
-                "plate_sha256": ev_json["plate_sha256"],
-                "render_sha256": quoted_renders,
-            }
-        )
+        quoted_evidence = {
+            "model_sha256": f'"{ev_json["model_sha256"]}"',
+            "qa_geometry_sha256": f'"{ev_json["qa_geometry_sha256"]}"',
+            "qa_slice_sha256": f'"{ev_json["qa_slice_sha256"]}"',
+            "plate_sha256": ev_json["plate_sha256"],
+            "render_sha256": quoted_renders,
+        }
+        wire_args = {
+            "project_id": pid,
+            "iteration": ver,
+            "verdict": "PASS",
+            "summary": "Clean block matches dimensions and bed contact.",
+            "blind_read_description": (
+                "Solid rectangular 36x28x14 mm calibration block resting flat on the P2S "
+                "build plate with crisp vertical walls and even bed contact."
+            ),
+            "vqa_checks": vqa_json_str,
+            "slicer_unavailable_acknowledged": True,
+        }
         async with mcp_session(srv) as session:
             await session.initialize()
+            missing_revision = await session.call_tool(
+                "log_critic_review", {**wire_args, "evidence": json.dumps(quoted_evidence)}
+            )
+            assert missing_revision.isError
+            assert _structured(missing_revision)["error"] == "review_blocked"
+            assert "PASS requires view_revision" in _first_text(missing_revision)
+            quoted_evidence["view_revision"] = ev_json["view_revision"]
             wire_res = await session.call_tool(
-                "log_critic_review",
-                {
-                    "project_id": pid,
-                    "iteration": ver,
-                    "verdict": "PASS",
-                    "summary": "Clean block matches dimensions and bed contact.",
-                    "evidence": quoted_ev_str,
-                    "blind_read_description": (
-                        "Solid rectangular 36x28x14 mm calibration block resting flat on the P2S "
-                        "build plate with crisp vertical walls and even bed contact."
-                    ),
-                    "vqa_checks": vqa_json_str,
-                    "slicer_unavailable_acknowledged": True,
-                },
+                "log_critic_review", {**wire_args, "evidence": json.dumps(quoted_evidence)}
             )
             assert not wire_res.isError, f"Wire PASS failed unexpectedly: {_first_text(wire_res)}"
 
@@ -986,17 +992,33 @@ def test_circuit_breaker_part_tag_scoping_and_mechanical_gate(
         assert _structured(agent_blocked_override)["error"] == "circuit_breaker_tripped"
         assert "agent-authored" in _first_text(agent_blocked_override)
 
-        # Logging a post-trip HUMAN decision unlocks Plate A cleanly!
-        dec = handle_log_decision(
+        # A newer human decision about color is unrelated to the stop.
+        unrelated = handle_log_decision(
             srv,
             project_id=pid,
-            category="dfam",
-            title="Resize Plate A enclosure to 30 mm",
-            rationale="Human chose Option A after CircuitBreaker trip.",
+            category="material",
+            title="Use black PLA",
+            rationale="Human chose the enclosure color.",
             author="human",
         )
-        assert not dec.isError
-        assert _structured(dec)["decision"]["author"] == "human"
+        assert not unrelated.isError
+        for override in (None, str(_structured(unrelated)["decision"]["id"])):
+            blocked_color = handle_build_cad_iteration(
+                srv,
+                project_id=pid,
+                script_code=ok_script,
+                part_tag="plate_a",
+                override_breaker_decision_id=override,
+            )
+            assert _structured(blocked_color)["error"] == "circuit_breaker_tripped"
+
+        dec = authorize_breaker_resume(
+            proj_dir,
+            trip_id=blocked_sc["trip_id"],
+            option="A",
+            rationale="Resize the Plate A enclosure to 30 mm.",
+            auth_verifier=CallbackLocalAuthVerifier(lambda _: True),
+        )
 
         unlocked_build = handle_build_cad_iteration(
             srv,
@@ -1041,29 +1063,24 @@ def test_circuit_breaker_part_tag_scoping_and_mechanical_gate(
         assert _structured(gated_c)["error"] == "circuit_breaker_tripped"
 
         # Stale pre-trip human decision ID (from Plate A before Plate C tripped) MUST stay blocked!
-        stale_dec_id = str(_structured(dec)["decision"]["id"])
         stale_override_c = handle_build_cad_iteration(
             srv,
             project_id=pid,
             script_code=ok_script,
             part_tag="plate_c",
-            override_breaker_decision_id=stale_dec_id,
+            override_breaker_decision_id=dec.id,
         )
         assert stale_override_c.isError
         assert _structured(stale_override_c)["error"] == "circuit_breaker_tripped"
         assert "predates" in _first_text(stale_override_c)
 
         # Fresh post-trip human decision unlocks Plate C cleanly via override_breaker_decision_id
-        dec_c = append_decision(
+        dec_c = authorize_breaker_resume(
             proj_dir,
-            DecisionCard(
-                id="D-HUMAN-C",
-                author="human",
-                category="dfam",
-                title="Approve Plate C script rewrite",
-                rationale="Human approved fresh rewrite after 3 build crashes.",
-            ),
-            actor="user",
+            trip_id=_structured(gated_c)["trip_id"],
+            option="B",
+            rationale="Rewrite the script after the repeated build failures.",
+            auth_verifier=CallbackLocalAuthVerifier(lambda _: True),
         )
         override_c = handle_build_cad_iteration(
             srv,
@@ -1220,16 +1237,12 @@ async def test_circuit_breaker_cross_plate_cap_six_and_mcp_self_reset_blocked(
         assert "agent-authored" in _first_text(blocked_mcp_agent)
 
         # Post-trip human decision unlocks plate_4 and resets cumulative_failures to 0
-        post_human = append_decision(
+        post_human = authorize_breaker_resume(
             proj_dir,
-            DecisionCard(
-                id="D-HUMAN-CAP-RESET",
-                author="human",
-                category="dfam",
-                title="Human reviewed all 3 plates and approved simplified plate_4",
-                rationale="Approved fresh architecture after 6 cross-plate failures.",
-            ),
-            actor="user",
+            trip_id=sc_p4["trip_id"],
+            option="B",
+            rationale="Simplify plate_4 after reviewing all failing plates.",
+            auth_verifier=CallbackLocalAuthVerifier(lambda _: True),
         )
         unlocked_p4 = handle_build_cad_iteration(
             srv,
@@ -1243,3 +1256,27 @@ async def test_circuit_breaker_cross_plate_cap_six_and_mcp_self_reset_blocked(
         cb_after = json.loads((proj_dir / CIRCUIT_BREAKER_FILENAME).read_text(encoding="utf-8"))
         assert cb_after["project_failure_cap"]["tripped"] is False
         assert cb_after["project_failure_cap"]["cumulative_failures"] == 0
+
+
+@pytest.mark.parametrize("raw", ["{", '{"milestones": {"geometry_qa": null}}'])
+def test_circuit_breaker_invalid_state_blocks_cad(
+    raw: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, srv = _make_server(tmp_path)
+    project_dir = create_project(slug="invalid-breaker", goal="Test CAD gate", repo_root=repo)
+    state_path = project_dir / CIRCUIT_BREAKER_FILENAME
+    state_path.write_text(raw, encoding="utf-8")
+
+    def unexpected_worker(*args: object, **kwargs: object) -> None:
+        pytest.fail("CAD worker called even though the breaker state was corrupt")
+
+    monkeypatch.setattr("harness.mcp.tools_cad_qa.run_cad_subprocess", unexpected_worker)
+    with srv:
+        result = handle_build_cad_iteration(
+            srv,
+            project_id=project_dir.name,
+            script_code="def build_part():\n    return None\n",
+        )
+    assert result.isError
+    assert _structured(result)["reason"] == "invalid_breaker_state"
+    assert state_path.read_text(encoding="utf-8") == raw

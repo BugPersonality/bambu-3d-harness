@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
+from harness.breaker_cli import handle_breaker_cli, register_breaker_cli
 from harness.contracts import DecisionCard, LedgerEntry
 from harness.guards import (
     PROJECT_CUMULATIVE_MILESTONE,
@@ -14,6 +17,9 @@ from harness.guards import (
     compute_state_hash,
     evaluate_human_breaker_unlock,
 )
+from harness.guards.circuit_breaker import ProjectBreakers
+from harness.printer.local_auth import CallbackLocalAuthVerifier, LocalAuthContext
+from harness.project import create_project, read_decisions, read_ledger
 
 
 def test_circuit_breaker_canonical_hash_and_non_finite_rejection() -> None:
@@ -107,177 +113,161 @@ def test_circuit_breaker_detects_monotonic_degradation_and_recommends_rollback()
     assert len(g3.escalation.options) >= 2
 
 
-def test_evaluate_human_breaker_unlock_enforces_timestamp_and_human_author() -> None:
-    t_trip = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
-    t_before = t_trip - timedelta(seconds=30)
-    t_after = t_trip + timedelta(seconds=30)
-    ms = "geometry_qa:plate_a"
-
-    trip_entry = LedgerEntry(
-        timestamp=t_trip,
+def test_evaluate_human_breaker_unlock_enforces_exact_human_approval() -> None:
+    trip_at = datetime(2026, 12, 10, 12, tzinfo=UTC)
+    after = trip_at + timedelta(seconds=30)
+    milestone = "geometry_qa:plate_a"
+    trip_id = "a" * 32
+    card = DecisionCard(
+        id="D-APPROVAL",
+        created_at=after,
+        author="human",
+        title="Revise wall",
+        rationale="Use the agreed thickness.",
+    )
+    trip = LedgerEntry(
+        timestamp=trip_at,
         event_type="circuit_breaker",
         project_id="demo",
         actor="mcp",
         status="blocked",
-        details={"milestone": ms, "reason": "max_attempts_exceeded"},
+        details={"milestone": milestone, "trip_id": trip_id},
     )
-    stale_human_card = DecisionCard(
-        id="D-001",
-        created_at=t_before,
-        author="human",
-        title="Intake constraint",
-        rationale="Pre-trip human decision.",
-    )
-    stale_human_ledger = LedgerEntry(
-        timestamp=t_before,
+    approval = LedgerEntry(
+        timestamp=after,
         event_type="decision_logged",
         project_id="demo",
         actor="user",
-        details={"decision_id": "D-001", "author": "human"},
+        details={
+            "decision_id": card.id,
+            "author": "human",
+            "breaker_milestone": milestone,
+            "breaker_trip_id": trip_id,
+            "breaker_option": "A",
+        },
     )
-    equal_ts_human_card = DecisionCard(
-        id="D-EQ",
-        created_at=t_trip,
-        author="human",
-        title="Same-timestamp decision",
-        rationale="Not strictly after tripped_at.",
+    color_decision = approval.model_copy(
+        update={"details": {"decision_id": card.id, "author": "human"}}
     )
-    post_agent_card = DecisionCard(
-        id="D-002",
-        created_at=t_after,
-        author="agent",
-        title="Agent self-override attempt",
-        rationale="Logged via model-visible MCP log_decision.",
+    wrong_plate = approval.model_copy(
+        update={"details": {**approval.details, "breaker_milestone": "geometry_qa:plate_b"}}
     )
-    post_agent_ledger = LedgerEntry(
-        timestamp=t_after,
-        event_type="decision_logged",
+    wrong_trip = approval.model_copy(
+        update={"details": {**approval.details, "breaker_trip_id": "b" * 32}}
+    )
+
+    invalid_records = [
+        ([card.model_copy(update={"created_at": trip_at})], [trip, approval]),
+        ([card], [trip, approval.model_copy(update={"timestamp": trip_at})]),
+        ([card], [approval, trip]),
+        ([card.model_copy(update={"author": "agent"})], [trip, approval]),
+        ([card], [trip, approval.model_copy(update={"actor": "mcp"})]),
+        ([card.model_copy(update={"status": "superseded"})], [trip, approval]),
+        ([card], [trip, color_decision]),
+        ([card], [trip, wrong_plate]),
+        ([card], [trip, wrong_trip]),
+        ([card], [trip, approval.model_copy(update={"project_id": "other-project"})]),
+        ([card], [trip]),
+        ([], [trip, approval]),
+        ([card, card], [trip, approval]),
+        ([card], [trip, approval, color_decision]),
+    ]
+
+    for override in (None, card.id):
+        for cards, ledger in invalid_records:
+            assert not evaluate_human_breaker_unlock(
+                project_id="demo",
+                milestone=milestone,
+                trip_id=trip_id,
+                tripped_at=trip_at,
+                decisions=cards,
+                ledger_entries=ledger,
+                override_decision_id=override,
+            ).unlocked
+
+        result = evaluate_human_breaker_unlock(
+            project_id="demo",
+            milestone=milestone,
+            trip_id=trip_id,
+            tripped_at=trip_at,
+            decisions=[card],
+            ledger_entries=[trip, approval],
+            override_decision_id=override,
+        )
+        assert result.unlocked and result.matched_decision_id == card.id
+
+    assert not evaluate_human_breaker_unlock(
         project_id="demo",
-        actor="mcp",
-        details={"decision_id": "D-002", "author": "agent"},
-    )
-    mismatched_actor_card = DecisionCard(
-        id="D-MISMATCH",
-        created_at=t_after,
-        author="human",
-        title="Mismatched actor",
-        rationale="Card claims human but ledger says mcp.",
-    )
-    mismatched_actor_ledger = LedgerEntry(
-        timestamp=t_after,
-        event_type="decision_logged",
-        project_id="demo",
-        actor="mcp",
-        details={"decision_id": "D-MISMATCH", "author": "human"},
-    )
-
-    # 1. Stale pre-trip human decision is rejected both implicitly and via override_decision_id
-    r_stale_auto = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[stale_human_card],
-        ledger_entries=[stale_human_ledger, trip_entry],
-    )
-    assert r_stale_auto.unlocked is False
-    assert r_stale_auto.rejection_reason is not None
-
-    r_stale_explicit = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[stale_human_card],
-        ledger_entries=[stale_human_ledger, trip_entry],
-        override_decision_id="D-001",
-    )
-    assert r_stale_explicit.unlocked is False
-    assert r_stale_explicit.rejection_reason is not None
-    assert "predates" in r_stale_explicit.rejection_reason
-
-    # 2. Equal timestamp (not strictly >) is rejected
-    r_equal = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[equal_ts_human_card],
-        ledger_entries=[trip_entry],
-        override_decision_id="D-EQ",
-    )
-    assert r_equal.unlocked is False
-
-    # 3. Post-trip agent-authored decision cannot self-reset the breaker
-    r_agent_auto = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[stale_human_card, post_agent_card],
-        ledger_entries=[stale_human_ledger, trip_entry, post_agent_ledger],
-    )
-    assert r_agent_auto.unlocked is False
-    assert r_agent_auto.rejection_reason is not None
-    assert "agent-authored" in r_agent_auto.rejection_reason
-
-    r_agent_explicit = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[post_agent_card],
-        ledger_entries=[trip_entry, post_agent_ledger],
-        override_decision_id="D-002",
-    )
-    assert r_agent_explicit.unlocked is False
-    assert r_agent_explicit.rejection_reason is not None
-    assert "agent-authored" in r_agent_explicit.rejection_reason
-
-    # 4. Card claiming author='human' but logged with non-human ledger actor='mcp' is rejected
-    r_mismatch = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[mismatched_actor_card],
-        ledger_entries=[trip_entry, mismatched_actor_ledger],
-        override_decision_id="D-MISMATCH",
-    )
-    assert r_mismatch.unlocked is False
-    assert r_mismatch.rejection_reason is not None
-    assert "non-human" in r_mismatch.rejection_reason
-
-    # 5. Missing tripped_at without a ledger trip event fails closed
-    post_human_card = DecisionCard(
-        id="D-003",
-        created_at=t_after,
-        author="human",
-        title="Human chose Option A",
-        rationale="Approved wall thickening after reviewing 3D Studio.",
-    )
-    post_human_ledger = LedgerEntry(
-        timestamp=t_after,
-        event_type="decision_logged",
-        project_id="demo",
-        actor="user",
-        details={"decision_id": "D-003", "author": "human"},
-    )
-    r_missing_ts = evaluate_human_breaker_unlock(
-        milestone=ms,
+        milestone=milestone,
+        trip_id=trip_id,
         tripped_at=None,
-        decisions=[post_human_card],
-        ledger_entries=[post_human_ledger],
-    )
-    assert r_missing_ts.unlocked is False
+        decisions=[card],
+        ledger_entries=[trip, approval],
+    ).unlocked
 
-    # 6. Genuine post-trip human decision unlocks both implicitly and explicitly
-    r_ok_auto = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[stale_human_card, post_agent_card, post_human_card],
-        ledger_entries=[stale_human_ledger, trip_entry, post_agent_ledger, post_human_ledger],
-    )
-    assert r_ok_auto.unlocked is True
-    assert r_ok_auto.matched_decision_id == "D-003"
 
-    r_ok_explicit = evaluate_human_breaker_unlock(
-        milestone=ms,
-        tripped_at=t_trip,
-        decisions=[post_human_card],
-        ledger_entries=[trip_entry, post_human_ledger],
-        override_decision_id="D-003",
-    )
-    assert r_ok_explicit.unlocked is True
-    assert r_ok_explicit.matched_decision_id == "D-003"
+def test_breaker_cli_binds_authenticated_operator_to_the_current_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project_dir = create_project(slug="demo", goal="Test stop approvals", projects_dir=tmp_path)
+    milestone = "geometry_qa:plate_a"
+    breaker = CircuitBreaker(project_dir.name, milestone, max_attempts=1)
+    breaker.record_attempt({"wall": 1}, ["thin_wall"], {})
+    trip_id = breaker.trip_id
+    assert trip_id is not None
+    store = ProjectBreakers({milestone: breaker}, ProjectFailureCap(project_dir.name))
+    store.save(project_dir)
+
+    parser = argparse.ArgumentParser()
+    register_breaker_cli(parser)
+    assert handle_breaker_cli(parser.parse_args(["status", str(project_dir)]), None) == 0
+    assert f"{milestone}  {trip_id}" in capsys.readouterr().out
+    args = parser.parse_args([
+        "approve", str(project_dir), "--trip-id", trip_id,
+        "--option", "B", "--reason", "Change wall geometry.",
+    ])
+
+    def replace_stop(_: LocalAuthContext) -> bool:
+        breaker.reset()
+        breaker.record_attempt({"wall": 2}, ["thin_wall"], {})
+        store.save(project_dir)
+        return True
+
+    denied = CallbackLocalAuthVerifier(lambda _: False)
+    monkeypatch.setattr("harness.breaker_cli.default_local_auth_verifier", lambda: denied)
+    assert handle_breaker_cli(args, None) == 2
+    assert not read_decisions(project_dir)
+
+    changed = CallbackLocalAuthVerifier(replace_stop)
+    monkeypatch.setattr("harness.breaker_cli.default_local_auth_verifier", lambda: changed)
+    assert handle_breaker_cli(args, None) == 2
+    assert not read_decisions(project_dir)
+    assert "no longer active" in capsys.readouterr().err
+    assert breaker.trip_id != trip_id
+
+    approved = CallbackLocalAuthVerifier(lambda _: True)
+    monkeypatch.setattr("harness.breaker_cli.default_local_auth_verifier", lambda: approved)
+    args.trip_id = breaker.trip_id
+    assert handle_breaker_cli(args, None) == 0
+    card, = read_decisions(project_dir)
+    entry = read_ledger(project_dir)[-1]
+    assert card.author == "human" and entry.actor == "user"
+    assert entry.details["breaker_trip_id"] == breaker.trip_id
+    assert entry.details["breaker_option"] == "B"
+    assert handle_breaker_cli(args, None) == 2
+    assert read_decisions(project_dir) == [card]
+
+
+def test_saved_legacy_breaker_without_trip_id_has_a_stable_scoped_id() -> None:
+    breaker = CircuitBreaker("demo", "geometry_qa:plate_a", max_attempts=1)
+    breaker.record_attempt({"wall": 1}, ["thin_wall"], {})
+    legacy = breaker.to_dict()
+    del legacy["trip_id"]
+    restored = CircuitBreaker.from_dict(legacy)
+    assert restored.trip_id is not None
+    assert restored.trip_id == CircuitBreaker.from_dict(legacy).trip_id
+    other_scope = {**legacy, "milestone": "geometry_qa:plate_b"}
+    assert restored.trip_id != CircuitBreaker.from_dict(other_scope).trip_id
 
 
 def test_project_failure_cap_trips_at_six_across_plates_and_roundtrips() -> None:
@@ -316,7 +306,10 @@ def test_project_failure_cap_trips_at_six_across_plates_and_roundtrips() -> None
     assert restored.is_tripped is True
     assert restored.cumulative_failures == 6
     assert restored.tripped_at == cap.tripped_at
+    assert restored.trip_id == cap.trip_id
     assert len(restored.failed_milestones) == 6
+    restored.record_failure(milestone="cad_build:plate_d", iteration="v007")
+    assert restored.to_dict() == cap.to_dict()
 
     restored.reset()
     assert restored.is_tripped is False

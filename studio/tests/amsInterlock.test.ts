@@ -67,7 +67,7 @@ test("isTrayPlaSensitiveOrUnknown detects low-temp polymers and unknown/generic 
     assert.equal(res.unknown, false);
   }
 
-  for (const unk of ["", "unknown", "NONE", "?", "n/a", "Generic", "custom", "other"]) {
+  for (const unk of ["", "unknown", "NONE", "?", "n/a", "Generic", "custom", "other", "Mystery", "PETG-ish", "ABS", "PET"]) {
     const res = isTrayPlaSensitiveOrUnknown({
       present: true,
       material_type: unk,
@@ -133,7 +133,7 @@ test("evaluateAmsDryingInterlock enforces >48 °C PLA-melt, NaN, offline, 24V, a
   assert.match(offline.hardBlockedReason ?? "", /OFFLINE/);
 
   // 2. NaN / empty / out-of-bounds temp or duration -> HARD BLOCK
-  for (const badTemp of [Number.NaN, 29, 86]) {
+  for (const badTemp of [Number.NaN, 29, 45.5, 66, 85, 86]) {
     const r = evaluateAmsDryingInterlock({
       tempC: badTemp,
       durationH: 6,
@@ -284,7 +284,7 @@ test("evaluateAmsDryingInterlock fails closed on null telemetry, UNKNOWN state, 
   assert.match(unknownState.hardBlockedReason ?? "", /UNKNOWN/);
 
   // 3. Duration < AMS_DRY_MIN_DURATION_H (e.g. 0.5 h, 0, -1), > 24 h, Infinity, -Infinity -> HARD BLOCK
-  for (const badDur of [0.5, 0, -1, 24.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
+  for (const badDur of [0.5, 0, -1, 2.5, 24.5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN]) {
     const res = evaluateAmsDryingInterlock({
       tempC: 45,
       durationH: badDur,
@@ -309,7 +309,7 @@ test("evaluateAmsDryingInterlock fails closed on null telemetry, UNKNOWN state, 
     });
     assert.equal(res.tempValid, false);
     assert.equal(res.requiresPlaRemoval, true);
-    assert.match(res.hardBlockedReason ?? "", /Temperature outside 30–85/i);
+    assert.match(res.hardBlockedReason ?? "", /Temperature outside 30–65/i);
   }
 });
 
@@ -319,6 +319,8 @@ test("evaluateAmsDryingInterlock scopes trays by ams_id while staying fail-close
       { ams_id: 0, slot: 1, present: true, material_type: "PLA", tray_sub_brands: "PLA Basic Yellow" },
       { ams_id: 1, slot: 1, present: true, material_type: "PETG-CF", tray_sub_brands: "PETG-CF Black" },
       { ams_id: 1, slot: 2, present: false, material_type: "" },
+      { ams_id: 1, slot: 3, present: false, material_type: "" },
+      { ams_id: 1, slot: 4, present: false, material_type: "" },
     ],
   });
 
@@ -345,9 +347,9 @@ test("evaluateAmsDryingInterlock scopes trays by ams_id while staying fail-close
     amsId: 1,
   });
   assert.equal(ams1.hardBlockedReason, null);
-  assert.equal(ams1.traysToCheck.length, 2);
+  assert.equal(ams1.traysToCheck.length, 4);
 
-  // When amsId is omitted, all trays across all AMS units are checked (fail-closed)
+  // Omitted target resolves to the primary AMS, including its loaded PLA tray.
   const unscoped = evaluateAmsDryingInterlock({
     tempC: 65,
     durationH: 8,
@@ -375,6 +377,58 @@ test("evaluateAmsDryingInterlock scopes trays by ams_id while staying fail-close
     amsId: 1,
   });
   assert.match(scopedWithOmitted.hardBlockedReason ?? "", /HARD BLOCK.*PVA/);
+});
+
+test("AMS needs live trays, reported material limits and idle state without 24V", () => {
+  const assess = (overrides: Partial<PrinterTelemetrySnapshot>) =>
+    evaluateAmsDryingInterlock({
+      tempC: 65, durationH: 6, rotateTray: false, plaRemovedConfirmed: true, amsId: 0,
+      telemetry: makeIdleTelemetry(overrides),
+      calibration: { ams_slots: [{ material_id: "petg_cf", slot: 1 }] },
+    }).hardBlockedReason;
+  const petg = { slot: 1, present: true, material_type: "Bambu PETG-HF", ams_id: 0 };
+  const empty = [2, 3, 4].map((slot) => ({ ams_id: 0, slot, present: false, material_type: "" }));
+  assert.equal(assess({ ams_trays: [petg, ...empty] }), null);
+  assert.match(assess({ ams_trays: [petg] })!, /four slots/);
+  assert.match(assess({ ams_trays: [] })!, /live tray/);
+  assert.match(assess({ ams_trays: [{ ...petg, ams_id: 1 }] })!, /live tray/);
+  assert.match(assess({ ams_trays: [{ ...petg, drying_temp_c: 55 }] })!, /55 °C/);
+  assert.match(assess({ ams_trays: [petg, ...empty], state: "FINISH" })!, /IDLE/);
+  assert.match(assess({ state: "FAILED", has_external_24v_adapter: true })!, /FAILED/);
+  assert.match(assess({ ams_trays: [{ ...petg, material_type: "?", tray_sub_brands: "PETG" }] })!, /Unknown/);
+});
+
+test("hot drying requires four distinct physical trays from the chosen AMS", () => {
+  const full = [5, 6, 7, 8].map((slot) => ({
+    ams_id: 1, slot, tray_id: slot - 5, present: slot === 5, material_type: slot === 5 ? "PETG" : "",
+  }));
+  const assess = (ams_trays: typeof full) => evaluateAmsDryingInterlock({
+    tempC: 49, durationH: 5, rotateTray: false, plaRemovedConfirmed: true, amsId: 1,
+    telemetry: makeIdleTelemetry({ ams_trays }), calibration: null,
+  }).hardBlockedReason;
+  assert.equal(assess(full), null);
+  const external = { ...full[3], slot: 254, tray_id: 254 };
+  assert.equal(assess([...full, external]), null);
+  for (const other of [
+    full[0], { ...full[0], slot: 1 }, { ...full[3], tray_id: 2 },
+    { ...full[3], ams_id: 0 }, external,
+  ]) {
+    assert.match(assess([...full.slice(0, 3), other])!, /four slots/);
+  }
+  assert.match(assess([...full, full[0]])!, /four slots/);
+});
+
+test("reported spool temperature applies even at and below the PLA ceiling", () => {
+  const telemetry = makeIdleTelemetry();
+  telemetry.ams_trays[0].drying_temp_c = 45;
+  const assess = (tempC: number) => evaluateAmsDryingInterlock({
+    tempC, durationH: 4, rotateTray: false, plaRemovedConfirmed: true,
+    telemetry, calibration: null,
+  }).hardBlockedReason;
+  assert.equal(assess(45), null);
+  for (const request of [46, 48, 65]) assert.match(assess(request)!, /Slot 1.*PLA.*45 °C/);
+  telemetry.ams_trays[0].present = false;
+  assert.equal(assess(48), null);
 });
 
 test("evaluatePrintNozzleStatus handles null/non-finite/mismatched telemetry.nozzle_diameter_mm safely", () => {

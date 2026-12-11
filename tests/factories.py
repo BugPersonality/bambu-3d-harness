@@ -59,6 +59,7 @@ from harness.mcp.runtime import (
 from harness.printer import default_p2s_ams_trays
 from harness.project import create_project, next_iteration, sha256_file
 from harness.render.render_pack import generate_render_pack
+from harness.selection import view_revision
 from harness.validators.geometry_qa import run_geometry_qa
 from harness.validators.slicer_qa import parse_sliced_3mf
 
@@ -222,9 +223,11 @@ def populate_valid_iteration(
     slice_sha: str | None = None
     plate_path = iter_dir / IterationFiles.PLATE_GCODE_3MF
     if include_slice:
-        plate_path.write_bytes(b"PK\x03\x04valid-sliced-gcode-3mf-payload")
+        with zipfile.ZipFile(plate_path, "w") as archive:
+            archive.writestr("Metadata/plate_1.gcode", "; isolated mock plate\n")
         plate_sha = sha256_file(plate_path)
         slice_report = SlicerQAReport(
+            source="bambu_cli",  # Mock the CLI boundary in positive guard tests only.
             ok=True,
             status="pass",
             slicer_version="02.09.02.62",
@@ -239,7 +242,7 @@ def populate_valid_iteration(
             filament_usage=[
                 FilamentUsage(
                     slot=1 if material == MaterialId.PLA_BASIC else 4,
-                    material="PLA",
+                    material="PLA" if material == MaterialId.PLA_BASIC else str(material),
                     used_g=16.0,
                 )
             ],
@@ -259,6 +262,15 @@ def populate_valid_iteration(
         "plate_sha": plate_sha,
         "slice_sha": slice_sha,
     }
+
+
+def mock_cli_report(report: SlicerQAReport, plate: Path, project: Path) -> SlicerQAReport:
+    """Simulate the CLI trust boundary for tests of downstream consumers only."""
+    return report.model_copy(update={
+        "plate_path": str(plate.relative_to(project)),
+        "source": "bambu_cli",
+        "slicer_version": "02.09.02.62",
+    })
 
 
 def setup_staged_print_project(
@@ -295,9 +307,7 @@ def setup_staged_print_project(
     plate_dst = iter_dir / IterationFiles.PLATE_GCODE_3MF
     shutil.copyfile(FIXTURE_NORMAL_PLATE, plate_dst)
     slice_report = parse_sliced_3mf(plate_dst, model_sha256=sha256_file(model_3mf))
-    slice_report = slice_report.model_copy(
-        update={"plate_path": str(plate_dst.relative_to(proj_dir))}
-    )
+    slice_report = mock_cli_report(slice_report, plate_dst, proj_dir)
     (iter_dir / IterationFiles.QA_SLICE).write_text(
         slice_report.model_dump_json(indent=2) + "\n", encoding="utf-8"
     )
@@ -319,6 +329,7 @@ def log_valid_pass_review(proj_dir: Path, iter_dir: Path) -> CriticReviewRecord:
     slice_path = iter_dir / IterationFiles.QA_SLICE
     record = CriticReviewRecord(
         iteration=iter_dir.name,
+        view_revision=view_revision(iter_dir, "default"),
         verdict=ReviewVerdict.PASS,
         summary="All Tier 1/2 QA and 4 canonical diagnostic render sheets verified clean.",
         blind_read_description=(

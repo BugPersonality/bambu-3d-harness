@@ -44,7 +44,7 @@ jobs:
         run: uv run --no-sync python scripts/sync_adapters.py --check
 
       - name: Run full pytest suite (excluding macOS BambuStudio.app & Metal Playwright E2E)
-        run: uv run --no-sync pytest -m "not live_bambu and not e2e"
+        run: uv run --no-sync pytest -m "not live_bambu and not live_blender and not e2e"
 
   python-clean-no-topopt:
     name: Python 3.12 (Clean Start without TopOpt)
@@ -69,7 +69,7 @@ jobs:
           print('clean-start OK; networkx', networkx.__version__)"
 
       - name: Run pytest without TopOpt extras
-        run: uv run --no-sync pytest -m "not live_bambu and not e2e"
+        run: uv run --no-sync pytest -m "not live_bambu and not live_blender and not e2e"
 
   studio:
     name: 3D Studio (Node 22 + pnpm)

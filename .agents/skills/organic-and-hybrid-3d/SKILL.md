@@ -1,8 +1,8 @@
 ---
 name: organic-and-hybrid-3d
 description: >-
-  Organic 3D sculpts and mesh hybrids (Track B/C). Use for decorative art,
-  EU-compliant image-to-3D, manifold3d booleans, and keyed color splits.
+  Local PNG/JPEG reliefs, editable Blender scenes, organic sculpts and mesh
+  hybrids (Track B/C). Use for image-to-3D, manifold3d booleans and keyed color splits.
 ---
 
 # Track B & C Organic Sculpting & Hybrid Assemblies
@@ -15,7 +15,11 @@ Create decorative sculptures and organic-plus-precision hybrid models that are E
 
 > **FORBIDDEN IN EU — NEVER use Tencent Hunyuan3D 2.0 / 2.1** (API or local weights). Its Community License prohibits use in the EU, UK, and South Korea.
 
-Use only EU-compliant providers (`FLUX.2` / `FLUX Kontext` for 2D concepts, `fal.ai` Rodin v2.5 or MIT `TRELLIS.2` for image-to-3D, optional `Meshy API v2` for repair/split).
+Use local tools when they can achieve the shape. For a licensed external provider, obtain permission for the specific transfer before sending a private reference or project file. Check the current model license, including local weights.
+
+## Local reference and Blender
+
+For a raised drawing, use the repository's `docs/modeling.md` and `scripts/model_relief_example.py --reference` as a local starting point. Brightness controls relief height. Check the mating region independently of the visible artwork. A single photo gives no reliable hidden dimensions. For an editable scene, use `scripts/render_showcase.py --save-scene` with a new output directory. Keep the scene separate from generated QA sheets. Recheck the exported manufacturing geometry after edits.
 
 ## 2. External/Host Tools vs Built-In Harness Primitives
 
@@ -26,7 +30,7 @@ Use only EU-compliant providers (`FLUX.2` / `FLUX Kontext` for 2D concepts, `fal
 
 Before generating a 3D mesh for an unapproved silhouette (`P1` / `T2_studio`):
 
-- Generate contrasting concept directions in `projects/<id>/concepts/` and open `3D Studio` (`open_studio`) so the user picks the winning look (`app_select_concept` → `concepts/selection.json`).
+- Generate contrasting concept directions in `projects/<id>/concepts/`. The coordinator opens `3D Studio` (`open_studio`) so the user can pick the silhouette (`app_select_concept` → `concepts/selection.json`).
 - Expand the winning direction into consistent Front/Back/Left/Right orthographic views, run EU-compliant image-to-3D, and record provenance (provider, model ID, seed, license note) in `iterations/vNNN/params.json`.
 
 ## 4. Mesh Normalization & Hybrid Bridge (`build123d` + `manifold3d`)
@@ -41,7 +45,7 @@ Follow the AMS swap-minimization hierarchy and material-separation guardrails in
 ## 6. Verification Funnel
 
 - Execute single-call `build_cad_iteration` QA/render loops and fast `OCCLUDED` re-renders via `cad-worker` following `parametric-cad-build123d`.
-- Dispatch `fresh-context`, read-only `critic-reviewer` on release/print candidates (unified multi-plate package when split) following `visual-critic-review`.
+- Return the render and plate artifacts to the coordinator for the independent review described in `visual-critic-review`. Report preview colors and assigned 3MF print materials separately.
 
 ## Done when
 

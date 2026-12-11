@@ -52,6 +52,7 @@ from harness.mesh.threemf import (
     ZColorBand,
     inject_bambu_3mf_metadata,
     is_valid_ams_slot,
+    resolve_part_material,
     write_bambu_3mf,
 )
 
@@ -386,17 +387,12 @@ def export_mesh_iteration_artifacts(
                 raise ValueError(
                     f"AMS slot index must be in 1..16 or 254 (vt_tray), got {slot}"
                 )
-            p_mat = (
-                normalize_material_id(part_materials[flat_idx])
-                if part_materials and flat_idx < len(part_materials)
-                else None
-            )
             explicit_hex = (
                 part_colors_hex[flat_idx]
                 if part_colors_hex and flat_idx < len(part_colors_hex)
                 else None
             )
-            flat_records.append((grp_idx, name, name, tm, slot, explicit_hex, p_mat))
+            flat_records.append((grp_idx, name, name, tm, slot, explicit_hex, None))
             flat_idx += 1
 
     repaired_records: list[tuple[int, str, str, trimesh.Trimesh, int, str | None, str | None]] = []
@@ -405,7 +401,14 @@ def export_mesh_iteration_artifacts(
     repairs_applied: list[str] = []
     total_solids = 0
 
-    for grp_idx, grp_name, p_name, part_mesh, slot, explicit_hex, p_mat in flat_records:
+    for idx, record in enumerate(flat_records):
+        grp_idx, grp_name, p_name, part_mesh, slot, explicit_hex, p_mat = record
+        if part_slots and idx < len(part_slots) and part_slots[idx] != slot:
+            raise ValueError(f"Part {p_name!r} has conflicting slots {slot}, {part_slots[idx]}")
+        requested = part_materials[idx] if part_materials and idx < len(part_materials) else None
+        if requested is None and p_mat is None and base_mat != MaterialId.PLA_BASIC:
+            requested = base_mat
+        p_mat = resolve_part_material(slot, cal, ams_overrides, requested, p_mat)
         repaired_tm, manifold, is_wt, is_mf, reps = build_manifold_with_repair(part_mesh)
         if manifold is not None:
             if reps:

@@ -23,6 +23,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 MM_TO_M: float = 0.001
@@ -43,6 +44,7 @@ def parse_worker_args(argv: list[str] | None = None) -> argparse.Namespace:
         raw = raw[raw.index("--") + 1 :]
     parser = argparse.ArgumentParser(description="Clean-room Blender Cycles+AgX showcase worker")
     parser.add_argument("--config", required=True, help="Path to resolved showcase_config.json")
+    parser.add_argument("--scene", type=Path, help="Save an editable scene beside the render")
     return parser.parse_args(raw)
 
 
@@ -122,7 +124,9 @@ def _build_principled_material(
     preset: str,
 ) -> Any:
     mat = bpy.data.materials.new(name=f"mat_{name}")
-    mat.use_nodes = True
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    mat.diffuse_color = (*linear_rgb, 1.0)
     nodes = mat.node_tree.nodes
     bsdf = next((n for n in nodes if n.type == "BSDF_PRINCIPLED"), None)
     if bsdf is None:
@@ -238,7 +242,8 @@ def _setup_studio_lighting_and_shadow_catcher(
     # Soft neutral world ambient fill
     world = bpy.data.worlds.new("showcase_world")
     scene.world = world
-    world.use_nodes = True
+    if world.node_tree is None:
+        world.use_nodes = True
     bg_node = next((n for n in world.node_tree.nodes if n.type == "BACKGROUND"), None)
     if bg_node is not None:
         bg_node.inputs[0].default_value = (0.75, 0.78, 0.82, 1.0)
@@ -249,31 +254,35 @@ def _setup_studio_lighting_and_shadow_catcher(
         (
             "key_light",
             (center.x + span * 1.4, center.y - span * 1.2, center.z + span * 1.6),
-            90.0 * span * span,
+            34.0 * span * span,
             span * 0.9,
             (1.0, 0.98, 0.95),
         ),
         (
             "fill_light",
             (center.x - span * 1.5, center.y - span * 0.8, center.z + span * 0.9),
-            35.0 * span * span,
+            14.0 * span * span,
             span * 1.3,
             (0.90, 0.95, 1.0),
         ),
         (
             "rim_light",
             (center.x - span * 0.6, center.y + span * 1.6, center.z + span * 1.4),
-            55.0 * span * span,
+            16.0 * span * span,
             span * 0.8,
             (1.0, 1.0, 1.0),
         ),
     ]
     for name, loc, energy, size, color in lights:
         light_data = bpy.data.lights.new(name=name, type="AREA")
-        light_data.energy = max(5.0, float(energy))
-        light_data.size = max(0.05, float(size))
+        # Power follows distance squared, including for small parts such as clips.
+        light_data.energy = float(energy)
+        light_data.shape = "DISK"
+        light_data.size = float(size)
         light_data.color = color
         light_obj = bpy.data.objects.new(name=name, object_data=light_data)
+        # Keep the rim light from reflecting across the face of shallow reliefs.
+        light_obj.visible_glossy = name != "rim_light"
         scene.collection.objects.link(light_obj)
         light_obj.location = mathutils.Vector(loc)
         direction = center - light_obj.location
@@ -283,73 +292,43 @@ def _setup_studio_lighting_and_shadow_catcher(
 def _setup_linear_shadow_catcher_compositor(bpy: Any, cfg: dict[str, Any]) -> None:
     """Composite Shadow Catcher in scene-linear space before AgX display tonemapping."""
     scene = bpy.context.scene
-    view_layer = bpy.context.view_layer
-    view_layer.use_pass_shadow_catcher = True
-
-    # Support both Blender 4.x (scene.node_tree) and Blender 5.x (compositing_node_group)
-    tree: Any = None
-    if hasattr(scene, "compositing_node_group"):
-        if scene.compositing_node_group is None:
-            scene.compositing_node_group = bpy.data.node_groups.new(
-                "ShowcaseCompositor", "CompositorNodeTree"
-            )
-        tree = scene.compositing_node_group
+    bpy.context.view_layer.cycles.use_pass_shadow_catcher = True
+    # In 5.x the compositor is a node group and needs an explicit image output.
+    grouped = hasattr(scene, "compositing_node_group")
+    if grouped:
+        tree = bpy.data.node_groups.new("ShowcaseCompositor", "CompositorNodeTree")
+        tree.interface.new_socket(name="Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+        scene.compositing_node_group = tree
     else:
         scene.use_nodes = True
         tree = scene.node_tree
 
-    if tree is None:
-        return
-
-    nodes = tree.nodes
-    links = tree.links
+    nodes, links = tree.nodes, tree.links
     nodes.clear()
+    layers = nodes.new("CompositorNodeRLayers")
+    over = nodes.new("CompositorNodeAlphaOver")
+    if grouped:
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.inputs["Factor"].default_value = 1.0
+        base, ratio = mix.inputs["A"], mix.inputs["B"]
+        shaded = mix.outputs["Result"]
+        output = nodes.new("NodeGroupOutput")
+    else:
+        mix = nodes.new("CompositorNodeMixRGB")
+        mix.inputs[0].default_value = 1.0
+        base, ratio = mix.inputs[1], mix.inputs[2]
+        shaded = mix.outputs[0]
+        output = nodes.new("CompositorNodeComposite")
 
-    rl_node = nodes.new("CompositorNodeRLayers")
-    rgb_node = nodes.new("CompositorNodeRGB")
-    bg_lin = cfg["background_linear_rgb"]
-    rgb_node.outputs[0].default_value = (
-        float(bg_lin[0]),
-        float(bg_lin[1]),
-        float(bg_lin[2]),
-        1.0,
-    )
-
-    # Linear backdrop * linear shadow catcher ratio -> shaded linear backdrop
-    try:
-        mul_node = nodes.new("ShaderNodeMix")
-        mul_node.data_type = "RGBA"
-        mul_node.blend_type = "MULTIPLY"
-        mul_node.inputs["Factor"].default_value = 1.0
-        links.new(rgb_node.outputs[0], mul_node.inputs["A"])
-        if "Shadow Catcher" in rl_node.outputs:
-            links.new(rl_node.outputs["Shadow Catcher"], mul_node.inputs["B"])
-        else:
-            mul_node.inputs["B"].default_value = (1.0, 1.0, 1.0, 1.0)
-        mul_out = mul_node.outputs["Result"]
-    except Exception:
-        mul_node = nodes.new("CompositorNodeMixRGB")
-        mul_node.blend_type = "MULTIPLY"
-        mul_node.inputs[0].default_value = 1.0
-        links.new(rgb_node.outputs[0], mul_node.inputs[1])
-        if "Shadow Catcher" in rl_node.outputs:
-            links.new(rl_node.outputs["Shadow Catcher"], mul_node.inputs[2])
-        else:
-            mul_node.inputs[2].default_value = (1.0, 1.0, 1.0, 1.0)
-        mul_out = mul_node.outputs[0]
-
-    # AlphaOver foreground (scene-linear) over shaded backdrop (scene-linear) BEFORE AgX
-    over_node = nodes.new("CompositorNodeAlphaOver")
-    if hasattr(over_node, "premul"):
-        over_node.premul = 0.0
-    links.new(mul_out, over_node.inputs[1])
-    links.new(rl_node.outputs["Image"], over_node.inputs[2])
-
-    try:
-        out_node = nodes.new("CompositorNodeComposite")
-    except Exception:
-        out_node = nodes.new("NodeGroupOutput")
-    links.new(over_node.outputs[0], out_node.inputs[0])
+    mix.blend_type = "MULTIPLY"
+    base.default_value = (*cfg["background_linear_rgb"], 1.0)
+    links.new(layers.outputs["Shadow Catcher"], ratio)
+    # Older Alpha Over versions expose two identically named Image sockets.
+    background, foreground = (s for s in over.inputs if s.type == "RGBA" and s.enabled)
+    links.new(shaded, background)
+    links.new(layers.outputs["Image"], foreground)
+    links.new(over.outputs[0], output.inputs[0])
 
 
 def _setup_camera(bpy: Any, mathutils: Any, cfg: dict[str, Any]) -> None:
@@ -373,7 +352,27 @@ def _setup_camera(bpy: Any, mathutils: Any, cfg: dict[str, Any]) -> None:
     scene.camera = cam_obj
 
 
-def run_worker(config_path: Path) -> Path:
+def _save_scene(bpy: Any, path: Path, image: Path) -> None:
+    """Keep parts editable in millimeters, with render helpers out of the way."""
+    scene = bpy.context.scene
+    scene.unit_settings.system = "METRIC"
+    scene.unit_settings.length_unit = "MILLIMETERS"
+    scene.render.filepath = "//" + image.name
+    bpy.ops.object.select_all(action="DESELECT")
+    for obj in scene.objects:
+        if obj.type == "LIGHT" or obj.is_shadow_catcher:
+            obj.hide_set(True)
+    for area in bpy.context.screen.areas:
+        if area.type == "VIEW_3D":
+            area.spaces.active.region_3d.view_perspective = "CAMERA"
+    # Never overwrite a scene that the owner may have edited since the render began.
+    with TemporaryDirectory(dir=path.parent) as tmp:
+        saved = Path(tmp) / path.name
+        bpy.ops.wm.save_as_mainfile(filepath=str(saved), copy=True, relative_remap=False)
+        path.hardlink_to(saved)
+
+
+def run_worker(config_path: Path, scene_path: Path | None = None) -> Path:
     """Execute the Cycles + AgX showcase render inside Blender's Python interpreter."""
     import bpy  # type: ignore[import-not-found]
     import mathutils  # type: ignore[import-not-found]
@@ -392,12 +391,14 @@ def run_worker(config_path: Path) -> Path:
 
     bpy.context.scene.render.filepath = str(out_image)
     bpy.ops.render.render(write_still=True)
+    if scene_path is not None:
+        _save_scene(bpy, scene_path, out_image)
     return out_image
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_worker_args(argv)
-    run_worker(Path(args.config).expanduser().resolve())
+    run_worker(Path(args.config).expanduser().resolve(), args.scene)
     return 0
 
 

@@ -12,6 +12,7 @@ import {
 } from "../../lib/amsInterlock";
 
 export interface AmsDryingCardProps {
+  actionsEnabled: boolean;
   payload: StudioStatePayload | null;
   onStartAmsDrying: (params: {
     temp_c: number;
@@ -23,7 +24,7 @@ export interface AmsDryingCardProps {
   }) => Promise<void>;
 }
 
-export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps) {
+export function AmsDryingCard({ payload, actionsEnabled, onStartAmsDrying }: AmsDryingCardProps) {
   const stagedDry = payload?.staged_ams_dry ?? null;
   const telemetry = payload?.telemetry ?? null;
   const calibration = payload?.calibration ?? null;
@@ -41,6 +42,10 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
     setRotateTray(Boolean(stagedDry.rotate_tray));
     setPlaRemovedConfirmed(false);
   }, [stagedDry?.ticket_id, stagedDry?.temp_c, stagedDry?.duration_h, stagedDry?.rotate_tray]);
+
+  useEffect(() => {
+    setPlaRemovedConfirmed(false);
+  }, [dryTempC, dryDurationH, rotateTray, stagedDry?.status, stagedDry?.ams_id]);
 
   const targetAmsId = stagedDry?.ams_id ?? resolvePrimaryAmsId(telemetry);
 
@@ -60,6 +65,15 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
 
   const { plaMaxTempC, requiresPlaRemoval, hasExternal24v, traysToCheck, hardBlockedReason } =
     interlock;
+  const blocked = hardBlockedReason || (
+    !stagedDry || stagedDry.project_id !== payload?.active_project_id
+      ? "Stage a drying ticket for this project first."
+      : stagedDry.status !== "staged"
+        ? `Drying ticket ${stagedDry.ticket_id} · ${stagedDry.status}. Check the AMS before continuing.`
+        : dryTempC !== stagedDry.temp_c || dryDurationH !== stagedDry.duration_h || rotateTray !== stagedDry.rotate_tray
+          ? "Parameters changed. Stage a matching ticket before confirming."
+          : !actionsEnabled ? "Unlock Studio and refresh before confirming." : null
+  );
   const tempDisplay = Number.isFinite(dryTempC) ? `${dryTempC} °C` : "-- °C";
   const durationDisplay = Number.isFinite(dryDurationH) ? `${dryDurationH} h` : "-- h";
 
@@ -74,10 +88,15 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
           <span>AMS 2 Pro Dry</span>
         </div>
         <span className="text-[10px] font-mono text-slate-400">
-          PLA cap: ≤{plaMaxTempC} °C
+          AMS {targetAmsId} · {stagedDry?.ticket_id ?? "No ticket"} · ≤{AMS_DRY_MAX_TEMP_C} °C
         </span>
       </div>
 
+      {stagedDry && (
+        <p className="text-[11px] text-slate-300">
+          Ticket · {stagedDry.temp_c} °C / {stagedDry.duration_h} h · {stagedDry.rotate_tray ? "rotate" : "stationary"}
+        </p>
+      )}
       {/* Presets */}
       <div className="grid grid-cols-2 gap-1.5">
         <button
@@ -151,16 +170,16 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
             return (
               <div
                 key={`dry-tray-${t.ams_id ?? 0}-${t.slot}`}
-                className={`rounded px-2 py-1 border flex items-center justify-between ${
+                className={`rounded px-2 py-1 border flex items-center justify-between gap-2 min-w-0 ${
                   hazard
                     ? "bg-red-950/60 border-red-500/70 text-red-200"
                     : "bg-slate-950/70 border-slate-800 text-slate-300"
                 }`}
               >
-                <span>
+                <span className="min-w-0 [overflow-wrap:anywhere]">
                   S{t.slot}: {check.label}
                 </span>
-                {hazard && <span className="text-red-400 font-bold">MELT!</span>}
+                {hazard && <span className="shrink-0 text-red-400 font-bold">Remove</span>}
               </div>
             );
           })}
@@ -210,19 +229,19 @@ export function AmsDryingCard({ payload, onStartAmsDrying }: AmsDryingCardProps)
         </div>
       )}
 
-      {hardBlockedReason && (
+      {blocked && (
         <div
           data-testid="ams-dry-block-reason"
           className="rounded-lg bg-red-950/40 border border-red-500/40 px-2.5 py-1.5 text-[11px] text-red-300"
         >
-          {hardBlockedReason}
+          {blocked}
         </div>
       )}
 
       <button
         type="button"
         data-testid="start-ams-drying-btn"
-        disabled={Boolean(hardBlockedReason) || busy}
+        disabled={Boolean(blocked) || busy}
         onClick={async () => {
           setBusy(true);
           try {

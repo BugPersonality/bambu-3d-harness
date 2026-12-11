@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
+from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
@@ -42,6 +43,7 @@ from harness.io_atomic import atomic_write_text
 _PART_TAG_SANITIZE_RE: Final[re.Pattern[str]] = re.compile(r"[^a-z0-9_-]+")
 HUMAN_DECISION_ACTORS: Final[frozenset[str]] = frozenset({"user", "human"})
 PROJECT_CUMULATIVE_MILESTONE: Final[str] = "project_cumulative"
+CIRCUIT_BREAKER_FILENAME: Final[str] = "circuit-breaker.json"
 
 CircuitBreakerTripReason = Literal[
     "max_attempts_exceeded",
@@ -63,6 +65,13 @@ def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt.astimezone(UTC)
+
+
+def _legacy_trip_id(project_id: str, milestone: str, tripped_at: datetime | None) -> str | None:
+    if tripped_at is None:
+        return None
+    payload = json.dumps([project_id, milestone, _to_utc(tripped_at).isoformat()])
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def format_scoped_milestone(milestone: str, part_tag: str | None = None) -> str:
@@ -192,6 +201,7 @@ class CircuitBreakerState(HarnessModel):
     tripped: bool = False
     tripped_reason: CircuitBreakerReason = "ok"
     tripped_at: datetime | None = None
+    trip_id: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
     last_escalation: EscalationPacket | None = None
 
 
@@ -207,6 +217,7 @@ class ProjectFailureCapState(HarnessModel):
     state_hashes: list[str] = Field(default_factory=list)
     tripped: bool = False
     tripped_at: datetime | None = None
+    trip_id: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
     last_escalation: EscalationPacket | None = None
 
 
@@ -229,6 +240,7 @@ class ProjectFailureCap:
         self._state_hashes: list[str] = []
         self._tripped: bool = False
         self._tripped_at: datetime | None = None
+        self._trip_id: str | None = None
         self._last_escalation: EscalationPacket | None = None
 
     @property
@@ -262,6 +274,12 @@ class ProjectFailureCap:
         return self._tripped_at
 
     @property
+    def trip_id(self) -> str | None:
+        return self._trip_id or _legacy_trip_id(
+            self.project_id, PROJECT_CUMULATIVE_MILESTONE, self._tripped_at
+        )
+
+    @property
     def last_escalation(self) -> EscalationPacket | None:
         """Return the ``EscalationPacket`` for the active cumulative-cap trip, or ``None``."""
         return self._last_escalation
@@ -274,6 +292,7 @@ class ProjectFailureCap:
         self._state_hashes.clear()
         self._tripped = False
         self._tripped_at = None
+        self._trip_id = None
         self._last_escalation = None
 
     def to_state(self) -> ProjectFailureCapState:
@@ -287,6 +306,7 @@ class ProjectFailureCap:
             state_hashes=list(self._state_hashes),
             tripped=self._tripped,
             tripped_at=self._tripped_at,
+            trip_id=self._trip_id,
             last_escalation=(
                 self._last_escalation.model_copy(deep=True)
                 if self._last_escalation is not None
@@ -309,6 +329,7 @@ class ProjectFailureCap:
         cap._state_hashes = list(state.state_hashes)
         cap._tripped = bool(state.tripped)
         cap._tripped_at = state.tripped_at
+        cap._trip_id = state.trip_id
         cap._last_escalation = (
             state.last_escalation.model_copy(deep=True)
             if state.last_escalation is not None
@@ -325,6 +346,14 @@ class ProjectFailureCap:
         state_hash: str = "",
     ) -> CircuitBreakerDecision:
         """Record one failed attempt across any plate/milestone and enforce the project cap."""
+        if self._tripped:
+            return CircuitBreakerDecision(
+                tripped=True,
+                reason="project_failure_cap_exceeded",
+                attempt_number=self._cumulative_failures,
+                state_hash=self._state_hashes[-1] if self._state_hashes else state_hash,
+                escalation=self._last_escalation,
+            )
         self._cumulative_failures += 1
         clean_ms = milestone.strip() or PROJECT_CUMULATIVE_MILESTONE
         self._failed_milestones.append(clean_ms)
@@ -380,10 +409,9 @@ class ProjectFailureCap:
                 summary=summary,
                 options=options,
             )
-            was_tripped = self._tripped
             self._tripped = True
-            if not was_tripped or self._tripped_at is None:
-                self._tripped_at = utc_now()
+            self._tripped_at = utc_now()
+            self._trip_id = uuid4().hex
             self._last_escalation = escalation
             return CircuitBreakerDecision(
                 tripped=True,
@@ -419,194 +447,76 @@ class BreakerUnlockCheck:
 
 def evaluate_human_breaker_unlock(
     *,
+    project_id: str,
     milestone: str,
     tripped_at: datetime | None,
     decisions: Sequence[DecisionCard],
     ledger_entries: Sequence[LedgerEntry],
+    trip_id: str | None = None,
     override_decision_id: str | None = None,
 ) -> BreakerUnlockCheck:
-    """Verify whether a strictly post-trip, human-authored decision unlocks a tripped breaker.
+    """Require an active human decision and its matching post-trip approval ledger entry."""
+    trip_id = trip_id or _legacy_trip_id(project_id, milestone, tripped_at)
+    if tripped_at is None or trip_id is None:
+        return BreakerUnlockCheck(False, rejection_reason="CircuitBreaker trip ID is missing.")
 
-    Security invariants (fail-closed):
-    1. Every unlocking decision MUST have ``timestamp > tripped_at`` (strictly newer than the
-       trip, and strictly after the latest ``circuit_breaker`` ledger entry for ``milestone``).
-    2. Agent-authored decisions (``DecisionCard.author != 'human'`` or non-human ledger
-       ``actor`` such as ``'mcp'`` / ``'harness'``) NEVER unlock a tripped breaker.
-    3. When ``override_decision_id`` is explicitly provided, that specific ID must satisfy (1)
-       and (2); invalid, stale, or agent-authored override IDs stay blocked.
-    """
-    last_trip_idx = -1
-    last_trip_ts: datetime | None = None
-    for idx, le in enumerate(ledger_entries):
-        if (
-            le.event_type == "circuit_breaker"
-            and str(le.details.get("milestone", "")) == milestone
-        ):
-            last_trip_idx = idx
-            last_trip_ts = _to_utc(le.timestamp)
-
-    effective_tripped_at: datetime | None = None
-    if tripped_at is not None and last_trip_ts is not None:
-        effective_tripped_at = max(_to_utc(tripped_at), last_trip_ts)
-    elif tripped_at is not None:
-        effective_tripped_at = _to_utc(tripped_at)
-    elif last_trip_ts is not None:
-        effective_tripped_at = last_trip_ts
-
-    if effective_tripped_at is None:
-        return BreakerUnlockCheck(
-            unlocked=False,
-            rejection_reason="Tripped breaker is missing tripped_at timestamp (fail-closed).",
-        )
-
-    cards_by_id: dict[str, list[DecisionCard]] = {}
-    for card in decisions:
-        cards_by_id.setdefault(card.id, []).append(card)
-
-    ledger_by_id: dict[str, list[tuple[int, LedgerEntry]]] = {}
-    unidentified_ledger: list[tuple[int, LedgerEntry]] = []
-    for idx, le in enumerate(ledger_entries):
-        if le.event_type != "decision_logged":
+    occurred_at = _to_utc(tripped_at)
+    trip_index = -1
+    approvals: dict[str, list[tuple[int, LedgerEntry]]] = {}
+    for idx, entry in enumerate(ledger_entries):
+        if entry.project_id != project_id:
             continue
-        raw_did = le.details.get("decision_id")
-        clean_did = raw_did.strip() if isinstance(raw_did, str) and raw_did.strip() else None
-        if clean_did is not None:
-            ledger_by_id.setdefault(clean_did, []).append((idx, le))
-        else:
-            unidentified_ledger.append((idx, le))
+        if entry.event_type == "circuit_breaker" and entry.details.get("milestone") == milestone:
+            trip_index = idx
+            occurred_at = max(occurred_at, _to_utc(entry.timestamp))
+        if entry.event_type == "decision_logged":
+            did = entry.details.get("decision_id")
+            if isinstance(did, str):
+                approvals.setdefault(did, []).append((idx, entry))
 
-    def _is_human_ledger_entry(le: LedgerEntry) -> bool:
-        actor_ok = le.actor.strip().lower() in HUMAN_DECISION_ACTORS
-        detail_author = le.details.get("author")
-        author_ok = detail_author is None or str(detail_author).strip().lower() == "human"
-        return actor_ok and author_ok
-
-    def _is_post_trip_ledger_entry(idx: int, le: LedgerEntry) -> bool:
-        return _to_utc(le.timestamp) > effective_tripped_at and (
-            last_trip_idx < 0 or idx > last_trip_idx
-        )
-
-    def _check_one_id(did: str) -> tuple[bool, str]:
-        cards = cards_by_id.get(did, [])
-        ledgers = ledger_by_id.get(did, [])
-        if not cards and not ledgers:
-            return (
-                False,
-                f"Decision {did!r} was not found in decisions.jsonl or ledger.jsonl.",
-            )
-
-        if cards:
-            human_cards = [c for c in cards if c.author == "human"]
-            if not human_cards:
-                return (
-                    False,
-                    f"Decision {did!r} is agent-authored; only a human decision can unlock "
-                    "a tripped CircuitBreaker.",
-                )
-            post_trip_cards = [
-                c for c in human_cards if _to_utc(c.created_at) > effective_tripped_at
-            ]
-            if not post_trip_cards:
-                return (
-                    False,
-                    f"Decision {did!r} predates the CircuitBreaker trip (timestamp <= tripped_at); "
-                    "record a new post-trip human decision.",
-                )
-            if ledgers:
-                human_ledgers = [(idx, le) for idx, le in ledgers if _is_human_ledger_entry(le)]
-                if not human_ledgers:
-                    return (
-                        False,
-                        f"Decision {did!r} ledger actor is non-human; only a human decision "
-                        "can unlock a tripped CircuitBreaker.",
-                    )
-                post_trip_ledgers = [
-                    (idx, le)
-                    for idx, le in human_ledgers
-                    if _is_post_trip_ledger_entry(idx, le)
-                ]
-                if not post_trip_ledgers:
-                    return (
-                        False,
-                        f"Decision {did!r} ledger entry predates the CircuitBreaker trip "
-                        "(timestamp <= tripped_at); record a new post-trip human decision.",
-                    )
-            return True, ""
-
-        # Ledger-only decision record (no DecisionCard in decisions.jsonl)
-        human_ledgers = [(idx, le) for idx, le in ledgers if _is_human_ledger_entry(le)]
-        if not human_ledgers:
-            return (
-                False,
-                f"Decision {did!r} ledger actor is non-human; only a human decision can unlock "
-                "a tripped CircuitBreaker.",
-            )
-        post_trip_ledgers = [
-            (idx, le) for idx, le in human_ledgers if _is_post_trip_ledger_entry(idx, le)
-        ]
-        if not post_trip_ledgers:
-            return (
-                False,
-                f"Decision {did!r} predates the CircuitBreaker trip (timestamp <= tripped_at); "
-                "record a new post-trip human decision.",
-            )
-        return True, ""
-
-    clean_override = (
-        override_decision_id.strip()
-        if isinstance(override_decision_id, str) and override_decision_id.strip()
-        else None
-    )
-    if clean_override is not None:
-        ok, reason = _check_one_id(clean_override)
-        return BreakerUnlockCheck(
-            unlocked=ok,
-            matched_decision_id=clean_override if ok else None,
-            rejection_reason=None if ok else reason,
-        )
-
-    saw_post_trip_agent_decision = False
-    saw_stale_human_decision = False
-    for did in sorted(set(cards_by_id.keys()) | set(ledger_by_id.keys())):
-        ok, _ = _check_one_id(did)
-        if ok:
-            return BreakerUnlockCheck(unlocked=True, matched_decision_id=did)
-        cards = cards_by_id.get(did, [])
-        ledgers = ledger_by_id.get(did, [])
-        if any(c.author == "human" for c in cards) or any(
-            _is_human_ledger_entry(le) for _, le in ledgers
+    def rejection(did: str) -> str | None:
+        cards = [card for card in decisions if card.id == did]
+        entries = approvals.get(did, [])
+        if len(cards) != 1:
+            return "is missing or ambiguous"
+        card = cards[0]
+        if card.author != "human":
+            return "is agent-authored"
+        if _to_utc(card.created_at) <= occurred_at:
+            return "predates this trip"
+        if len(entries) != 1:
+            return "has no unique ledger entry"
+        idx, entry = entries[0]
+        if entry.actor not in HUMAN_DECISION_ACTORS or entry.details.get("author") != "human":
+            return "has a non-human ledger actor"
+        if idx <= trip_index or _to_utc(entry.timestamp) <= occurred_at:
+            return "has a ledger entry that predates this trip"
+        if (
+            card.status != "active"
+            or entry.status != "ok"
+            or entry.details.get("breaker_trip_id") != trip_id
+            or entry.details.get("breaker_milestone") != milestone
+            or entry.details.get("breaker_option") not in ("A", "B", "C")
         ):
-            saw_stale_human_decision = True
-        if any(_to_utc(c.created_at) > effective_tripped_at for c in cards) or any(
-            _is_post_trip_ledger_entry(idx, le) for idx, le in ledgers
+            return "does not approve this trip"
+        return None
+
+    if override_decision_id is not None:
+        did = override_decision_id.strip()
+        reason = rejection(did)
+        if reason is None:
+            return BreakerUnlockCheck(True, matched_decision_id=did)
+        return BreakerUnlockCheck(False, rejection_reason=f"Decision {did!r} {reason}.")
+
+    for did, entries in approvals.items():
+        if (
+            any(entry.details.get("breaker_trip_id") == trip_id for _, entry in entries)
+            and rejection(did) is None
         ):
-            saw_post_trip_agent_decision = True
-
-    for idx, le in unidentified_ledger:
-        if _is_human_ledger_entry(le) and _is_post_trip_ledger_entry(idx, le):
-            return BreakerUnlockCheck(unlocked=True, matched_decision_id=None)
-        if _is_post_trip_ledger_entry(idx, le) and not _is_human_ledger_entry(le):
-            saw_post_trip_agent_decision = True
-
-    if saw_post_trip_agent_decision:
-        return BreakerUnlockCheck(
-            unlocked=False,
-            rejection_reason=(
-                "Only agent-authored decisions exist after the CircuitBreaker trip; "
-                "a human decision (author='human', actor='user') is required to unlock."
-            ),
-        )
-    if saw_stale_human_decision:
-        return BreakerUnlockCheck(
-            unlocked=False,
-            rejection_reason=(
-                "Existing human decisions predate the CircuitBreaker trip "
-                "(timestamp <= tripped_at); a new post-trip human decision is required."
-            ),
-        )
+            return BreakerUnlockCheck(True, matched_decision_id=did)
     return BreakerUnlockCheck(
-        unlocked=False,
-        rejection_reason="No post-trip human decision found after CircuitBreaker trip.",
+        False,
+        rejection_reason="Approve this specific trip with `harness breaker approve`.",
     )
 
 
@@ -635,6 +545,7 @@ class CircuitBreaker:
         self._tripped: bool = False
         self._tripped_reason: CircuitBreakerReason = "ok"
         self._tripped_at: datetime | None = None
+        self._trip_id: str | None = None
         self._last_escalation: EscalationPacket | None = None
 
     @property
@@ -658,6 +569,10 @@ class CircuitBreaker:
         return self._tripped_at
 
     @property
+    def trip_id(self) -> str | None:
+        return self._trip_id or _legacy_trip_id(self.project_id, self.milestone, self._tripped_at)
+
+    @property
     def last_escalation(self) -> EscalationPacket | None:
         """Return the ``EscalationPacket`` for the active trip, or ``None``."""
         return self._last_escalation
@@ -678,6 +593,7 @@ class CircuitBreaker:
         self._tripped = False
         self._tripped_reason = "ok"
         self._tripped_at = None
+        self._trip_id = None
         self._last_escalation = None
 
     def to_state(self) -> CircuitBreakerState:
@@ -692,6 +608,7 @@ class CircuitBreaker:
             tripped=self._tripped,
             tripped_reason=self._tripped_reason,
             tripped_at=self._tripped_at,
+            trip_id=self._trip_id,
             last_escalation=(
                 self._last_escalation.model_copy(deep=True)
                 if self._last_escalation is not None
@@ -722,6 +639,7 @@ class CircuitBreaker:
         breaker._tripped = bool(state.tripped)
         breaker._tripped_reason = state.tripped_reason
         breaker._tripped_at = state.tripped_at
+        breaker._trip_id = state.trip_id
         breaker._last_escalation = (
             state.last_escalation.model_copy(deep=True)
             if state.last_escalation is not None
@@ -832,7 +750,7 @@ class CircuitBreaker:
                 f"Monotonic degradation detected on milestone '{self.milestone}': "
                 f"{self.monotonic_worsen_limit} consecutive edits worsened defect severity "
                 f"(latest score={latest.defect_severity_score}, defects={defects_text}). "
-                f"Rolling back to best snapshot {best_label}."
+                f"Best recorded attempt: {best_label}."
             )
             options = [
                 EscalationOption(
@@ -973,6 +891,7 @@ class CircuitBreaker:
             self._tripped = False
             self._tripped_reason = "ok"
             self._tripped_at = None
+            self._trip_id = None
             self._last_escalation = None
             return CircuitBreakerDecision(
                 tripped=False,
@@ -997,6 +916,7 @@ class CircuitBreaker:
             self._tripped = True
             self._tripped_reason = "oscillation_detected"
             self._tripped_at = utc_now()
+            self._trip_id = uuid4().hex
             self._last_escalation = escalation
             return CircuitBreakerDecision(
                 tripped=True,
@@ -1015,6 +935,7 @@ class CircuitBreaker:
             self._tripped = True
             self._tripped_reason = "monotonic_degradation"
             self._tripped_at = utc_now()
+            self._trip_id = uuid4().hex
             self._last_escalation = escalation
             return CircuitBreakerDecision(
                 tripped=True,
@@ -1033,6 +954,7 @@ class CircuitBreaker:
             self._tripped = True
             self._tripped_reason = "max_attempts_exceeded"
             self._tripped_at = utc_now()
+            self._trip_id = uuid4().hex
             self._last_escalation = escalation
             return CircuitBreakerDecision(
                 tripped=True,
@@ -1057,7 +979,50 @@ class CircuitBreaker:
         )
 
 
+@dataclass
+class ProjectBreakers:
+    """The persistent milestone breakers and shared failure cap for one project."""
+
+    milestones: dict[str, CircuitBreaker]
+    failure_cap: ProjectFailureCap
+
+    @classmethod
+    def load(cls, project_dir: Path) -> ProjectBreakers:
+        path = project_dir / CIRCUIT_BREAKER_FILENAME
+        project_id = project_dir.name
+        if path.is_symlink():
+            raise ValueError(f"CircuitBreaker state is a symbolic link: {path.name}")
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return cls({}, ProjectFailureCap(project_id=project_id))
+        if not isinstance(raw, dict) or not isinstance(raw.get("milestones"), dict):
+            raise ValueError("Invalid CircuitBreaker state")
+
+        milestones = {}
+        for key, data in raw["milestones"].items():
+            breaker = CircuitBreaker.from_dict(data)
+            if breaker.project_id != project_id or breaker.milestone != key:
+                raise ValueError(f"CircuitBreaker scope mismatch for {key!r}")
+            milestones[key] = breaker
+        raw_cap = raw.get("project_failure_cap", {"project_id": project_id})
+        cap = ProjectFailureCap.from_dict(raw_cap)
+        if cap.project_id != project_id:
+            raise ValueError("CircuitBreaker project failure cap belongs to another project")
+        return cls(milestones, cap)
+
+    def save(self, project_dir: Path) -> None:
+        payload = {
+            "schema_version": "1.0",
+            "milestones": {key: breaker.to_dict() for key, breaker in self.milestones.items()},
+            "project_failure_cap": self.failure_cap.to_dict(),
+        }
+        path = project_dir / CIRCUIT_BREAKER_FILENAME
+        atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
+
+
 __all__ = [
+    "CIRCUIT_BREAKER_FILENAME",
     "HUMAN_DECISION_ACTORS",
     "PROJECT_CUMULATIVE_MILESTONE",
     "AttemptSnapshot",
@@ -1067,6 +1032,7 @@ __all__ = [
     "CircuitBreakerReason",
     "CircuitBreakerState",
     "CircuitBreakerTripReason",
+    "ProjectBreakers",
     "ProjectFailureCap",
     "ProjectFailureCapState",
     "compute_defect_severity",

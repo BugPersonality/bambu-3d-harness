@@ -699,15 +699,7 @@ class HarnessFastMCP(FastMCP):
     def get_staged_ams_dry(self, project_id: str | None = None) -> StagedAmsDryTicket | None:
         """Return the thread-safe staged AMS drying ticket scoped to ``project_id``."""
         with self._staged_ams_dry_lock:
-            if project_id is not None:
-                ticket = self._staged_ams_dry_by_project.get(project_id)
-                if ticket is not None:
-                    return ticket
-                return self._staged_ams_dry_by_project.get(None)
-            ticket = self._staged_ams_dry_by_project.get(None)
-            if ticket is not None:
-                return ticket
-            return self._staged_ams_dry_by_project.get(self._last_staged_ams_dry_key)
+            return self._staged_ams_dry_by_project.get(project_id)
 
     def set_staged_ams_dry(self, ticket: StagedAmsDryTicket) -> None:
         """Store a staged AMS drying ticket under its project scope (thread-safe)."""
@@ -733,7 +725,9 @@ class HarnessFastMCP(FastMCP):
 
     def update_staged_ams_dry_status(
         self,
-        new_status: Literal["started", "blocked"],
+        new_status: Literal[
+            "started", "blocked", "dispatching", "submitted", "simulated", "unknown"
+        ],
         *,
         human_pla_removed_confirmed: bool,
         project_id: str | None = None,

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import zipfile
 from pathlib import Path
+
+import pytest
 
 from harness.config import IterationFiles
 from harness.contracts import FilamentUsage, GeometryQAReport, MaterialId, SlicerQAReport
 from harness.guards._artifact_proofs import (
+    is_single_plate_archive,
     resolve_contained,
     resolve_iter_artifact,
     resolve_model_file,
@@ -28,6 +32,28 @@ def _setup_iter(tmp_path: Path) -> tuple[Path, Path]:
     )
     iter_dir = next_iteration(proj_dir, summary="v001", repo_root=tmp_path)
     return proj_dir, iter_dir
+
+
+@pytest.mark.parametrize(
+    ("programs", "expected"),
+    [
+        ({"plate_1.gcode": "program"}, True),
+        ({"plate_1.gcode": ""}, False),
+        ({"plate_2.gcode": "only second"}, False),
+        ({"plate_1.gcode": "first", "plate_2.gcode": "second"}, False),
+        ({"plate_1.gcode": "first", "PLATE_1.GCODE": "duplicate"}, False),
+    ],
+)
+def test_archive_must_address_exactly_one_program(
+    tmp_path: Path, programs: dict[str, str], expected: bool
+) -> None:
+    plate = tmp_path / IterationFiles.PLATE_GCODE_3MF
+    with zipfile.ZipFile(plate, "w") as archive:
+        for name, program in programs.items():
+            archive.writestr(f"Metadata/{name}", program)
+    assert is_single_plate_archive(plate) is expected
+    plate.write_bytes(b"truncated")
+    assert not is_single_plate_archive(plate)
 
 
 def test_resolve_contained_and_iter_artifact_block_escapes_symlinks_and_nuls(
@@ -280,6 +306,21 @@ def test_verify_slicer_qa_artifact_all_unavailable_and_binding_branches(tmp_path
         require_expected_qa_sha256=True,
     )
     assert any("Sliced plate file missing on disk" in r for r in p_esc.reasons)
+
+    # Supplying the expected hash must not skip the reported path or on-disk binding.
+    p_esc_hash = verify_slicer_qa_artifact(
+        proj_dir, iter_dir, "v001", actual_model_sha=model_sha, actual_plate_sha=plate_sha
+    )
+    assert any("Sliced plate file missing on disk" in r for r in p_esc_hash.reasons)
+    plate_path.unlink()
+    plate_path.symlink_to(model_path)
+    linked = escaping_slice.model_copy(update={"plate_path": plate_path.name})
+    slice_path.write_text(linked.model_dump_json())
+    assert verify_slicer_qa_artifact(
+        proj_dir, iter_dir, "v001", actual_model_sha=model_sha, actual_plate_sha=plate_sha
+    ).reasons
+    plate_path.unlink()
+    plate_path.write_bytes(b"PK\x03\x04plate")
 
     floating_slice = SlicerQAReport(
         ok=False,

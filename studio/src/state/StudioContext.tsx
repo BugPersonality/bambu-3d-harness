@@ -32,6 +32,7 @@ import {
   useStudioBridge,
   type StatusBannerState,
 } from "./useStudioBridge";
+import { selectView } from "./selection";
 import { resolveActiveViewAsset, useModelAssets } from "./useModelAssets";
 import {
   useViewportState,
@@ -61,7 +62,7 @@ export interface StudioContextValue {
   autoPollingActive: boolean;
   statusBanner: StatusBannerState | null;
   localPins: FeedbackPin[];
-  nextPinNumber: number;
+  viewReady: boolean;
   refreshState: (projectId?: string | null, iteration?: string | null) => Promise<void>;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
   clearToast: () => void;
@@ -102,7 +103,7 @@ export interface StudioContextValue {
     comment: string,
     severity: "note" | "change" | "blocker",
     sendToChat: boolean
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   overrideDecision: (card: DecisionCard, reason: string) => Promise<void>;
   selectConcept: (conceptId: string) => Promise<void>;
   openInBambuStudio: () => Promise<void>;
@@ -138,15 +139,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     queryConfig,
     renderPackMode,
     capabilities,
-    payload,
+    payload: rawPayload,
     loadingState,
     autoPollingActive,
     statusBanner,
-    localPins,
     showToast,
     clearToast,
-    appendLocalPin,
-    refreshState,
+    refreshCurrent: refreshState,
+    refreshState: navigate,
     resolveAssetUrl,
     unlockStandalone,
     lockStandalone,
@@ -156,6 +156,65 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     useViewportState(queryConfig);
   setDarkRef.current = setDarkViewport;
   syncMaterialRef.current = syncMaterialPreset;
+
+  const state = queryConfig.glbUrl ? null : rawPayload;
+  const viewAssets = useMemo(() => renderPackMode ? [] : state?.artifacts.view_assets ?? [],
+    [renderPackMode, state?.artifacts.view_assets]);
+  const activeContextKey = JSON.stringify([state?.active_project_id, state?.active_iteration]);
+  useEffect(() => {
+    dispatch({ type: "SET_VIEW_ASSET", assetId: null });
+  }, [activeContextKey, dispatch]);
+
+  const activeViewAsset = resolveActiveViewAsset(viewAssets, viewport.activeViewAssetId);
+  useEffect(() => {
+    if (viewport.activeViewAssetId && viewport.activeViewAssetId !== activeViewAsset?.id) {
+      dispatch({ type: "SET_VIEW_ASSET", assetId: null });
+    }
+  }, [viewport.activeViewAssetId, activeViewAsset?.id, dispatch]);
+  const selected = useMemo(() => selectView(state, activeViewAsset), [state, activeViewAsset]);
+  const handleModelSourceChange = useCallback(() => {
+    dispatch({ type: "CLEAR_FACE_SELECTION" });
+    dispatch({ type: "DISCARD_DRAFT_PIN" });
+    dispatch({ type: "CLEAR_CALIPER" });
+  }, [dispatch]);
+
+  const handlePrimaryModelLoaded = useCallback((loaded: LoadedModelData) => {
+    if (renderPackMode && (queryConfig.view === "section_x" || queryConfig.view === "section_y")) {
+      const axis = queryConfig.view === "section_x" ? "x" : "y";
+      const offsetMm = axis === "x" ? loaded.centerCadMm[0] : loaded.centerCadMm[1];
+      dispatch({ type: "SET_SECTION", section: { axis, offsetMm, invert: false } });
+    }
+  }, [renderPackMode, queryConfig.view, dispatch]);
+
+  const assets = useModelAssets({
+    bridge,
+    queryConfig,
+    payload: selected?.payload ?? null,
+    viewMode: viewport.viewMode,
+    renderPackMode,
+    selectedViewAsset: activeViewAsset,
+    onModelSourceChange: handleModelSourceChange,
+    onPrimaryModelLoaded: handlePrimaryModelLoaded,
+  });
+
+  const { model } = assets;
+  const issue = assets.modelError || model?.bboxWarning || assets.gcodeError;
+  const payload = useMemo(() => {
+    const current = selected?.payload;
+    if (!current || !issue) return current ?? null;
+    return {
+      ...current, staged_print: null, review: null, qa_slice: null, feedback_pins: [],
+      artifacts: {
+        ...current.artifacts, slice_verified: false, preflight_ready: false,
+        material_cost_rub: null, readiness_note: issue,
+      },
+    };
+  }, [selected, issue]);
+  const revision = payload?.artifacts.view_revision;
+  useEffect(() => {
+    if (revision) clearToast();
+  }, [revision, clearToast]);
+  const localPins = payload?.feedback_pins ?? [];
 
   const monitorSessionKey = useMemo(
     () => (renderPackMode ? null : computeMonitorSessionKey(payload)),
@@ -167,40 +226,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     dispatch({ type: "SYNC_PRINT_MONITOR_SESSION", sessionKey: monitorSessionKey });
   }, [renderPackMode, monitorSessionKey, dispatch]);
 
-  const handleModelSourceChange = useCallback(() => {
-    dispatch({ type: "CLEAR_FACE_SELECTION" });
-  }, [dispatch]);
-
-  const handlePrimaryModelLoaded = useCallback(
-    (loaded: LoadedModelData) => {
-      if (
-        renderPackMode &&
-        (queryConfig.view === "section_x" || queryConfig.view === "section_y")
-      ) {
-        const axis = queryConfig.view === "section_x" ? "x" : "y";
-        const offsetMm = axis === "x" ? loaded.centerCadMm[0] : loaded.centerCadMm[1];
-        dispatch({ type: "SET_SECTION", section: { axis, offsetMm, invert: false } });
-      }
-    },
-    [renderPackMode, queryConfig.view, dispatch]
-  );
-
-  const viewAssets = useMemo<StudioViewAsset[]>(
-    () => payload?.artifacts?.view_assets ?? [],
-    [payload?.artifacts?.view_assets]
-  );
-
-  // Reset selected plate/assembly view when switching project or iteration
-  const activeContextKey = `${payload?.active_project_id ?? ""}:${payload?.active_iteration ?? ""}`;
-  useEffect(() => {
-    dispatch({ type: "SET_VIEW_ASSET", assetId: null });
-  }, [activeContextKey, dispatch]);
-
-  const activeViewAsset = useMemo(
-    () => resolveActiveViewAsset(viewAssets, viewport.activeViewAssetId),
-    [viewAssets, viewport.activeViewAssetId]
-  );
-
   const filamentPresets = useMemo(
     () => buildFilamentPresets(payload?.calibration),
     [payload?.calibration]
@@ -211,23 +236,10 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     [viewport.filamentPreset, payload?.calibration]
   );
 
-  const assets = useModelAssets({
-    bridge,
-    queryConfig,
-    payload,
-    viewMode: viewport.viewMode,
-    renderPackMode,
-    selectedViewAsset: viewAssets.length > 1 ? activeViewAsset : null,
-    onModelSourceChange: handleModelSourceChange,
-    onPrimaryModelLoaded: handlePrimaryModelLoaded,
-  });
-
-  const { model } = assets;
-
-  const nextPinNumber = useMemo(
-    () => localPins.reduce((acc, p) => Math.max(acc, p.pin_number), 0) + 1,
-    [localPins]
-  );
+  const selection = !loadingState && model && !issue && !assets.gcodeLoading ? selected?.selection : null;
+  const viewReady = !!selection;
+  const currentDraft = useRef(viewport.draftPin);
+  currentDraft.current = viewport.draftPin;
 
   const buildVol = resolveBuildVolumeMm(payload?.calibration);
   const plateBounds = useMemo(
@@ -302,9 +314,14 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       sendToChat: boolean
     ) => {
       const draft = viewport.draftPin;
-      if (!draft) return;
-      const newPin: FeedbackPin = {
-        pin_number: nextPinNumber,
+      if (!draft || !selection) {
+        showToast("error", "Refresh and select a verified preview before saving a pin.");
+        return false;
+      }
+      const { project_id: projectId, iteration, view_id, view_revision } = selection;
+      const newPin: Omit<FeedbackPin, "pin_number"> = {
+        view_id,
+        view_revision,
         cad_mm: draft.cad_mm,
         normal_cad: draft.normal_cad,
         brep_face_index: draft.brep_face_index,
@@ -314,9 +331,6 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         camera_target_cad_mm: draft.camera_target_cad_mm,
       };
 
-      const projectId = payload?.active_project_id ?? queryConfig.project ?? "active";
-      const iteration = payload?.active_iteration ?? queryConfig.iteration ?? "v001";
-
       const result = await bridge.saveFeedbackPin({
         project_id: projectId,
         iteration,
@@ -325,16 +339,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
         summary: comment,
       });
 
-      if (result.ok) {
-        appendLocalPin(newPin);
-        dispatch({ type: "DISCARD_DRAFT_PIN" });
+      if (result.pinNumber !== null) {
+        if (currentDraft.current === draft) dispatch({ type: "DISCARD_DRAFT_PIN" });
+        await refreshState();
         showToast("ok", result.message);
 
         const coordsStr = newPin.cad_mm.map((v) => v.toFixed(1)).join(", ");
         const faceStr =
           newPin.brep_face_index != null ? ` (B-Rep Face #${newPin.brep_face_index})` : "";
         const contextNote =
-          `3D Studio Feedback Pin #${newPin.pin_number} on ${projectId}/${iteration} ` +
+          `3D Studio Feedback Pin #${result.pinNumber} on ${projectId}/${iteration}/${view_id} ` +
           `[${newPin.severity.toUpperCase()}] at CAD [${coordsStr}] mm${faceStr}: ${newPin.comment}`;
 
         if (capabilities.canUpdateModelContext) {
@@ -344,19 +358,16 @@ export function StudioProvider({ children }: { children: ReactNode }) {
           const msgRes = await bridge.sendMessage(contextNote);
           showToast(msgRes.ok ? "ok" : "error", msgRes.message);
         }
-      } else {
-        showToast("error", result.message);
+        return true;
       }
+      showToast("error", result.message);
+      return false;
     },
     [
       viewport.draftPin,
-      nextPinNumber,
-      payload?.active_project_id,
-      payload?.active_iteration,
-      queryConfig.project,
-      queryConfig.iteration,
+      selection,
       bridge,
-      appendLocalPin,
+      refreshState,
       dispatch,
       capabilities.canMessage,
       capabilities.canUpdateModelContext,
@@ -383,60 +394,45 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.selectConcept(projectId, conceptId);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
+        await refreshState();
       }
     },
     [bridge, payload?.active_project_id, payload?.active_iteration, showToast, refreshState]
   );
 
   const openInBambuStudio = useCallback(async () => {
-    const projectId = payload?.active_project_id;
-    const iteration = payload?.active_iteration;
-    if (!projectId || !iteration) {
-      showToast("error", "No active project iteration to open.");
+    if (!selection || !payload?.artifacts.model_3mf_url || !payload.bambu_studio_available) {
+      showToast("error", "Select a plate with a matching 3MF and refresh Studio.");
       return;
     }
-    const res = await bridge.openInBambuStudio(projectId, iteration);
+    const res = await bridge.openInBambuStudio(selection);
     showToast(res.ok ? "ok" : "error", res.message);
-  }, [bridge, payload?.active_project_id, payload?.active_iteration, showToast]);
+  }, [bridge, selection, payload, showToast]);
 
-  const startPrint = useCallback(
-    async (checklist: PrintChecklistAck) => {
-      const projectId = payload?.active_project_id;
-      const ticketId = payload?.staged_print?.ticket_id;
-      if (!projectId || !ticketId) {
-        showToast("error", "No staged print ticket available.");
-        return;
-      }
-      const res = await bridge.startPrint(projectId, ticketId, checklist);
-      showToast(res.ok ? "ok" : "error", res.message);
-      if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
-      }
-    },
-    [
-      bridge,
-      payload?.active_project_id,
-      payload?.active_iteration,
-      payload?.staged_print?.ticket_id,
-      showToast,
-      refreshState,
-    ]
-  );
+  const startPrint = useCallback(async (checklist: PrintChecklistAck) => {
+    const ticket = payload?.staged_print;
+    if (!selection || ticket?.status !== "staged") {
+      showToast("error", "Refresh and stage this version before confirming.");
+      return;
+    }
+    const res = await bridge.startPrint(selection, ticket.ticket_id, ticket.plate_sha256, checklist);
+    showToast(res.ok ? "info" : "error", res.message);
+    await refreshState();
+  }, [bridge, selection, payload, showToast, refreshState]);
 
-  const startAmsDrying = useCallback(
-    async (params: StartAmsDryingInput) => {
-      const res = await bridge.startAmsDrying({
-        ...params,
-        project_id: payload?.active_project_id,
-      });
-      showToast(res.ok ? "ok" : "error", res.message);
-      if (res.ok && payload?.active_project_id) {
-        await refreshState(payload.active_project_id, payload.active_iteration);
-      }
-    },
-    [bridge, payload?.active_project_id, payload?.active_iteration, showToast, refreshState]
-  );
+  const startAmsDrying = useCallback(async (params: StartAmsDryingInput) => {
+    const ticket = payload?.staged_ams_dry;
+    if (loadingState || ticket?.status !== "staged" ||
+        ticket.project_id !== payload?.active_project_id) {
+      showToast("error", "Stage drying for this project first.");
+      return;
+    }
+    const res = await bridge.startAmsDrying({
+      ...params, ticket_id: ticket.ticket_id, project_id: ticket.project_id,
+    });
+    showToast(res.ok ? "info" : "error", res.message);
+    await refreshState();
+  }, [bridge, payload, loadingState, showToast, refreshState]);
 
   const captureBedSnapshot = useCallback(async () => {
     const activePrintId =
@@ -447,7 +443,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
     );
     showToast(res.ok ? "ok" : "error", res.message);
     if (res.ok && payload?.active_project_id) {
-      await refreshState(payload.active_project_id, payload.active_iteration);
+      await refreshState();
     }
   }, [
     bridge,
@@ -464,7 +460,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.pausePrint(payload?.active_project_id, reason);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok && payload?.active_project_id) {
-        await refreshState(payload.active_project_id, payload.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -474,7 +470,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const resumePrint = useCallback(
     async (humanIssueResolvedConfirmed: boolean): Promise<boolean> => {
       const projectId = payload?.active_project_id;
-      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      const printId = payload?.print_monitor?.print_id;
       if (!projectId || !printId) {
         showToast("error", "No active print job available to resume.");
         return false;
@@ -482,7 +478,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.resumePrint(projectId, printId, humanIssueResolvedConfirmed);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -491,7 +487,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       payload?.active_project_id,
       payload?.active_iteration,
       payload?.print_monitor?.print_id,
-      payload?.staged_print?.ticket_id,
+
       showToast,
       refreshState,
     ]
@@ -500,7 +496,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const stopPrint = useCallback(
     async (confirmCancel: boolean, reason = "Cancelled by user in 3D Studio"): Promise<boolean> => {
       const projectId = payload?.active_project_id;
-      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      const printId = payload?.print_monitor?.print_id;
       if (!projectId || !printId) {
         showToast("error", "No active print job available to stop.");
         return false;
@@ -508,7 +504,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.stopPrint(projectId, printId, confirmCancel, reason);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -517,7 +513,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       payload?.active_project_id,
       payload?.active_iteration,
       payload?.print_monitor?.print_id,
-      payload?.staged_print?.ticket_id,
+
       showToast,
       refreshState,
     ]
@@ -526,7 +522,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const skipObjects = useCallback(
     async (objectIds: number[], humanSkipConfirmed: boolean): Promise<boolean> => {
       const projectId = payload?.active_project_id;
-      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      const printId = payload?.print_monitor?.print_id;
       if (!projectId || !printId) {
         showToast("error", "No active print job available for Skip Objects.");
         return false;
@@ -534,7 +530,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.skipObjects(projectId, printId, objectIds, humanSkipConfirmed);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -543,7 +539,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       payload?.active_project_id,
       payload?.active_iteration,
       payload?.print_monitor?.print_id,
-      payload?.staged_print?.ticket_id,
+
       showToast,
       refreshState,
     ]
@@ -554,7 +550,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.setChamberLight(on, payload?.active_project_id);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok && payload?.active_project_id) {
-        await refreshState(payload.active_project_id, payload.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -564,7 +560,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
   const acknowledgeWatchdogAlert = useCallback(
     async (eventId: string, dismiss = true): Promise<boolean> => {
       const projectId = payload?.active_project_id;
-      const printId = payload?.print_monitor?.print_id ?? payload?.staged_print?.ticket_id;
+      const printId = payload?.print_monitor?.print_id;
       if (!projectId || !printId) {
         showToast("error", "No active print monitor available to dismiss alerts.");
         return false;
@@ -572,7 +568,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       const res = await bridge.acknowledgeWatchdogAlert(projectId, printId, eventId, dismiss);
       showToast(res.ok ? "ok" : "error", res.message);
       if (res.ok) {
-        await refreshState(projectId, payload?.active_iteration);
+        await refreshState();
       }
       return res.ok;
     },
@@ -581,7 +577,7 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       payload?.active_project_id,
       payload?.active_iteration,
       payload?.print_monitor?.print_id,
-      payload?.staged_print?.ticket_id,
+
       showToast,
       refreshState,
     ]
@@ -597,8 +593,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       autoPollingActive,
       statusBanner,
       localPins,
-      nextPinNumber,
-      refreshState,
+      viewReady,
+      refreshState: navigate,
       resolveAssetUrl,
       clearToast,
       unlockStandalone,
@@ -642,8 +638,8 @@ export function StudioProvider({ children }: { children: ReactNode }) {
       autoPollingActive,
       statusBanner,
       localPins,
-      nextPinNumber,
-      refreshState,
+      viewReady,
+      navigate,
       resolveAssetUrl,
       clearToast,
       unlockStandalone,

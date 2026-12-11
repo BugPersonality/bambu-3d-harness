@@ -589,6 +589,68 @@ test("evaluateAirQualityCardState surfaces 2h PLA ventilation, 20m post-print ti
   assert.match(petgCooldown.bedCooldownText, /54 °C → < 35 °C/);
 });
 
+test("Unbound or stale jobs leave emergency pause available without resume or stop", () => {
+  for (const monitor of [null, makeMonitor({ active: false, can_stop: true, can_resume: true })]) {
+    const controls = evaluatePrintControlGuards({
+      monitor, telemetry: makeTelemetry({ state: "RUNNING" }), humanIssueResolvedConfirmed: true,
+    });
+    assert.equal(controls.canPause, true);
+    assert.equal(controls.canStop, false);
+    assert.equal(evaluatePrintControlGuards({
+      monitor, telemetry: makeTelemetry({ state: "PAUSE" }), humanIssueResolvedConfirmed: true,
+    }).canResumeSubmit, false);
+  }
+  assert.equal(evaluatePrintControlGuards({
+    monitor: makeMonitor({ can_stop: true }),
+    telemetry: makeTelemetry({ state: "RUNNING", active_job_name: null }),
+    humanIssueResolvedConfirmed: true,
+  }).canStop, false);
+});
+
+test("Safe removal needs a confirmed finish and a measured cool bed", () => {
+  const air = makeAirTimers({ material_profile: "petg_cf", bed_temp_c: 25, bed_safe_to_remove: true });
+  for (const telemetry of [
+    null,
+    makeTelemetry({ state: "RUNNING", bed_temp_c: 70 }),
+    makeTelemetry({ state: "RUNNING", bed_temp_c: 25 }),
+    makeTelemetry({ state: "FINISH", bed_temp_c: 35 }),
+    makeTelemetry({ state: "FINISH", bed_temp_c: 0 }),
+    makeTelemetry({ state: "FINISH", bed_temp_c: 25, online: false }),
+  ]) {
+    const card = evaluateAirQualityCardState(air, telemetry);
+    assert.equal(card.bedSafeToRemove, false);
+    assert.doesNotMatch(card.bedCooldownText, /safe to flex/);
+  }
+  const finish = makeTelemetry({ state: "FINISH", bed_temp_c: 25 });
+  assert.equal(evaluateAirQualityCardState(air, finish).bedSafeToRemove, true);
+  assert.equal(evaluateAirQualityCardState(null, finish, ["petg_cf"]).bedSafeToRemove, false);
+});
+
+test("LAN control responses only acknowledge submission for the selected ticket", async () => {
+  const result = {
+    ok: true, allowed: true, submission_status: "submitted", ticket_id: "p001",
+    paused: false, stopped: false, resumed: false, skipped: false,
+  };
+  const bridge = new StudioMcpBridge({
+    querySearch: "",
+    serverToolCaller: async () => ({
+      isError: false, content: [{ type: "text", text: "Cancelled" }], structuredContent: result,
+    }),
+  });
+  for (const response of [
+    await bridge.pausePrint("proj-1"),
+    await bridge.stopPrint("proj-1", "p001", true),
+    await bridge.resumePrint("proj-1", "p001", true),
+    await bridge.skipObjects("proj-1", "p001", [10], true),
+  ]) {
+    assert.equal(response.ok, true);
+    assert.match(response.message, /waiting for printer confirmation/i);
+  }
+  assert.equal((await bridge.stopPrint("proj-1", "p002", true)).ok, false);
+  result.stopped = true;
+  assert.equal((await bridge.stopPrint("proj-1", "p001", true)).ok, false);
+});
+
 test("StudioMcpBridge sends exact P5 MCP payloads and fails closed on missing confirmations or disconnect", async () => {
   // 1. Disconnected bridge fails closed for all P5 actions
   const disconnected = new StudioMcpBridge({ querySearch: "" });
@@ -611,11 +673,14 @@ test("StudioMcpBridge sends exact P5 MCP payloads and fails closed on missing co
         structuredContent: {
           ok: true,
           allowed: true,
+          ticket_id: "p001",
+          submission_status: "simulated",
           paused: true,
           resumed: true,
           stopped: true,
           skipped: true,
           acknowledged: true,
+          chamber_light_on: true,
         },
       };
     },

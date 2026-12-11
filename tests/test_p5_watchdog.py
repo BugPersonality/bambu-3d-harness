@@ -25,6 +25,7 @@ from harness.config import IterationFiles, PrintFiles, ProjectFiles
 from harness.contracts import (
     MaterialId,
     PlateObjectInfo,
+    PrinterConnectionMode,
     PrinterRunState,
     PrintTelemetryLog,
     PrintWatchdogConfig,
@@ -33,6 +34,7 @@ from harness.contracts import (
     WatchdogHealth,
 )
 from harness.memory.retro_harvest import harvest_retro
+from harness.printer.base import submitted_job_name
 from harness.printer.edge_cv import (
     EdgeCvRawResult,
     EwmaDefectSmoother,
@@ -52,7 +54,7 @@ from harness.printer.telemetry import (
     get_stage_label,
     parse_p2s_telemetry_payload,
 )
-from harness.printer.watchdog import PrintWatchdog
+from harness.printer.watchdog import PrintWatchdog, load_persisted_print_monitor_status
 from harness.project import create_project, next_iteration, read_ledger
 from harness.validators.slicer_qa import extract_plate_objects_from_3mf, parse_sliced_3mf
 from tests.factories import setup_isolated_workspace, write_real_png
@@ -138,7 +140,7 @@ def _make_project_and_ticket(
         tier1_qa_ok=True,
         tier2_slice_ok=True,
         air_quality_advisory="15 m² study air advisory",
-        status="started",
+        status="simulated",
     )
     print_dir = proj_dir / ProjectFiles.PRINTS_DIR / "p001"
     print_dir.mkdir(parents=True, exist_ok=True)
@@ -148,8 +150,14 @@ def _make_project_and_ticket(
     return repo, proj_dir, ticket
 
 
-def _make_running_mock(*, petg_cf: bool = False) -> MockP2SAdapter:
+def _make_running_mock(
+    ticket: StagedPrintTicket | None = None, *, petg_cf: bool = False
+) -> MockP2SAdapter:
     adapter = MockP2SAdapter(state=PrinterRunState.RUNNING)
+    if ticket is not None:
+        adapter._telemetry = adapter.get_telemetry().model_copy(
+            update={"active_job_name": submitted_job_name(ticket)}
+        )
     adapter.set_stage(0)
     adapter.set_temperatures(
         nozzle_temp_c=260.0 if petg_cf else 220.0,
@@ -304,16 +312,17 @@ def test_lan_and_mock_adapter_listeners_and_p5_commands() -> None:
     lan.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "s_obj": [10]}})
     assert seen == [PrinterRunState.RUNNING]
 
-    # resume blocked while RUNNING; skip_objects merges cumulative [10, 20] & updates optimistically
+    # A successful send must not invent a device acknowledgement.
     assert lan.resume_print() is False
     assert lan.skip_objects([20]) is True
     assert published[-1]["print"]["command"] == "skip_objects"
     assert published[-1]["print"]["obj_list"] == [10, 20]
-    assert lan.get_telemetry().skipped_object_ids == [10, 20]
-    # Back-to-back skip before MQTT echo still preserves [10, 20] + adds 30
+    assert lan.get_telemetry().skipped_object_ids == [10]
+    assert lan.skip_objects([30]) is False
+    lan.ingest_mqtt_message({"print": {"s_obj": [10, 20]}})
     assert lan.skip_objects([30]) is True
     assert published[-1]["print"]["obj_list"] == [10, 20, 30]
-    assert lan.get_telemetry().skipped_object_ids == [10, 20, 30]
+    assert lan.get_telemetry().skipped_object_ids == [10, 20]
 
     # pause -> resume allowed; stop allowed
     lan.ingest_mqtt_message({"print": {"gcode_state": "PAUSE"}})
@@ -324,7 +333,7 @@ def test_lan_and_mock_adapter_listeners_and_p5_commands() -> None:
 
     lan.remove_telemetry_listener(_on_snap)
     lan.ingest_mqtt_message({"print": {"gcode_state": "IDLE"}})
-    assert len(seen) == 2
+    assert len(seen) == 3
 
     # Mock adapter helpers & cumulative skip_objects
     mock = _make_running_mock()
@@ -528,7 +537,7 @@ def test_edge_cv_noop_ssrf_http_onnx_and_ewma(
 # ---------------------------------------------------------------------------
 def test_watchdog_stage_gating_milestones_chamber_led_and_air_timers(tmp_path: Path) -> None:
     _repo, proj_dir, ticket = _make_project_and_ticket(tmp_path, material_ids=["pla_basic"])
-    adapter = _make_running_mock()
+    adapter = _make_running_mock(ticket)
     adapter.set_chamber_light(False)  # Verify watchdog briefly enables LED ON for captures!
     clock = _FakeClock()
 
@@ -618,9 +627,78 @@ def test_watchdog_stage_gating_milestones_chamber_led_and_air_timers(tmp_path: P
     assert len(parsed_log.snapshot_rel_paths) == 6
 
 
+def test_submitted_watchdog_waits_for_matching_running_before_timing(tmp_path: Path) -> None:
+    _, project, original = _make_project_and_ticket(tmp_path)
+    ticket = original.model_copy(update={"status": "submitted"})
+    path = project / "prints" / ticket.ticket_id
+    (path / "staged.json").write_text(ticket.model_dump_json(), encoding="utf-8")
+    adapter = _make_running_mock(ticket)
+    clock = _FakeClock()
+    running = adapter.get_telemetry().model_copy(
+        update={"mode": PrinterConnectionMode.PHASE1_LAN_DEV, "layer_num": 0}
+    )
+    wd = PrintWatchdog(adapter, project, ticket, clock=clock.mono, now_fn=clock.now)
+    wd.start(initial_telemetry=running.model_copy(update={"state": PrinterRunState.PREPARE}))
+    try:
+        clock.advance(180)
+        waiting = wd.get_status()
+        assert waiting.started_at is None and not waiting.active
+        assert waiting.air_timers.elapsed_print_s == 0
+        assert wd.finalize().started_at is None and not (path / "telemetry.json").exists()
+        assert wd.handle_telemetry(running).started_at == clock.now()
+        for job in ("p001", None):
+            unrelated = running.model_copy(
+                update={
+                    "active_job_name": job,
+                    "state": PrinterRunState.FINISH,
+                    "bed_temp_c": 25,
+                }
+            )
+            status = wd.handle_telemetry(unrelated)
+            assert (
+                not status.active
+                and not status.can_stop
+                and not status.air_timers.bed_safe_to_remove
+            )
+            assert wd.health is not WatchdogHealth.COMPLETED
+    finally:
+        wd.stop()
+
+
+def test_persisted_history_never_mixes_job_or_grants_controls(tmp_path: Path) -> None:
+    _, project, ticket = _make_project_and_ticket(tmp_path, material_ids=["petg_cf"])
+    path = project / "prints" / ticket.ticket_id / "telemetry.json"
+    history = PrintTelemetryLog(
+        project_id=project.name,
+        print_id=ticket.ticket_id,
+        iteration=ticket.iteration,
+        final_health=WatchdogHealth.COMPLETED,
+        final_printer_state=PrinterRunState.FINISH,
+        finished_at=_FakeClock().now(),
+        skipped_object_ids=[3],
+    )
+    path.write_text(history.model_dump_json(), encoding="utf-8")
+    running = (
+        _make_running_mock(ticket)
+        .get_telemetry()
+        .model_copy(
+            update={"active_job_name": "other", "skipped_object_ids": [1], "bed_temp_c": 20}
+        )
+    )
+    for telemetry in (running, None):
+        state = load_persisted_print_monitor_status(project, live_telemetry=telemetry)
+        assert state and state.skipped_object_ids == [3]
+        assert not state.can_stop and not state.can_resume and not state.can_skip_objects
+        assert not state.air_timers.bed_safe_to_remove
+    for change in ({"project_id": "other"}, {"iteration": "v002"}, {"print_id": "p002"}):
+        path.write_text(history.model_copy(update=change).model_dump_json(), encoding="utf-8")
+        state = load_persisted_print_monitor_status(project, live_telemetry=running)
+        assert state and state.skipped_object_ids == [] and state.telemetry_log_rel_path is None
+
+
 def test_watchdog_petg_cf_air_and_bed_cooldown_gate(tmp_path: Path) -> None:
     _repo, proj_dir, ticket = _make_project_and_ticket(tmp_path, material_ids=["petg_cf"])
-    adapter = _make_running_mock(petg_cf=True)
+    adapter = _make_running_mock(ticket, petg_cf=True)
     clock = _FakeClock()
 
     wd = PrintWatchdog(adapter, proj_dir, ticket, clock=clock.mono, now_fn=clock.now)
@@ -629,6 +707,7 @@ def test_watchdog_petg_cf_air_and_bed_cooldown_gate(tmp_path: Path) -> None:
     # PETG-CF requires immediate window ventilation + HEPA H13 + carbon
     st_run = wd.get_status()
     assert st_run.air_timers.material_profile == "petg_cf"
+    assert not st_run.air_timers.bed_safe_to_remove
     assert st_run.air_timers.window_ventilation_required is True
 
     # Finish with hot bed (68 C >= 35 C) -> bed_safe_to_remove=False!
@@ -637,6 +716,14 @@ def test_watchdog_petg_cf_air_and_bed_cooldown_gate(tmp_path: Path) -> None:
     st_hot = wd.get_status(live_telemetry=adapter.get_telemetry())
     assert st_hot.air_timers.petg_cf_cooldown_active is True
     assert st_hot.air_timers.bed_safe_to_remove is False
+    for change in (
+        {"online": False},
+        {"bed_temp_c": 0},
+        {"bed_temp_c": 35},
+        {"state": PrinterRunState.RUNNING, "bed_temp_c": 25},
+    ):
+        unknown = adapter.get_telemetry().model_copy(update=change)
+        assert not wd.get_status(live_telemetry=unknown).air_timers.bed_safe_to_remove
 
     # Cool bed to 32 C (< 35 C) & pass 20 min -> cooldown & post-print timers clear!
     clock.advance(1205.0)
@@ -653,7 +740,7 @@ def test_watchdog_petg_cf_air_and_bed_cooldown_gate(tmp_path: Path) -> None:
 def test_watchdog_thermal_nozzle_30s_and_bed_45s_auto_pause(tmp_path: Path) -> None:
     # A. Nozzle > 15 C deviation sustained > 30 s (active auto-pause explicitly opted in)
     _repo1, proj1, ticket1 = _make_project_and_ticket(tmp_path / "noz")
-    adapter1 = _make_running_mock()
+    adapter1 = _make_running_mock(ticket1)
     clock1 = _FakeClock()
     wd1 = PrintWatchdog(
         adapter1, proj1, ticket1, clock=clock1.mono, now_fn=clock1.now, advisory_only=False
@@ -679,7 +766,7 @@ def test_watchdog_thermal_nozzle_30s_and_bed_45s_auto_pause(tmp_path: Path) -> N
 
     # B. Bed > 10 C deviation sustained > 45 s
     _repo2, proj2, ticket2 = _make_project_and_ticket(tmp_path / "bed")
-    adapter2 = _make_running_mock()
+    adapter2 = _make_running_mock(ticket2)
     clock2 = _FakeClock()
     wd2 = PrintWatchdog(
         adapter2, proj2, ticket2, clock=clock2.mono, now_fn=clock2.now, advisory_only=False
@@ -708,7 +795,7 @@ def test_watchdog_immediate_hms_clumping_vs_user_cancel_and_yellow_advisories(
 ) -> None:
     # 1. Clumping HMS 0C00_0300_0002_001C -> immediate auto-pause (when advisory_only=False)
     _r1, proj1, t1 = _make_project_and_ticket(tmp_path / "clump")
-    a1 = _make_running_mock()
+    a1 = _make_running_mock(t1)
     wd1 = PrintWatchdog(a1, proj1, t1, advisory_only=False)
     wd1.start(initial_telemetry=a1.get_telemetry())
     a1.add_hms_alert(decode_hms_code(raw_code="0C00_0300_0002_001C"))
@@ -720,7 +807,7 @@ def test_watchdog_immediate_hms_clumping_vs_user_cancel_and_yellow_advisories(
 
     # 2. Build plate marker & camera degraded -> YELLOW advisory, NO auto-pause!
     _r2, proj2, t2 = _make_project_and_ticket(tmp_path / "advisory")
-    a2 = _make_running_mock()
+    a2 = _make_running_mock(t2)
     wd2 = PrintWatchdog(a2, proj2, t2)
     wd2.start(initial_telemetry=a2.get_telemetry())
     a2.add_hms_alert(decode_hms_code(raw_code="0C00_0300_0002_000C"))
@@ -743,7 +830,7 @@ def test_watchdog_verifying_never_pauses_on_one_frame_and_pauses_on_confirming_f
 ) -> None:
     # A. Spaghetti HMS: 1 frame -> VERIFYING (NO pause), 2nd frame after 25 s -> AUTO-PAUSE!
     _r1, proj1, t1 = _make_project_and_ticket(tmp_path / "spag2")
-    a1 = _make_running_mock()
+    a1 = _make_running_mock(t1)
     clock1 = _FakeClock()
     wd1 = PrintWatchdog(
         a1,
@@ -784,7 +871,7 @@ def test_watchdog_verifying_never_pauses_on_one_frame_and_pauses_on_confirming_f
 
     # B. False alarm clears before confirming frame -> returns to GREEN without pausing!
     _r2, proj2, t2 = _make_project_and_ticket(tmp_path / "false_alarm")
-    a2 = _make_running_mock()
+    a2 = _make_running_mock(t2)
     clock2 = _FakeClock()
     wd2 = PrintWatchdog(
         a2,
@@ -808,7 +895,7 @@ def test_watchdog_verifying_never_pauses_on_one_frame_and_pauses_on_confirming_f
 
     # C. Pure Edge CV on PLA Basic strictly respects EWMA + 3-frame streak (NO raw spike bypass!)
     _r3, proj3, t3 = _make_project_and_ticket(tmp_path / "cv3", material_ids=["pla_basic"])
-    a3 = _make_running_mock()
+    a3 = _make_running_mock(t3)
     clock3 = _FakeClock()
     det = _ScriptedDetector([0.96], available=True)
     wd3 = PrintWatchdog(
@@ -869,7 +956,7 @@ def test_p6_retro_harvest_ingests_watchdog_telemetry_and_snapshots(tmp_path: Pat
     repo, proj_dir, ticket = _make_project_and_ticket(tmp_path)
     ws_before = (repo / "workshop" / "printer-profile.md").read_text(encoding="utf-8")
 
-    adapter = _make_running_mock()
+    adapter = _make_running_mock(ticket)
     clock = _FakeClock()
     wd = PrintWatchdog(adapter, proj_dir, ticket, clock=clock.mono, now_fn=clock.now)
     wd.start(initial_telemetry=adapter.get_telemetry())
@@ -1027,6 +1114,8 @@ def test_mqtt_callback_thread_never_deadlocks_on_pause_or_led_and_watchdog_relea
 
     # Part B: Full PrintWatchdog on BambuP2SLanAdapter + non-blocking get_status during slow I/O
     _repo, proj_dir, ticket = _make_project_and_ticket(tmp_path / "wd_deadlock")
+    ticket = ticket.model_copy(update={"status": "started"})
+    lan.ingest_mqtt_message({"print": {"subtask_name": submitted_job_name(ticket)}})
     snap_started = threading.Event()
     allow_snap_finish = threading.Event()
 
@@ -1050,6 +1139,7 @@ def test_mqtt_callback_thread_never_deadlocks_on_pause_or_led_and_watchdog_relea
             {
                 "print": {
                     "gcode_state": "RUNNING",
+                    "subtask_name": submitted_job_name(ticket),
                     "stg_cur": 0,
                     "layer_num": 5,
                     "lights_report": [{"node": "chamber_light", "mode": "off"}],
@@ -1082,12 +1172,13 @@ def test_mqtt_callback_thread_never_deadlocks_on_pause_or_led_and_watchdog_relea
     hms_thread.join(timeout=3.0)
     assert not hms_thread.is_alive()
 
-    assert wd.health is WatchdogHealth.PAUSED_BY_WATCHDOG
-    assert wd.build_telemetry_log().auto_pause_count == 1
+    assert wd.health is WatchdogHealth.YELLOW
+    assert wd.build_telemetry_log().auto_pause_count == 0
     assert any(
         cmd.get("print", {}).get("command") == "pause" for cmd in sim_client.published_commands
     )
-    assert any(e.event_type == "watchdog_auto_paused" for e in read_ledger(proj_dir))
+    assert not any(e.event_type == "watchdog_auto_paused" for e in read_ledger(proj_dir))
+    assert any(e.title == "Pause requested" for e in wd.get_status().events)
     wd.stop()
     lan.disconnect()
 
@@ -1099,7 +1190,7 @@ def test_watchdog_petg_cf_ewma_blocks_noisy_spikes_and_requires_sustained_streak
     _repo, proj_dir, ticket = _make_project_and_ticket(
         tmp_path / "petg_ewma", material_ids=["petg_cf"]
     )
-    adapter = _make_running_mock(petg_cf=True)
+    adapter = _make_running_mock(ticket, petg_cf=True)
     clock = _FakeClock()
 
     # 2 noisy raw spikes at 0.86 (above verify_threshold=0.85 raw, but ewma=0.258 -> 0.439 < 0.65!)
@@ -1258,7 +1349,7 @@ def test_watchdog_defaults_to_advisory_only_never_auto_pauses_and_logs_alerts(
     assert PrintWatchdogConfig().advisory_only is True
 
     _repo, proj_dir, ticket = _make_project_and_ticket(tmp_path / "adv")
-    adapter = _make_running_mock()
+    adapter = _make_running_mock(ticket)
     clock = _FakeClock()
 
     wd = PrintWatchdog(adapter, proj_dir, ticket, clock=clock.mono, now_fn=clock.now)

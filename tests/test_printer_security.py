@@ -27,6 +27,7 @@ from harness.contracts import (
     PrinterTelemetrySnapshot,
     ReviewVerdict,
     SlicerQAReport,
+    StagedPrintTicket,
 )
 from harness.guards.print_guard import (
     PrintGuardError,
@@ -392,10 +393,14 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
             require_tier3_pass=False,
         )
 
+    with pytest.raises(PrintGuardError, match="Requested material"):
+        stage_print_job(
+            proj_dir, "v001", {"material": "pla_basic"}, require_tier3_pass=False
+        )
     ticket = stage_print_job(
         proj_dir,
         "v001",
-        {"material": "pla_basic", "expected_plate_type": "smooth_pei"},
+        {"material": "petg_cf", "expected_plate_type": "smooth_pei"},
         require_tier3_pass=False,
     )
     assert "petg_cf" in ticket.material_ids
@@ -492,7 +497,8 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     # 5. Multi-AMS scoping in validate_ams_drying
     multi_trays = [
         AmsTrayInfo(ams_id=0, slot=1, present=True, material_type="PLA"),
-        AmsTrayInfo(ams_id=1, slot=1, present=True, material_type="PETG-CF"),
+        AmsTrayInfo(ams_id=1, slot=5, tray_id=0, present=True, material_type="PETG-CF"),
+        *(AmsTrayInfo(ams_id=1, slot=5+i, tray_id=i, present=False) for i in range(1, 4)),
     ]
     # Drying AMS 1 (PETG-CF only) at 65 C while AMS 0 holds PLA -> ALLOWED
     res_ams1 = validate_ams_drying(
@@ -545,6 +551,151 @@ def test_print_guard_calibration_multi_ams_null_nozzle_and_petg_cf_enforcement(
     assert len(sha256_file(art["plate_path"])) == 64
 
 
+def _lan_print_fixture(
+    tmp_path: Path,
+) -> tuple[BambuP2SLanAdapter, Path, StagedPrintTicket, dict[str, Any]]:
+    adapter = BambuP2SLanAdapter(InMemoryCredentialStore())
+    idle = {
+        "print": {
+            "gcode_state": "IDLE",
+            "nozzle_diameter": 0.4,
+            "ams": {"ams": [{"id": "0", "tray": [{"id": "0", "tray_type": "PLA"}]}]},
+        }
+    }
+    adapter.ingest_mqtt_message(idle)
+    plate = tmp_path / "plate.gcode.3mf"
+    plate.write_bytes(b"synthetic plate")
+    ticket = StagedPrintTicket(
+        project_id="2026-12-11-race",
+        ticket_id="p001",
+        iteration="v001",
+        plate_rel_path=plate.name,
+        plate_sha256=sha256_file(plate),
+        model_sha256=sha256_file(plate),
+        tier1_qa_ok=True,
+        tier2_slice_ok=True,
+        tier3_review_verdict=ReviewVerdict.PASS,
+        required_ams_slots=[1],
+        air_quality_advisory="PLA",
+    )
+    return adapter, plate, ticket, idle
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"gcode_state": "RUNNING"},
+        {"nozzle_diameter": 0.6},
+        {"ams": {"ams": [{"id": "0", "tray": [{"id": "0", "tray_type": "PETG"}]}]}},
+    ],
+)
+def test_lan_rechecks_after_upload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, Any]
+) -> None:
+    adapter, plate, ticket, _ = _lan_print_fixture(tmp_path)
+    uploads: list[str] = []
+
+    def upload(_data: bytes, name: str) -> str:
+        uploads.append(name)
+        adapter.ingest_mqtt_message({"print": change})
+        return f"ftp:///cache/{name}"
+
+    monkeypatch.setattr(adapter, "_upload_plate_bytes", upload)
+    monkeypatch.setattr(adapter, "_publish", lambda _: pytest.fail("stale publication"))
+    gate = adapter.start_print(ticket, plate, full_checklist_ack())
+    assert len(uploads) == 1
+    assert not gate.allowed and gate.reasons
+
+
+@pytest.mark.parametrize("operation", ["print", "dry"])
+@pytest.mark.parametrize("timeout", [False, True])
+def test_lan_pending_start_needs_correlated_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, timeout: bool
+) -> None:
+    adapter, plate, ticket, idle = _lan_print_fixture(tmp_path)
+    second = ticket.model_copy(update={"ticket_id": "p002"})
+    sent: list[dict[str, Any]] = []
+
+    def publish(payload: dict[str, Any]) -> None:
+        sent.append(payload["print"])
+        adapter.ingest_mqtt_message(idle)  # Previous report arrives during publication.
+        if timeout and len(sent) == 1:
+            raise TimeoutError("Lost acknowledgement")
+
+    monkeypatch.setattr(adapter, "_publish", publish)
+    monkeypatch.setattr(adapter, "_upload_plate_bytes", lambda _d, name: f"ftp:///cache/{name}")
+
+    def first_start() -> None:
+        if operation == "print":
+            assert adapter.start_print(ticket, plate, full_checklist_ack()).allowed
+        else:
+            assert adapter.start_ams_drying(45, 4, ams_id=0).allowed
+
+    if timeout:
+        with pytest.raises(TimeoutError):
+            first_start()
+    else:
+        first_start()
+    assert not adapter.start_print(second, plate, full_checklist_ack()).allowed
+    assert not adapter.start_ams_drying(45, 4).allowed
+    assert len(sent) == 1
+
+    if operation == "print":
+        name = sent[0]["subtask_name"]
+        adapter.ingest_mqtt_message({"print": {"subtask_name": name}})
+        adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING"}})
+        adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "subtask_name": "other"}})
+        adapter.ingest_mqtt_message(idle)
+        assert not adapter.start_print(second, plate, full_checklist_ack()).allowed
+        adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "subtask_name": name}})
+    else:
+        def dry_report(unit: str, remaining: int | str) -> None:
+            adapter.ingest_mqtt_message(
+                {"print": {"ams": {"ams": [{"id": unit, "dry_time": remaining}]}}}
+            )
+
+        dry_report("1", 240)
+        dry_report("0", 0)
+        assert not adapter.start_ams_drying(45, 4).allowed
+        dry_report("0", "240")
+        dry_report("1", 0)
+        dry_report("0", "invalid")
+        adapter.ingest_mqtt_message(idle)
+        assert not adapter.start_ams_drying(45, 4).allowed
+        dry_report("0", "0")
+
+    adapter.ingest_mqtt_message(idle)
+    assert adapter.start_print(second, plate, full_checklist_ack()).allowed
+    assert len(sent) == 2
+
+
+def test_lan_skip_waits_for_report_without_simulating_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = BambuP2SLanAdapter(InMemoryCredentialStore())
+    adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "s_obj": [10]}})
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(adapter, "_publish", sent.append)
+    assert adapter.skip_objects([20])
+    assert adapter.get_telemetry().skipped_object_ids == [10]
+    assert not adapter.skip_objects([30])
+    adapter.ingest_mqtt_message({"print": {"s_obj": [10, 20]}})
+    assert adapter.skip_objects([30])
+    assert len(sent) == 2 and sent[-1]["print"]["obj_list"] == [10, 20, 30]
+    assert adapter.get_telemetry().skipped_object_ids == [10, 20]
+
+
+def test_ams_out_of_range_or_fractional_settings_never_reach_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = BambuP2SLanAdapter(InMemoryCredentialStore())
+    monkeypatch.setattr(adapter, "get_telemetry", lambda: pytest.fail("unexpected telemetry"))
+    for temp_c, hours in ((66, 4), (85, 8), (45.5, 6), (45, 0.5), (45, 4.5), (45, 25)):
+        assert not adapter.start_ams_drying(temp_c, hours).allowed
+        with pytest.raises(ValueError):
+            adapter.build_ams_drying_command(temp_c=temp_c, duration_h=hours)
+
+
 def test_local_auth_verifier_context_formatting_exit_codes_and_swift_compile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -558,6 +709,9 @@ def test_local_auth_verifier_context_formatting_exit_codes_and_swift_compile(
         action="app_start_print",
         project_id="2026-12-10-demo\nINJECTED",
         ticket_id="p001",
+        iteration="v011",
+        view_id="default",
+        view_revision="fedcba987654" * 4,
         material="PLA Basic",
         estimated_time_s=1380,
         total_weight_g=16.4,
@@ -568,6 +722,7 @@ def test_local_auth_verifier_context_formatting_exit_codes_and_swift_compile(
     assert "\n" not in formatted and "\r" not in formatted
     assert "Start Physical Print" in formatted
     assert "p001" in formatted
+    assert "v011" in formatted and "default" in formatted and "fedcba987654" in formatted
     assert "PLA Basic" in formatted
     assert "23m" in formatted
     assert "16.4g" in formatted

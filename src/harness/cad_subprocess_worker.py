@@ -30,7 +30,7 @@ from harness.mesh.threemf import (
     ThreeMFPartSpec,
 )
 
-_PLATE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_PLATE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 _BLOCKED_NET_EVENTS: Final[frozenset[str]] = frozenset(
     {
@@ -334,8 +334,10 @@ def _is_mesh_candidate(val: Any) -> bool:
     return False
 
 
-def _invoke_builder_fn(fn: Callable[..., Any], *, material: str) -> Any:
-    """Invoke a CAD builder function, passing ``material`` only if accepted by its signature.
+def _invoke_builder_fn(
+    fn: Callable[..., Any], *, material: str, parameters: dict[str, Any] | None = None
+) -> Any:
+    """Pass material to compatible builders and parameters to builders that opt in.
 
     Uses :func:`inspect.signature` instead of swallowing ``TypeError`` so genuine
     ``TypeError`` bugs inside user CAD scripts propagate with full tracebacks.
@@ -345,18 +347,22 @@ def _invoke_builder_fn(fn: Callable[..., Any], *, material: str) -> Any:
     except (TypeError, ValueError):
         return fn()
 
-    params = sig.parameters
-    accepts_material = (
-        "material" in params
-        and params["material"].kind
-        in (
+    keyword_names = {
+        param.name
+        for param in sig.parameters.values()
+        if param.kind in (
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             inspect.Parameter.KEYWORD_ONLY,
         )
-    ) or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-    if accepts_material:
-        return fn(material=material)
-    return fn()
+    }
+    kwargs: dict[str, Any] = {}
+    if "material" in keyword_names or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+    ):
+        kwargs["material"] = material
+    if "parameters" in keyword_names:
+        kwargs["parameters"] = parameters if parameters is not None else {}
+    return fn(**kwargs)
 
 
 def _artifact_fingerprints(iter_dir: Path) -> dict[str, tuple[int, int, int]]:
@@ -454,6 +460,7 @@ def _export_plate_spec(
     eff_materials = (
         list(plate.part_materials) if plate.part_materials is not None else default_part_materials
     )
+    materials = {"material": eff_material, "part_materials": eff_materials or [eff_material]}
     eff_colors = (
         list(plate.part_colors_hex)
         if plate.part_colors_hex is not None
@@ -485,6 +492,7 @@ def _export_plate_spec(
             print_sequence=plate.print_sequence,
         )
         return {
+            "materials": materials,
             "bbox_mm": list(brep_res.bbox_mm),
             "solid_count": brep_res.solid_count,
             "triangle_count": brep_res.triangle_count,
@@ -516,6 +524,7 @@ def _export_plate_spec(
         non_design_step_bytes=non_design_step_bytes,
     )
     return {
+        "materials": materials,
         "bbox_mm": list(mesh_res.bbox_mm),
         "solid_count": mesh_res.solid_count,
         "triangle_count": mesh_res.triangle_count,
@@ -543,6 +552,14 @@ def _export_bundle(
     """Export primary plate, optional ``assembly.*``, and ``plates/<name>/*`` cleanly."""
     from harness.config import IterationFiles
     from harness.io_atomic import atomic_write_bytes, sha256_file
+
+    if not _PLATE_NAME_RE.fullmatch(bundle.primary_plate.name):
+        raise ValueError(f"Invalid PlateSpec.name {bundle.primary_plate.name!r}")
+    names: set[str] = set()
+    for plate in bundle.plates:
+        if not _PLATE_NAME_RE.fullmatch(plate.name) or plate.name.casefold() in names:
+            raise ValueError(f"Invalid or duplicate PlateSpec.name {plate.name!r}")
+        names.add(plate.name.casefold())
 
     summary = _export_plate_spec(
         bundle.primary_plate,
@@ -594,27 +611,26 @@ def _export_bundle(
                     atomic_write_bytes(iter_dir / dst_name, src_p.read_bytes())
             has_assembly = True
 
+    view_materials = {"default": summary.pop("materials")}
     exported_plates: list[str] = []
     if bundle.plates:
         plates_root = iter_dir / "plates"
         plates_root.mkdir(parents=True, exist_ok=True)
         for plate in bundle.plates:
-            if not _PLATE_NAME_RE.fullmatch(plate.name):
-                raise ValueError(
-                    f"Invalid PlateSpec.name {plate.name!r}; must match [A-Za-z0-9][A-Za-z0-9_-]*"
-                )
             plate_dir = plates_root / plate.name
             plate_dir.mkdir(parents=True, exist_ok=True)
-            _export_plate_spec(
+            plate_summary = _export_plate_spec(
                 plate,
                 plate_dir,
                 default_material=default_material,
                 bundle_ams_overrides=bundle.ams_overrides,
             )
+            view_materials[f"plate:{plate.name}"] = plate_summary["materials"]
             exported_plates.append(plate.name)
 
     summary["has_assembly"] = has_assembly
     summary["plates"] = exported_plates
+    summary["view_materials"] = view_materials
     return summary
 
 
@@ -631,6 +647,7 @@ def run_worker() -> int:
     cad_tmpdir = Path(os.environ.get("HARNESS_CAD_TMPDIR") or tempfile.gettempdir()).resolve()
     tempfile.tempdir = str(cad_tmpdir)
     material = os.environ.get("HARNESS_MATERIAL", "pla_basic")
+    parameters: dict[str, Any] = json.loads(os.environ.get("HARNESS_CAD_PARAMETERS", "{}"))
     part_materials: list[str] | None = json.loads(
         os.environ.get("HARNESS_PART_MATERIALS", "null")
     )
@@ -710,7 +727,7 @@ def run_worker() -> int:
         for bfn_name in ("build_bundle", "build_plates"):
             bfn = ns.get(bfn_name)
             if callable(bfn):
-                b_out = _invoke_builder_fn(bfn, material=material)
+                b_out = _invoke_builder_fn(bfn, material=material, parameters=parameters)
                 if not isinstance(b_out, IterationExportBundle):
                     raise RuntimeError(
                         f"{bfn_name}() must return IterationExportBundle, "
@@ -744,7 +761,7 @@ def run_worker() -> int:
         for fn_name in ("build_part", "build", "create_part"):
             fn = ns.get(fn_name)
             if callable(fn):
-                candidate = _invoke_builder_fn(fn, material=material)
+                candidate = _invoke_builder_fn(fn, material=material, parameters=parameters)
                 if candidate is None:
                     raise RuntimeError(
                         f"{fn_name}() returned None; expected a build123d shape, "

@@ -48,6 +48,39 @@ from harness.project import (
 )
 
 
+def test_linked_iteration_tree_is_never_created_or_frozen(tmp_path: Path) -> None:
+    project = create_project(slug="linked", goal="Keep files", repo_root=tmp_path)
+    iterations = project / ProjectFiles.ITERATIONS_DIR
+    iterations.rmdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    iterations.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ProjectError, match="Linked iteration"):
+        next_iteration(project)
+    assert not list(outside.iterdir())
+    external = outside / "v001"
+    external.mkdir()
+    mode = external.stat().st_mode
+    with pytest.raises(ProjectError, match="Linked iteration"):
+        lock_iteration(project, "v001")
+    assert external.stat().st_mode == mode
+    assert load_project_state(project).active_version is None
+
+
+def test_snapshot_isolates_bad_ticket_and_incomplete_build(tmp_path: Path) -> None:
+    project = create_project(slug="draft", goal="Unfinished build", repo_root=tmp_path)
+    draft = next_iteration(project)
+    ticket = project / ProjectFiles.PRINTS_DIR / "p001"
+    ticket.mkdir()
+    (ticket / PrintFiles.STAGED_JSON).write_text("{")
+    (draft / ".build-incomplete").touch()
+    (draft / IterationFiles.QA_SLICE).write_text('{"ok":true,"status":"pass"}')
+    (draft / IterationFiles.PLATE_GCODE_3MF).write_bytes(b"old")
+    snapshot = get_project_snapshot(project)
+    assert not snapshot.available_artifacts and not snapshot.staged_prints
+    assert snapshot.latest_slicer_qa is None
+
+
 def _setup_workspace(tmp_path: Path) -> Path:
     """Create a mini workspace with workshop files copied from the real repo."""
     repo_root = tmp_path / "repo"

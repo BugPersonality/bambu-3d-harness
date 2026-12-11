@@ -244,7 +244,7 @@ export function QaReviewTab({
             </span>
           </div>
         )}
-        {qaSlice && qaSlice.status !== "slicer_unavailable" && (
+        {qaSlice && payload?.artifacts.slice_verified && (
           <div className="grid grid-cols-3 gap-1.5 font-mono text-[11px]">
             <div className="rounded-lg bg-slate-950/70 p-2 border border-slate-800">
               <div className="text-[10px] text-slate-500">Time</div>

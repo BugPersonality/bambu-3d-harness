@@ -30,6 +30,9 @@ def _isolate_host_bambu_studio_cli(
 ) -> None:
     """Keep unit/integration tests isolated from host BambuStudio.app unless explicitly live."""
     apply_bambu_cli_isolation(monkeypatch, request, tmp_path)
+    monkeypatch.setenv("HARNESS_PRINTER_MODE", "mock")
+    monkeypatch.delenv("HARNESS_SPOOLMAN_URL", raising=False)
+    monkeypatch.setenv("HARNESS_SPOOL_STORE_PATH", str(tmp_path / "inventory" / "spools.json"))
 
 
 @pytest.fixture

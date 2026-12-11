@@ -10,6 +10,8 @@ Single source of truth for ``review_guard.py`` and ``print_guard.py``:
 from __future__ import annotations
 
 import hmac
+import os
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,16 +45,38 @@ class SlicerArtifactProof:
     warnings: list[str]
 
 
+def is_single_plate_archive(path: Path) -> bool:
+    """The adapter addresses plate 1. Never silently choose it from a multi-plate job."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            programs = [
+                member for member in archive.infolist()
+                if member.filename.lower().endswith(".gcode")
+            ]
+            return (
+                len(programs) == 1
+                and programs[0].filename == "Metadata/plate_1.gcode"
+                and programs[0].file_size > 0
+                and not (programs[0].flag_bits & 1)
+            )
+    except (OSError, ValueError, zipfile.BadZipFile):
+        return False
+
+
 def resolve_contained(base_dir: Path, rel_or_name: str) -> Path | None:
     """Resolve ``rel_or_name`` strictly within ``base_dir`` (rejecting traversal/escapes)."""
     if not rel_or_name or "\x00" in rel_or_name:
         return None
     base_resolved = base_dir.resolve()
     raw = Path(rel_or_name)
-    candidate = raw.resolve() if raw.is_absolute() else (base_resolved / raw).resolve()
-    if not candidate.is_relative_to(base_resolved):
+    candidate = raw if raw.is_absolute() else base_resolved / raw
+    try:
+        normalized = Path(os.path.normpath(candidate))
+        if not normalized.is_relative_to(base_resolved) or candidate.resolve() != normalized:
+            return None
+    except (OSError, RuntimeError):
         return None
-    return candidate
+    return normalized
 
 
 def resolve_iter_artifact(project_dir: Path, iter_dir: Path, rel_or_abs: str) -> Path | None:
@@ -110,7 +134,7 @@ def resolve_model_file(
     ):
         fallback = iter_dir / default_name
         if fallback.is_file():
-            return fallback
+            return resolve_contained(iter_dir, default_name)
     return None
 
 
@@ -134,7 +158,7 @@ def verify_geometry_qa_artifact(
     model_path: Path | None = None
     actual_model_sha: str | None = None
 
-    if not geom_path.is_file():
+    if geom_path.is_symlink() or not geom_path.is_file():
         reasons.append(f"Missing {IterationFiles.QA_GEOMETRY} in {iteration}")
         return GeometryArtifactProof(None, None, None, None, reasons)
 
@@ -187,6 +211,8 @@ def verify_geometry_qa_artifact(
             reasons.append(f"Model file missing in {iteration}")
 
     if model_path is not None and model_path.is_file():
+        if model_path.stat().st_size == 0:
+            reasons.append(f"Empty model file in {iteration}")
         actual_model_sha = sha256_file(model_path)
         if geom_report.model_sha256 is None:
             reasons.append(
@@ -218,7 +244,9 @@ def verify_geometry_qa_artifact(
                     )
                 elif not step_file.is_file():
                     reasons.append(f"STEP file {geom_report.step_path!r} is missing on disk")
-                elif geom_report.step_sha256 is not None:
+                elif geom_report.step_sha256 is None:
+                    reasons.append(f"{IterationFiles.QA_GEOMETRY} is missing step_sha256")
+                else:
                     actual_step_sha = sha256_file(step_file)
                     if not hmac.compare_digest(actual_step_sha, geom_report.step_sha256):
                         reasons.append(
@@ -227,7 +255,7 @@ def verify_geometry_qa_artifact(
                         )
         elif geom_report.step_sha256 is not None:
             default_step = iter_dir / IterationFiles.MODEL_STEP
-            if not default_step.is_file():
+            if default_step.is_symlink() or not default_step.is_file():
                 reasons.append(
                     f"STEP file {IterationFiles.MODEL_STEP!r} is missing on disk"
                 )
@@ -256,19 +284,24 @@ def verify_slicer_qa_artifact(
     actual_model_sha: str | None,
     actual_plate_sha: str | None = None,
     require_plate_binding: bool = True,
+    require_bambu_cli: bool = False,
     allow_slicer_unavailable: bool = False,
     slicer_available: bool = True,
     slicer_unavailable_acknowledged: bool = False,
     expected_qa_sha256: str | None = None,
     require_expected_qa_sha256: bool = False,
     expected_plate_sha256: str | None = None,
+    require_expected_plate_sha256: bool = False,
     check_floating_warning: bool = False,
 ) -> SlicerArtifactProof:
-    """Single-read verify ``qa-slice.json`` and cryptographically bind model & plate hashes."""
+    """Verify hashes. Release paths also require a versioned single-plate CLI run."""
     reasons: list[str] = []
     warnings: list[str] = []
     slice_path = iter_dir / IterationFiles.QA_SLICE
 
+    if slice_path.is_symlink():
+        reasons.append(f"Unsafe symlink for {IterationFiles.QA_SLICE}")
+        return SlicerArtifactProof(None, None, None, None, reasons, warnings)
     if not slice_path.is_file():
         if allow_slicer_unavailable:
             if slicer_available:
@@ -314,49 +347,6 @@ def verify_slicer_qa_artifact(
             None, actual_slice_sha, None, actual_plate_sha, reasons, warnings
         )
 
-    if allow_slicer_unavailable and slice_report.status == "slicer_unavailable":
-        if slicer_available:
-            reasons.append(
-                f"{IterationFiles.QA_SLICE} reports slicer_unavailable while "
-                "Bambu Studio CLI is available"
-            )
-        elif not slicer_unavailable_acknowledged:
-            reasons.append(
-                "PASS with slicer_unavailable requires slicer_unavailable_acknowledged=True"
-            )
-        # Even when slicer_unavailable is acknowledged, cryptographically bind on-disk report
-        if (require_expected_qa_sha256 or expected_qa_sha256 is not None) and (
-            expected_qa_sha256 is None
-            or not hmac.compare_digest(actual_slice_sha, expected_qa_sha256)
-        ):
-            reasons.append(
-                f"SHA-256 mismatch for {IterationFiles.QA_SLICE}: "
-                f"disk={actual_slice_sha} vs review={expected_qa_sha256}"
-            )
-        if slice_report.model_sha256 is None:
-            reasons.append(
-                f"{IterationFiles.QA_SLICE} is missing model_sha256 integrity binding"
-            )
-        elif actual_model_sha is not None and not hmac.compare_digest(
-            actual_model_sha, slice_report.model_sha256
-        ):
-            reasons.append(f"Model SHA-256 mismatch between disk and {IterationFiles.QA_SLICE}")
-        if expected_plate_sha256 is not None:
-            reasons.append(
-                f"review.evidence claims plate_sha256={expected_plate_sha256} "
-                f"but {IterationFiles.QA_SLICE} reports slicer_unavailable"
-            )
-        if not reasons:
-            warnings.append("Tier 2 slicer QA skipped (slicer_unavailable acknowledged)")
-        return SlicerArtifactProof(
-            slice_report, actual_slice_sha, None, actual_plate_sha, reasons, warnings
-        )
-
-    if not slice_report.ok:
-        reasons.append(f"{IterationFiles.QA_SLICE} has ok=False (status={slice_report.status})")
-    if check_floating_warning and slice_report.has_floating_region_warning:
-        reasons.append("Tier 2 slicer QA detected floating region warning")
-
     if (require_expected_qa_sha256 or expected_qa_sha256 is not None) and (
         expected_qa_sha256 is None
         or not hmac.compare_digest(actual_slice_sha, expected_qa_sha256)
@@ -373,39 +363,64 @@ def verify_slicer_qa_artifact(
     ):
         reasons.append(f"Model SHA-256 mismatch between disk and {IterationFiles.QA_SLICE}")
 
-    resolved_plate: Path | None = None
-    verified_plate_sha = actual_plate_sha
+    if allow_slicer_unavailable and slice_report.status == "slicer_unavailable":
+        if slicer_available:
+            reasons.append(
+                f"{IterationFiles.QA_SLICE} reports slicer_unavailable while "
+                "Bambu Studio CLI is available"
+            )
+        elif not slicer_unavailable_acknowledged:
+            reasons.append(
+                "PASS with slicer_unavailable requires slicer_unavailable_acknowledged=True"
+            )
+        if expected_plate_sha256 is not None:
+            reasons.append(
+                f"review.evidence claims plate_sha256={expected_plate_sha256} "
+                f"but {IterationFiles.QA_SLICE} reports slicer_unavailable"
+            )
+        if not reasons:
+            warnings.append("Tier 2 slicer QA skipped (slicer_unavailable acknowledged)")
+        return SlicerArtifactProof(
+            slice_report, actual_slice_sha, None, actual_plate_sha, reasons, warnings
+        )
 
-    if actual_plate_sha is not None:
-        if slice_report.plate_sha256 is None:
-            reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
-        elif not hmac.compare_digest(actual_plate_sha, slice_report.plate_sha256):
-            reasons.append("plate.gcode.3mf SHA-256 mismatch vs qa-slice.json")
-    elif require_plate_binding:
-        if slice_report.plate_sha256 is None:
-            reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
+    if require_bambu_cli:
+        if slice_report.source != "bambu_cli":
+            reasons.append(
+                f"{IterationFiles.QA_SLICE} source={slice_report.source!r}, bambu_cli required"
+            )
+        if (slice_report.slicer_version or "").strip().lower() in {"", "unknown"}:
+            reasons.append(f"{IterationFiles.QA_SLICE} is missing the Bambu Studio version")
+        if not slice_report.plate_path:
+            reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_path")
+    if not slice_report.ok:
+        reasons.append(f"{IterationFiles.QA_SLICE} has ok=False (status={slice_report.status})")
+    if check_floating_warning and slice_report.has_floating_region_warning:
+        reasons.append("Tier 2 slicer QA detected floating region warning")
+
+    plate_rel = slice_report.plate_path or IterationFiles.PLATE_GCODE_3MF
+    resolved_plate = resolve_iter_artifact(project_dir, iter_dir, plate_rel)
+    verified_plate_sha = None
+    if resolved_plate is None or not resolved_plate.is_file():
+        reasons.append(f"Sliced plate file missing on disk: {plate_rel!r}")
+    elif resolved_plate != iter_dir.resolve() / IterationFiles.PLATE_GCODE_3MF:
+        reasons.append(f"Unexpected sliced plate path: {plate_rel!r}")
+    elif resolved_plate.stat().st_size == 0:
+        reasons.append(f"Empty (0-byte) {IterationFiles.PLATE_GCODE_3MF} in {iteration}")
     else:
-        default_plate = iter_dir / IterationFiles.PLATE_GCODE_3MF
-        if (
-            slice_report.plate_path
-            or slice_report.plate_sha256
-            or expected_plate_sha256
-            or default_plate.is_file()
-        ):
-            plate_rel = slice_report.plate_path or IterationFiles.PLATE_GCODE_3MF
-            resolved_plate = resolve_iter_artifact(project_dir, iter_dir, plate_rel)
-            if resolved_plate is None or not resolved_plate.is_file():
-                reasons.append(f"Sliced plate file missing on disk: {plate_rel!r}")
-            else:
-                verified_plate_sha = sha256_file(resolved_plate)
-                if slice_report.plate_sha256 is None:
-                    reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 binding")
-                elif not hmac.compare_digest(verified_plate_sha, slice_report.plate_sha256):
-                    reasons.append("plate.gcode.3mf SHA-256 mismatch vs qa-slice.json")
-                if expected_plate_sha256 and not hmac.compare_digest(
-                    verified_plate_sha, expected_plate_sha256
-                ):
-                    reasons.append("plate.gcode.3mf SHA-256 mismatch vs review.evidence")
+        verified_plate_sha = sha256_file(resolved_plate)
+        if require_bambu_cli and not is_single_plate_archive(resolved_plate):
+            reasons.append("Expected exactly one non-empty Metadata/plate_1.gcode")
+        if actual_plate_sha is not None and actual_plate_sha != verified_plate_sha:
+            reasons.append("plate.gcode.3mf SHA-256 mismatch vs supplied hash")
+        if slice_report.plate_sha256 and verified_plate_sha != slice_report.plate_sha256:
+            reasons.append("plate.gcode.3mf SHA-256 mismatch vs qa-slice.json")
+        if expected_plate_sha256 and verified_plate_sha != expected_plate_sha256:
+            reasons.append("plate.gcode.3mf SHA-256 mismatch vs review.evidence")
+    if slice_report.plate_sha256 is None and (require_plate_binding or resolved_plate):
+        reasons.append(f"{IterationFiles.QA_SLICE} is missing plate_sha256 integrity hash")
+    if require_expected_plate_sha256 and expected_plate_sha256 is None:
+        reasons.append("Missing plate_sha256 in review.evidence")
 
     return SlicerArtifactProof(
         report=slice_report,
@@ -423,7 +438,7 @@ def verify_png_file_proof(path: Path, expected_sha256: str) -> str | None:
     Returns an error reason string on failure, or ``None`` if the file is a valid
     decodable PNG whose exact bytes match ``expected_sha256``.
     """
-    if not path.is_file() or path.suffix.lower() != ".png":
+    if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".png":
         return f"Diagnostic render is not a valid PNG file: {path.name!r}"
     try:
         raw = path.read_bytes()
@@ -445,6 +460,7 @@ def verify_png_file_proof(path: Path, expected_sha256: str) -> str | None:
 __all__ = [
     "GeometryArtifactProof",
     "SlicerArtifactProof",
+    "is_single_plate_archive",
     "resolve_contained",
     "resolve_iter_artifact",
     "resolve_model_file",

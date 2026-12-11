@@ -23,10 +23,26 @@ from harness.cad_subprocess_worker import (
     _MUTATING_FS_EVENTS,
     _WRITE_FLAGS,
     _cad_audit_hook,
+    _invoke_builder_fn,
     _path_is_allowed_write,
     make_cad_audit_hook,
 )
 from harness.config import IterationFiles
+
+
+def test_builder_parameters_are_explicit_opt_in() -> None:
+    def legacy(**kwargs: str) -> dict[str, str]:
+        return kwargs
+
+    def current(*, parameters: dict[str, Any]) -> dict[str, Any]:
+        return parameters
+
+    parameters = {"dimensions": {"gap_mm": 28.0}}
+    assert _invoke_builder_fn(legacy, material="pla_basic", parameters=parameters) == {
+        "material": "pla_basic"
+    }
+    assert _invoke_builder_fn(current, material="pla_basic", parameters=parameters) == parameters
+    assert _invoke_builder_fn(current, material="pla_basic") == {}
 
 
 class TestAstSandboxValidator:

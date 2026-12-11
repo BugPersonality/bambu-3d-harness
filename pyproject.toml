@@ -113,5 +113,6 @@ addopts = "-ra"
 markers = [
     "e2e: full-lifecycle end-to-end tests including live Playwright 3D Studio verification",
     "live_bambu: live integration tests invoking the host macOS BambuStudio.app CLI",
+    "live_blender: opt-in background render with the host Blender executable",
     "slow: slower tests (CAD subprocess builds, render packs, or headless Chromium runs)",
 ]

@@ -12,7 +12,9 @@
  * 4. `?mode=render-pack` full-bleed viewport + `window.__HARNESS_STUDIO__.setView(...)`
  *    renders every diagnostic view cleanly with non-blank pixels.
  */
+import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -20,6 +22,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { zipSync, strToU8 } from "fflate";
 import {
+  attachPageCollectors,
   launchStudioBrowser,
   verifyInteractiveStudio,
   verifyRenderPackMode,
@@ -139,12 +142,20 @@ const gcode3mfBytes = Buffer.from(
   })
 );
 
+const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const plateHash = sha(gcode3mfBytes);
+const previewHash = sha(glbBytes);
+const version = "c".repeat(64);
+
 const studioHtml = fs.readFileSync(DIST_HTML, "utf-8");
 
 // 2. Start local loopback HTTP server mimicking asset_server.py
 let baseUrl = "";
 let primaryGlbFetches = 0;
 let studioStateFetches = 0;
+const plates = [];
+const pins = [];
+const opened = [];
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   res.setHeader("Access-Control-Allow-Origin", "*");
@@ -156,6 +167,33 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  if (url.pathname === "/api/ui-auth/status") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, standalone_auth_available: true, unlocked: true }));
+    return;
+  }
+  if (url.pathname.startsWith("/api/ui-actions/")) {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const args = JSON.parse(body);
+      const { iteration } = args;
+      const { view_id, view_revision } = args.pin ?? args;
+      const reply = { ok: true, iteration, view_id, view_revision };
+      if (url.pathname.endsWith("/app_open_in_bambu_studio")) {
+        opened.push(args);
+        reply.opened = true;
+      } else if (url.pathname.endsWith("/app_save_feedback_pin")) {
+        reply.pin_number = pins.length + 7;
+        pins.push({ ...args.pin, pin_number: reply.pin_number });
+      } else {
+        throw new Error(`Unexpected action ${url.pathname}`);
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, structuredContent: reply }));
+    });
+    return;
+  }
   if (url.pathname === "/api/studio-state") {
     studioStateFetches += 1;
     const payload = {
@@ -190,16 +228,27 @@ const server = http.createServer((req, res) => {
           },
         ],
       },
+      unavailable_projects: [],
       artifacts: {
+        view_assets: [],
+        view_revision: version,
+        preview_sha256: previewHash,
+        slice_verified: true,
+        preflight_ready: true,
+        material_cost_rub: 18.5,
+        readiness_note: "Mock plate ready for review.",
         preview_glb_url: "/projects/2026-12-09-p2s-coupon/iterations/v002/preview.glb",
         prev_preview_glb_url: "/projects/2026-12-09-p2s-coupon/iterations/v001/preview.glb",
         model_stl_url: null,
-        model_3mf_url: null,
+        model_3mf_url: "/projects/2026-12-09-p2s-coupon/iterations/v002/model.3mf",
         plate_gcode_3mf_url: "/projects/2026-12-09-p2s-coupon/iterations/v002/plate.gcode.3mf",
         renders: [],
       },
-      qa_geometry: qaGeometry,
+      qa_geometry: { ...qaGeometry, model_sha256: "b".repeat(64) },
       qa_slice: {
+        source: "bambu_cli", // Simulate the verified server response, never run the slicer.
+        plate_sha256: plateHash,
+        model_sha256: "b".repeat(64),
         ok: true,
         status: "warn",
         estimated_time_s: 720,
@@ -215,6 +264,7 @@ const server = http.createServer((req, res) => {
         warnings: [],
       },
       review: {
+        view_revision: version,
         iteration: "v002",
         verdict: "PASS",
         summary: "Nominal holes, clearance steps, and standing ribs verified cleanly.",
@@ -247,6 +297,8 @@ const server = http.createServer((req, res) => {
       feedback_pins: [
         {
           pin_number: 1,
+          view_id: "default",
+          view_revision: version,
           cad_mm: [49.0, 0.0, 14.0],
           normal_cad: [0, 0, 1],
           brep_face_index: 0,
@@ -256,10 +308,13 @@ const server = http.createServer((req, res) => {
       ],
       staged_print: {
         ticket_id: "p001",
+        evidence_sha256: "d".repeat(64),
         project_id: "2026-12-09-p2s-coupon",
         iteration: "v002",
         plate_rel_path: "iterations/v002/plate.gcode.3mf",
-        plate_sha256: "a".repeat(64),
+        view_id: "default",
+        view_revision: version,
+        plate_sha256: plateHash,
         model_sha256: "b".repeat(64),
         material_ids: ["pla_basic"],
         required_ams_slots: [1, 2],
@@ -306,6 +361,12 @@ const server = http.createServer((req, res) => {
       studio_mode: "phase0_offline",
     };
     res.writeHead(200, { "Content-Type": "application/json" });
+    if (plates.length) {
+      payload.artifacts.view_assets = plates;
+      payload.feedback_pins = pins;
+      payload.staged_print.iteration = "v001";
+      payload.bambu_studio_available = true;
+    }
     res.end(JSON.stringify(payload));
     return;
   }
@@ -368,6 +429,97 @@ try {
     renderPackUrl: `${baseUrl}/studio?mode=render-pack&project=2026-12-09-p2s-coupon&iteration=v002&view=iso`,
     outDir: OUT_DIR,
   });
+
+  // A complete, matching ticket unlocks only after all four human checks.
+  const gate = await browser.newPage();
+  const gateErrors = attachPageCollectors(gate, "matched ticket");
+  await gate.goto(baseUrl + "/studio");
+  await gate.waitForFunction(() => window.__HARNESS_STUDIO_READY__);
+  await gate.getByTestId("tab-preflight").click();
+  const start = gate.getByTestId("confirm-start-print-btn");
+  const checks = gate.locator("section:has([data-testid=confirm-start-print-btn]) input[type=checkbox]");
+  assert.equal(await checks.count(), 4);
+  for (const check of await checks.all()) {
+    assert.equal(await start.isDisabled(), true);
+    await check.check({ timeout: 5000 });
+  }
+  assert.equal(await start.isEnabled(), true);
+  assert.deepEqual(Object.values(gateErrors).flat(), []);
+  await gate.close();
+
+  // Two independent windows share only server-side pin numbers.
+  plates.push(...["A", "B"].map((label, index) => ({
+    id: "plate:" + label, kind: "plate", label: "Plate " + label,
+    glb_url: "/plates/" + label + "/preview.glb", model_3mf_url: "/plates/" + label + "/model.3mf",
+    view_revision: String(index + 1).repeat(64), preview_sha256: previewHash,
+    slice_verified: false, preflight_ready: false, material_cost_rub: null,
+    readiness_note: "Run the slicer for " + label,
+    qa_slice: { ok: true, status: "pass", source: "synthetic", total_weight_g: 52.3 },
+  })));
+  const windows = await Promise.all(plates.map(async (plate) => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const errors = attachPageCollectors(page, plate.id);
+    await page.goto(baseUrl + "/studio");
+    await page.getByTestId("view-asset-" + plate.id).click();
+    await page.waitForFunction(() => window.__HARNESS_STUDIO_READY__);
+    await page.getByTestId("dimension-hud-pill").waitFor();
+    assert.equal(await page.getByRole("button", { name: "G-code" }).isDisabled(), true);
+    assert.equal(await page.locator("header [aria-label=Verified]").count(), 1);
+    await page.getByTestId("tab-preflight").click();
+    assert.doesNotMatch(await page.getByTestId("preflight-panel").innerText(), /p001|52\.3|14\.2|18\.50/);
+    assert.equal(await page.getByTestId("confirm-start-print-btn").isDisabled(), true);
+    await page.locator("canvas").first().click({ modifiers: ["Shift"] });
+    await page.locator("textarea").fill("Pin for " + plate.label, { timeout: 5000 });
+    await page.getByRole("button", { name: "Save Pin" }).click();
+    await page.getByRole("status").waitFor({ timeout: 5000 }).catch(async () => {
+      throw new Error(JSON.stringify({ errors, text: await page.locator("aside").innerText() }));
+    });
+    assert.match(await page.getByRole("status").innerText(), /^Saved pin #/);
+    return { page, errors };
+  }));
+  assert.deepEqual(pins.map((pin) => pin.pin_number), [7, 8]);
+  for (const { page, errors } of windows) {
+    await page.getByTitle("Refresh project state").click();
+    await page.getByTestId("view-asset-plate:B").click();
+    await page.getByText("Pin for Plate B").waitFor();
+    assert.equal(await page.getByText("Pin for Plate A").count(), 0);
+    await page.getByTestId("tab-preflight").click();
+    await page.getByRole("button", { name: "Open in Bambu Studio" }).click();
+    await page.getByText(/^Opened v002/).waitFor();
+    assert.deepEqual(opened.at(-1), {
+      project_id: "2026-12-09-p2s-coupon", iteration: "v002",
+      view_id: "plate:B", view_revision: plates[1].view_revision,
+    });
+    assert.deepEqual(Object.values(errors).flat(), []);
+  }
+  const last = windows[1].page;
+  plates[1].view_revision = "f".repeat(64);
+  await Promise.all([
+    last.waitForResponse("**/plates/B/preview.glb"),
+    last.getByTitle("Refresh project state").click(),
+  ]);
+  await last.getByTestId("dimension-hud-pill").waitFor();
+  await last.getByTestId("tab-pins").click();
+  assert.equal(await last.getByTestId("tab-pins").getAttribute("aria-pressed"), "true");
+  assert.equal(await last.getByTestId("tab-preflight").getAttribute("aria-pressed"), "false");
+  const clipped = await last.evaluate(() =>
+    Array.from(document.querySelectorAll('aside button[data-testid^="tab-"]'))
+      .filter((button) => button.scrollWidth > button.clientWidth)
+      .map((button) => button.textContent)
+  );
+  assert.deepEqual(clipped, [], "Inspector tabs must fit the drawer");
+  assert.equal(await last.getByText("Pin for Plate B").count(), 0);
+  await last.screenshot({ path: path.join(OUT_DIR, "studio_smoke_plate_b.png") });
+  plates[1].preview_sha256 = "0".repeat(64);
+  await last.getByTitle("Refresh project state").click();
+  await last.locator("header").getByText(/^File changed during loading/).waitFor();
+  await last.getByTestId("tab-preflight").click();
+  assert.equal(await last.getByRole("button", { name: /Check preview/ }).isDisabled(), true);
+  for (const { page, errors } of windows) {
+    assert.deepEqual(Object.values(errors).flat(), []);
+    await page.close();
+  }
+  console.log("[smoke] Two-window plate selection, pin isolation and revision reload OK.");
 
   const externalRequests = [...studioSummary.externalRequests, ...rpSummary.externalRequests];
   const consoleErrors = [...studioSummary.consoleErrors, ...rpSummary.consoleErrors];

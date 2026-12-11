@@ -5,18 +5,16 @@ from __future__ import annotations
 import base64
 import binascii
 import os
-import re
 import secrets
 import stat
 import subprocess
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 from mcp import types
-from pydantic import ValidationError
 
 from harness.asset_server import AssetSecurityError, resolve_safe_project_artifact
-from harness.config import VERSION_RE, ProjectFiles, get_projects_dir
+from harness.config import VERSION_RE, IterationFiles, ProjectFiles, get_projects_dir
 from harness.contracts import (
     ConceptSelection,
     FeedbackPin,
@@ -40,14 +38,28 @@ from harness.mcp.runtime import (
     error_result,
     tool_result,
 )
-from harness.project import ProjectError, append_ledger, get_iteration_dir, update_project_state
+from harness.project import (
+    ProjectError,
+    append_ledger,
+    get_iteration_dir,
+    load_project_state,
+    update_project_state,
+)
+from harness.selection import verify_selection
+from harness.selection import view_revision as current_revision
 from harness.studio_state import (
     count_existing_pins,
+    read_feedback_pins,
     resolve_bambu_studio_app_path,
     resolve_strict_project_dir,
 )
 
-_SAFE_CAD_FILENAME_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+def _registered_iteration(project: Path, version: str) -> Path:
+    directory = get_iteration_dir(project, version)
+    if not any(ref.version == version for ref in load_project_state(project).iterations):
+        raise ProjectError("Refresh Studio and choose a registered version.")
+    return directory
 
 
 def normalize_feedback_pin(raw: dict[str, Any], default_pin_number: int) -> FeedbackPin:
@@ -55,13 +67,14 @@ def normalize_feedback_pin(raw: dict[str, Any], default_pin_number: int) -> Feed
     if not isinstance(raw, dict):
         raise ValueError("pin must be an object")
 
-    pin_num_raw = raw.get("pin_number", raw.get("number", default_pin_number))
     comment_raw = raw.get("comment", raw.get("note", ""))
     cam_pos = raw.get("camera_position_cad_mm", raw.get("camera_position_mm"))
     cam_tgt = raw.get("camera_target_cad_mm", raw.get("camera_target_mm"))
 
     normalized: dict[str, Any] = {
-        "pin_number": pin_num_raw,
+        "pin_number": default_pin_number,
+        "view_id": raw.get("view_id"),
+        "view_revision": raw.get("view_revision"),
         "cad_mm": raw.get("cad_mm"),
         "normal_cad": raw.get("normal_cad", (0.0, 0.0, 1.0)),
         "brep_face_index": raw.get("brep_face_index"),
@@ -193,13 +206,16 @@ def handle_app_save_feedback_pin(
             return error_result(str(exc), error_code="invalid_screenshot_png")
 
     interventions_dir = proj_dir / ProjectFiles.INTERVENTIONS_DIR
-    interventions_dir.mkdir(parents=True, exist_ok=True)
-
     with flock_directory(proj_dir):
         next_num = count_existing_pins(proj_dir, clean_iter) + 1
         try:
+            iter_dir = _registered_iteration(proj_dir, clean_iter)
             validated_pin = normalize_feedback_pin(pin, default_pin_number=next_num)
-        except (ValidationError, ValueError) as exc:
+            if validated_pin.view_revision != current_revision(iter_dir, validated_pin.view_id):
+                raise ValueError("This view changed. Refresh and place the pin again.")
+            if interventions_dir.is_symlink():
+                raise ValueError("Invalid feedback directory")
+        except (ValueError, OSError) as exc:
             return error_result(f"Invalid feedback pin: {exc}", error_code="invalid_feedback_pin")
 
         now = utc_now()
@@ -235,9 +251,7 @@ def handle_app_save_feedback_pin(
             iteration=clean_iter,
             status="ok",
             artifact_sha256=screenshot_sha,
-            summary=(
-                f"Saved 3D feedback pin #{validated_pin.pin_number}: {validated_pin.comment}"
-            ),
+            summary=(f"Saved 3D feedback pin #{validated_pin.pin_number}: {validated_pin.comment}"),
             details={
                 "feedback_id": feedback_id,
                 "cad_mm": list(validated_pin.cad_mm),
@@ -245,15 +259,18 @@ def handle_app_save_feedback_pin(
             },
         ),
     )
-    refreshed = server.build_studio_state(project_id=proj_dir.name, iteration=clean_iter)
     return tool_result(
         f"Saved feedback pin #{validated_pin.pin_number} ({feedback_id}) on {clean_iter}.",
         {
             "ok": True,
             "feedback_id": feedback_id,
+            "iteration": clean_iter,
+            "view_id": validated_pin.view_id,
+            "view_revision": validated_pin.view_revision,
+            "pin_number": validated_pin.pin_number,
             "submission": submission.model_dump(mode="json"),
             "pin": validated_pin.model_dump(mode="json"),
-            "feedback_pins": refreshed["feedback_pins"],
+            "feedback_pins": read_feedback_pins(proj_dir, clean_iter),
         },
         enforce_model_cap=False,
     )
@@ -263,86 +280,75 @@ def handle_app_open_in_bambu_studio(
     server: HarnessFastMCP,
     project_id: str,
     iteration: str,
-    filename: str = "model.3mf",
+    view_id: str,
+    view_revision: str,
 ) -> types.CallToolResult:
-    """Safely open an iteration 3MF/STL/STEP in macOS ``BambuStudio.app`` when installed."""
-    clean_iter = iteration.strip()
-    clean_file = filename.strip()
-    if not VERSION_RE.fullmatch(clean_iter):
-        return error_result(f"Invalid iteration tag: {iteration!r}", error_code="invalid_iteration")
-    if (
-        not _SAFE_CAD_FILENAME_RE.fullmatch(clean_file)
-        or ".." in clean_file
-        or Path(clean_file).suffix.lower() not in {".3mf", ".stl", ".step"}
-    ):
-        return error_result(
-            f"Invalid CAD filename {filename!r}; expected safe .3mf, .stl, or .step name.",
-            error_code="invalid_filename",
-        )
-
-    rel_path = f"{ProjectFiles.ITERATIONS_DIR}/{clean_iter}/{clean_file}"
-    projects_root = get_projects_dir(server.repo_root)
+    """Resolve the visible 3MF server-side. Never fall back to a different plate."""
     try:
-        resolved_file, _ = resolve_safe_project_artifact(projects_root, project_id, rel_path)
-        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
-    except AssetSecurityError as exc:
-        return error_result(str(exc), error_code="forbidden_artifact")
-    except FileNotFoundError as exc:
-        return error_result(str(exc), error_code="artifact_not_found")
+        project = resolve_strict_project_dir(server.repo_root, project_id)
+        with flock_directory(project):
+            directory = _registered_iteration(project, iteration)
+            folder = verify_selection(directory, view_id, view_revision)
+            relative = (folder / IterationFiles.MODEL_3MF).relative_to(project).as_posix()
+            path, _ = resolve_safe_project_artifact(project.parent, project.name, relative)
+            return _handoff_3mf(project, path, iteration, view_id, view_revision)
+    except (AssetSecurityError, ValueError, OSError) as exc:
+        return error_result(str(exc), error_code="invalid_selection")
 
-    app_path = resolve_bambu_studio_app_path()
-    if not app_path.exists():
+
+def _handoff_3mf(
+    project: Path, path: Path, iteration: str, view_id: str, view_revision: str
+) -> types.CallToolResult:
+    app = resolve_bambu_studio_app_path()
+    selection = {"iteration": iteration, "view_id": view_id, "view_revision": view_revision}
+    if not app.exists():
         return tool_result(
-            f"Bambu Studio is not installed at {app_path}. "
-            f"Install BambuStudio.app to open {clean_file}.",
+            "Bambu Studio is unavailable.",
             {
+                **selection,
                 "ok": False,
                 "opened": False,
                 "status": "bambu_studio_unavailable",
-                "path": str(resolved_file),
                 "bambu_studio_available": False,
             },
             enforce_model_cap=False,
         )
-
     try:
         proc = subprocess.run(
-            ["open", "-a", str(app_path), str(resolved_file)],
+            ["open", "-a", str(app), str(path)],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        return error_result(
-            f"Failed to launch Bambu Studio: {exc}",
-            error_code="bambu_launch_failed",
-        )
+        return error_result(f"Bambu Studio handoff failed: {exc}", error_code="bambu_launch_failed")
 
     opened = proc.returncode == 0
+    summary = f"{'Sent' if opened else 'Could not send'} {iteration} · {view_id} to Bambu Studio"
     append_ledger(
-        proj_dir,
+        project,
         LedgerEntry(
             event_type="opened_in_bambu_studio",
-            project_id=proj_dir.name,
+            project_id=project.name,
             actor="user",
-            iteration=clean_iter,
+            iteration=iteration,
             status="ok" if opened else "fail",
-            summary=(
-                f"Opened {clean_file} in Bambu Studio"
-                if opened
-                else f"Failed opening {clean_file}"
-            ),
-            details={"filename": clean_file, "returncode": proc.returncode},
+            summary=summary,
+            details={
+                **selection,
+                "filename": str(path.relative_to(project)),
+                "returncode": proc.returncode,
+            },
         ),
     )
     return tool_result(
-        f"{'Opened' if opened else 'Failed to open'} {clean_file} in Bambu Studio.",
+        summary,
         {
+            **selection,
             "ok": opened,
             "opened": opened,
             "status": "opened" if opened else "launch_failed",
-            "path": str(resolved_file),
             "bambu_studio_available": True,
         },
         is_error=not opened,
@@ -441,8 +447,7 @@ def register_studio_app_tools(server: HarnessFastMCP) -> None:
         name="app_save_feedback_pin",
         title="Save 3D Spatial Feedback Pin (App-Only)",
         description=(
-            "Persist a human 3D spatial annotation pin and optional PNG snapshot "
-            "to interventions/."
+            "Persist a human 3D spatial annotation pin and optional PNG snapshot to interventions/."
         ),
         meta=APP_ONLY_META,
     )
@@ -466,20 +471,22 @@ def register_studio_app_tools(server: HarnessFastMCP) -> None:
         name="app_open_in_bambu_studio",
         title="Open Model in Bambu Studio (App-Only)",
         description=(
-            "Safely open an iteration 3MF/STL/STEP in macOS BambuStudio.app when installed."
+            "Open the selected, unchanged plate's 3MF in Bambu Studio for human inspection."
         ),
         meta=APP_ONLY_META,
     )
     def tool_app_open_in_bambu_studio(
         project_id: str,
         iteration: str,
-        filename: str = "model.3mf",
+        view_id: str,
+        view_revision: str,
     ) -> types.CallToolResult:
         return handle_app_open_in_bambu_studio(
             server,
             project_id=project_id,
             iteration=iteration,
-            filename=filename,
+            view_id=view_id,
+            view_revision=view_revision,
         )
 
     @server.tool(

@@ -28,7 +28,6 @@ export function StudioViewport() {
     queryConfig,
     renderPackMode,
     localPins,
-    nextPinNumber,
     outOfBounds,
     cutterWarning,
     resolveAssetUrl,
@@ -544,7 +543,6 @@ export function StudioViewport() {
           <PinMarkers
             pins={localPins}
             draftPin={draftPin}
-            nextPinNumber={nextPinNumber}
             onSelectPin={focusPin}
             htmlPortal={htmlPortalRef}
           />

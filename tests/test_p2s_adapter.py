@@ -42,7 +42,7 @@ from harness.printer import (
     probe_emmc_upload_dir,
     redact_secrets,
 )
-from harness.printer.base import sanitize_remote_plate_name
+from harness.printer.base import sanitize_remote_plate_name, submitted_job_name
 from harness.printer.lan_adapter import build_positional_ams_mapping
 from harness.printer.telemetry import normalize_plate_type
 from harness.project import sha256_file
@@ -83,6 +83,46 @@ def _full_ack() -> PrintChecklistAck:
 # ---------------------------------------------------------------------------
 # 1. MockP2SAdapter full simulation & safety interlock tests
 # ---------------------------------------------------------------------------
+def test_lan_rechecks_job_identity_before_actuation(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter = BambuP2SLanAdapter(InMemoryCredentialStore())
+    published: list[Any] = []
+    monkeypatch.setattr(adapter, "_publish", published.append)
+    adapter.ingest_mqtt_message({"print": {"gcode_state": "RUNNING", "subtask_name": "old"}})
+    for fields in ({"subtask_name": "other"}, {}):
+        tel = adapter.ingest_mqtt_message({"print": {"gcode_state": "PAUSE", **fields}})
+        assert tel.active_job_name == fields.get("subtask_name")
+        assert not adapter.resume_print(expected_job_name="old")
+        assert not adapter.stop_print(expected_job_name="old")
+        assert not adapter.skip_objects([12], expected_job_name="old")
+    assert not published
+    adapter.ingest_mqtt_message({"print": {"bed_temper": 20}})
+    finish = adapter.ingest_mqtt_message({"print": {"gcode_state": "FINISH"}})
+    assert finish.bed_temp_c == 0
+
+
+def test_ams_override_cannot_redirect_multicolor_print(tmp_path: Path) -> None:
+    plate = tmp_path / "plate.gcode.3mf"
+    plate.write_bytes(b"synthetic plate")
+    ticket = _make_ticket(plate).model_copy(
+        update={"required_ams_slots": [1, 3], "filament_slots": [1, 3]}
+    )
+    adapter = MockP2SAdapter()
+    with pytest.raises(ValueError, match="use_ams"):
+        adapter.start_print(ticket, plate, _full_ack(), use_ams=False)
+    unknown = ticket.model_copy(update={"required_ams_slots": [], "filament_slots": []})
+    with pytest.raises(ValueError, match="determine"):
+        adapter.start_print(unknown, plate, _full_ack())
+    for override in ([2, -1, 0], [0], [0, -1, 254], [False, -1, 2]):
+        with pytest.raises(ValueError, match="ams_mapping"):
+            adapter.start_print(ticket, plate, _full_ack(), ams_mapping=override)
+    assert not adapter.command_log
+    assert adapter.start_print(ticket, plate, _full_ack(), ams_mapping=[0, -1, 2]).allowed
+    assert not adapter.skip_objects([12], expected_job_name="p001")
+    assert not adapter.stop_print(expected_job_name="p001")
+    assert adapter.pause_print()
+    assert not adapter.resume_print(expected_job_name="p001")
+
+
 def test_mock_p2s_adapter_default_state_print_pause_and_snapshot(tmp_path: Path) -> None:
     adapter = MockP2SAdapter()
     tel = adapter.get_telemetry()
@@ -125,7 +165,7 @@ def test_mock_p2s_adapter_default_state_print_pause_and_snapshot(tmp_path: Path)
     assert started.allowed is True
     running_tel = adapter.get_telemetry()
     assert running_tel.state is PrinterRunState.RUNNING
-    assert running_tel.active_job_name == "p001"
+    assert running_tel.active_job_name == submitted_job_name(ticket)
     assert len(adapter.list_files()) == 1
 
     # Safe reversible pause

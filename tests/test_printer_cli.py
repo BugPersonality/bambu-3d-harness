@@ -20,12 +20,19 @@ from harness.cli_printer import (
     run_studio_serve,
 )
 from harness.config import IterationFiles, PrintFiles, ProjectFiles
-from harness.contracts import PrinterRunState, StagedPrintTicket
+from harness.contracts import (
+    PrinterConnectionMode,
+    PrinterRunState,
+    PrinterTelemetrySnapshot,
+    ProjectPhase,
+    StagedPrintTicket,
+)
 from harness.guards.print_guard import stage_print_job
 from harness.printer.keychain import InMemoryCredentialStore, PrinterCredentials
 from harness.printer.local_auth import CallbackLocalAuthVerifier, LocalAuthResult
 from harness.printer.mock_adapter import MockP2SAdapter
-from harness.project import read_ledger, sha256_file
+from harness.printer.watchdog import PrintWatchdog
+from harness.project import load_project_state, read_ledger, set_project_phase, sha256_file
 from tests.factories import (
     log_valid_pass_review,
     setup_staged_print_project,
@@ -114,15 +121,15 @@ def test_printer_smoke_test_mock_and_lan_read_only_zero_actuation(
             actuation_calls.append("pause_print")
             return super().pause_print()
 
-        def resume_print(self) -> bool:
+        def resume_print(self, *, expected_job_name: str | None = None) -> bool:
             actuation_calls.append("resume_print")
             return super().resume_print()
 
-        def stop_print(self) -> bool:
+        def stop_print(self, *, expected_job_name: str | None = None) -> bool:
             actuation_calls.append("stop_print")
             return super().stop_print()
 
-        def skip_objects(self, obj_ids: Any) -> bool:
+        def skip_objects(self, obj_ids: Any, *, expected_job_name: str | None = None) -> bool:
             actuation_calls.append("skip_objects")
             return super().skip_objects(obj_ids)
 
@@ -281,6 +288,9 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
     assert rc_deny == 2
     assert len(deny_verifier.calls) == 1
     assert deny_verifier.calls[0].ticket_id == ticket.ticket_id
+    assert deny_verifier.calls[0].iteration == ticket.iteration
+    assert deny_verifier.calls[0].view_id == ticket.view_id
+    assert deny_verifier.calls[0].view_revision == ticket.view_revision
     assert deny_verifier.calls[0].plate_sha256 == expected_sha
     assert adapter.get_telemetry().state is PrinterRunState.IDLE
     assert json.loads(capsys.readouterr().out)["error"] == "local_auth_denied"
@@ -288,6 +298,7 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
     # 3. Tampered plate.gcode.3mf AFTER staging still fails closed even after Touch ID approval
     tampered = bytearray(orig_plate_bytes)
     tampered[-1] ^= 0x01
+    plate_path.chmod(0o644)
     plate_path.write_bytes(bytes(tampered))
     ok_verifier = CallbackLocalAuthVerifier(lambda _ctx: True)
     tamper_adapter = MockP2SAdapter()
@@ -301,11 +312,33 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
     tamper_out = json.loads(capsys.readouterr().out)
     assert tamper_out["error"] == "safety_gate_blocked"
     assert any("SHA-256" in r for r in tamper_out["reasons"])
-    # Adapter disconnected cleanly in finally; no print started
-    assert tamper_adapter.get_telemetry().state is PrinterRunState.OFFLINE
+    # The entire adapter lifetime is skipped for a mismatched plate.
+    assert tamper_adapter.get_telemetry().state is PrinterRunState.IDLE
+    assert tamper_adapter.command_log == []
 
-    # 4. Restore untampered plate -> Touch ID + safety gate pass -> print starts & ticket updated!
+    # 4. Touch ID covers the whole ticket, even if an attacker changes only the estimate.
     plate_path.write_bytes(orig_plate_bytes)
+    plate_path.chmod(0o444)
+    staged_path = proj_dir / ProjectFiles.PRINTS_DIR / ticket.ticket_id / PrintFiles.STAGED_JSON
+    original_ticket = staged_path.read_bytes()
+
+    def replace_before_approval(_ctx: Any) -> bool:
+        updated = ticket.model_copy(update={"total_weight_g": ticket.total_weight_g + 1})
+        staged_path.write_text(updated.model_dump_json(), encoding="utf-8")
+        return True
+
+    altered_adapter = MockP2SAdapter()
+    assert run_printer_execute(
+        args_full,
+        tmp_path,
+        auth_verifier=CallbackLocalAuthVerifier(replace_before_approval),
+        adapter_factory=lambda: altered_adapter,
+    ) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "ticket_mismatch"
+    assert not any(c["action"].startswith("start_print") for c in altered_adapter.command_log)
+    staged_path.write_bytes(original_ticket)
+
+    # 5. Restore the exact ticket -> mock start is recorded as simulation only.
     live_adapter = MockP2SAdapter()
     rc_ok = run_printer_execute(
         args_full,
@@ -316,7 +349,8 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
     assert rc_ok == 0
     ok_data = json.loads(capsys.readouterr().out)
     assert ok_data["ok"] is True
-    assert ok_data["started"] is True
+    assert ok_data["started"] is False
+    assert ok_data["submission_status"] == "simulated"
     assert ok_data["telemetry"]["state"] == "RUNNING"
 
     staged_after = StagedPrintTicket.model_validate_json(
@@ -324,10 +358,10 @@ def test_printer_execute_requires_checklist_touch_id_and_sha256_integrity(
             encoding="utf-8"
         )
     )
-    assert staged_after.status == "started"
+    assert staged_after.status == "simulated"
     events = [e.event_type for e in read_ledger(proj_dir)]
     assert "print_blocked" in events
-    assert "print_started" in events
+    assert "print_submission" in events and "print_started" not in events
 
 
 def test_studio_serve_prints_loopback_url_without_leaking_secrets(
@@ -503,7 +537,34 @@ def test_printer_execute_live_lan_requires_credentials_and_waits_for_pushall(
     assert published[0]["print"]["ams_mapping"] == [0]
     live_out = json.loads(capsys.readouterr().out)
     assert live_out["ok"] is True
-    assert live_out["started"] is True
+    assert live_out["started"] is False
+    assert live_out["submission_status"] == "submitted"
+    assert live_out["telemetry"]["state"] == "IDLE"
     after_live = StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-    assert after_live.status == "started"
+    assert after_live.status == "submitted"
+    assert "print_started" not in {e.event_type for e in read_ledger(proj_dir)}
+
+    # Watchdog must wait for this specific attempt, never an old p001 or PREPARE.
+    set_project_phase(proj_dir, ProjectPhase.PREFLIGHT)
+    monitor = PrintWatchdog(MockP2SAdapter(), proj_dir, after_live)
+    running = PrinterTelemetrySnapshot(
+        online=True,
+        mode=PrinterConnectionMode.PHASE1_LAN_DEV,
+        state=PrinterRunState.RUNNING,
+        active_job_name=published[0]["print"]["subtask_name"],
+    )
+    for change in (
+        {"active_job_name": "p001"},
+        {"state": PrinterRunState.PREPARE},
+        {"state": PrinterRunState.FINISH},
+        {"mode": PrinterConnectionMode.MOCK},
+    ):
+        monitor.handle_telemetry(running.model_copy(update=change))
+        assert StagedPrintTicket.model_validate_json(staged_path.read_bytes()) == after_live
+        assert load_project_state(proj_dir).phase is ProjectPhase.PREFLIGHT
+    monitor.handle_telemetry(running)
+    monitor.handle_telemetry(running)
+    assert StagedPrintTicket.model_validate_json(staged_path.read_bytes()).status == "started"
+    assert load_project_state(proj_dir).phase is ProjectPhase.PRINT
+    assert sum(e.event_type == "print_started" for e in read_ledger(proj_dir)) == 1
 

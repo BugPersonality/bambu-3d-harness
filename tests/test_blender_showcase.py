@@ -6,12 +6,12 @@ import json
 import py_compile
 import stat
 import subprocess
-import sys
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from harness.render.blender_showcase import (
     BLENDER_BIN_ENV,
@@ -320,6 +320,53 @@ def test_blender_unavailable_soft_degrade_without_raising(
     assert res.rendered_images == []
 
 
+@pytest.mark.live_blender
+def test_blender_renders_small_colored_part_with_opaque_backdrop(tmp_path: Path) -> None:
+    """Exercise the compositor sockets and lighting that a mocked subprocess cannot check."""
+    blender = detect_blender_executable()
+    if blender is None:
+        pytest.skip("Set HARNESS_BLENDER_BIN to run the Blender image check")
+
+    import build123d as bd
+
+    from tests.fixtures.desk_clip_cad import build_part
+
+    mesh = tmp_path / "clip.stl"
+    bd.export_stl(build_part(), str(mesh))
+    result = render_blender_showcase(
+        iter_dir=tmp_path,
+        blender_bin=blender,
+        save_scene=True,
+        parts=[ShowcasePartSpec(name="clip", mesh_path=str(mesh), color_hex="#206A88")],
+        cli_overrides=ShowcaseCliOverrides(
+            device="CPU", width=256, height=192, samples=4, camera_elevation_deg=55.0
+        ),
+    )
+    assert result.ok, (result.message, result.stdout_tail, result.stderr_tail)
+    assert result.scene_path is not None and Path(result.scene_path).stat().st_size > 0
+    with Image.open(result.rendered_images[0]) as image:
+        assert image.size == (256, 192)
+        rgba = np.asarray(image.convert("RGBA"), dtype=np.int16)
+    assert rgba[:, :, 3].min() == 255
+    # A blown-out clip or empty frame has almost no strongly blue pixels.
+    assert (rgba[:, :, 2] - rgba[:, :, 0] > 45).mean() > 0.05
+    # A missing shadow leaves the neutral backdrop uniformly lit.
+    neutral = np.ptp(rgba[:, :, :3], axis=2) < 20
+    darker = rgba[:, :, 1] < rgba[0, 0, 1] - 12
+    assert (neutral & darker).mean() > 0.02
+
+
+@pytest.mark.parametrize("filename", ["showcase.blend", "showcase.png", "showcase_config.json"])
+def test_blender_preserves_existing_scene_files(tmp_path: Path, filename: str) -> None:
+    existing = tmp_path / filename
+    existing.write_bytes(b"edited")
+    with pytest.raises(FileExistsError, match="new output directory"):
+        render_blender_showcase(
+            parts=_bolt_washer_lid_parts(tmp_path), output_dir=tmp_path, save_scene=True
+        )
+    assert existing.read_bytes() == b"edited"
+
+
 def test_blender_showcase_mocked_subprocess_success_and_failure(tmp_path: Path) -> None:
     fake_blender = tmp_path / "fake_blender"
     fake_blender.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -378,13 +425,9 @@ def test_blender_showcase_mocked_subprocess_success_and_failure(tmp_path: Path) 
     assert "Cycles GPU error" in res_fail.stderr_tail
 
     # Verify worker CLI parser handles Blender's `--` argument separator
-    sys.path.insert(0, str(default_blender_worker_script_path().parent))
-    try:
-        import blender_showcase_worker
+    from scripts.blender_showcase_worker import parse_worker_args
 
-        ns = blender_showcase_worker.parse_worker_args(
-            ["--background", "--python", "worker.py", "--", "--config", "/tmp/cfg.json"]
-        )
-        assert ns.config == "/tmp/cfg.json"
-    finally:
-        sys.path.pop(0)
+    ns = parse_worker_args(
+        ["--background", "--python", "worker.py", "--", "--config", "/tmp/cfg.json"]
+    )
+    assert ns.config == "/tmp/cfg.json"

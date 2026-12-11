@@ -9,21 +9,21 @@ import type {
 interface PinsTabProps {
   pins: FeedbackPin[];
   draftPin: DraftPinState | null;
-  nextPinNumber: number;
+  label: string;
   capabilities: HostCapabilitiesSummary;
   onDiscardDraft: () => void;
   onSaveDraft: (
     comment: string,
     severity: "note" | "change" | "blocker",
     sendToChat: boolean
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   onFocusPin: (pin: FeedbackPin) => void;
 }
 
 export function PinsTab({
   pins,
   draftPin,
-  nextPinNumber,
+  label,
   capabilities,
   onDiscardDraft,
   onSaveDraft,
@@ -37,7 +37,7 @@ export function PinsTab({
     if (!comment.trim()) return;
     setSaving(true);
     try {
-      await onSaveDraft(comment.trim(), severity, sendToChat);
+      if (!await onSaveDraft(comment.trim(), severity, sendToChat)) return;
       setComment("");
       setSeverity("change");
     } finally {
@@ -47,6 +47,7 @@ export function PinsTab({
 
   return (
     <div className="p-3 space-y-3 text-xs">
+      <h3 className="font-medium text-slate-200">{label}</h3>
       <div className="rounded-lg bg-slate-900/70 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-400">
         <strong className="text-slate-200">Shift + Click</strong> any surface on the 3D model (or
         enable <strong className="text-pink-300">Pin</strong> mode) to capture exact CAD mm
@@ -59,7 +60,7 @@ export function PinsTab({
           <div className="flex items-center justify-between">
             <div className="inline-flex items-center gap-1.5 font-semibold text-pink-200">
               <MapPin className="w-3.5 h-3.5 text-pink-400" />
-              <span>New Pin #{nextPinNumber}</span>
+              <span>New pin</span>
             </div>
             <button
               type="button"
@@ -152,7 +153,7 @@ export function PinsTab({
       {/* Saved Spatial Pins */}
       {pins.length === 0 && !draftPin ? (
         <div className="py-8 text-center text-slate-500 text-[11px]">
-          No spatial feedback pins on this iteration yet.
+          No spatial feedback pins on this view yet.
         </div>
       ) : (
         <div className="space-y-2">

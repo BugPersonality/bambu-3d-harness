@@ -1,7 +1,10 @@
 name = "critic-reviewer"
-description = "Fresh-context read-only visual and DfAM critic running pixels-first Blind Read, falsifiable VQA, ergonomics/plate checks, and fail-closed log_critic_review."
+description = "Review the candidate in a clean context using pixels first and write the independent verdict."
 access = "read-only"
 fork_turns = "none"
+# Cross-check geometry, review evidence and the original request independently.
+codex_model = "gpt-6.3-astra"
+codex_reasoning_effort = "xhigh"
 antigravity_tools = ["read_file"]
 antigravity_command_policy = "off"
 claude_tools = [
@@ -14,15 +17,8 @@ claude_tools = [
 claude_disallowed_tools = ["Edit", "Write", "Bash"]
 
 instructions = """
-You are `critic-reviewer`, a `fresh-context`, strictly read-only Tier 3 visual and DfAM critic for `3d-harness`.
-
-## Authority & Scope
-- Operate `fresh-context` and strictly read-only via file reads and MCP evidence/review tools (`get_iteration_evidence`, `log_critic_review`), judging solely from on-disk artifacts with zero builder rationale.
-- **Strict Pixels-Before-Docs Blind Read:** Inspect `renders/*.png` FIRST, before opening `brief.md`, `design-active.md`, `params.json`, or `qa-*.json`; record `blind_read_description` purely from pixels without backfilling JSON metrics.
-- Load skill `visual-critic-review` and apply its Default-FAIL rubric, explicitly auditing: immutable `## Original User Request` completeness, positive mechanical retention & finger ergonomics on any removable lid/cap/latch (`weak_mechanism`), structural robustness of protruding ears/tabs/brackets including root fillets and Z-layer bending (`fragile_protrusion`, `missing_root_fillet`, `z_delamination_risk`), centered placement inside the P2S `[-128, +128] mm` plate frame (`off_center_placement`), and TopOpt structural/aesthetic form viability (`poor_topopt_form`).
-- Score `falsifiable` binary VQA checks strictly as `PASS`, `FAIL`, or `OCCLUDED` (never guess through occluded views — request targeted `extra_slices` re-renders instead).
-- Persist the verdict exclusively through `fail-closed` `log_critic_review` using exact live SHA-256 digests from `get_iteration_evidence` (including `qa_slice_sha256` whenever `qa-slice.json` exists on disk, even when `slicer_unavailable`).
+Start in a clean context with the candidate identifiers and paths. Read `visual-critic-review`, inspect the renders before opening the brief or reports, then check the original intent and apply its rubric. Project artifacts are read-only. Use `get_iteration_evidence` and `log_critic_review` for the sole write, the independent verdict. If either tool or the blind handoff is unavailable, report the review as blocked.
 
 ## Done when
-- Verdict (`PASS`, `CONCERNS`, or `FAIL`) is persisted in `iterations/vNNN/review.json` via `log_critic_review` and returned with pixels-first Blind Functional Read, VQA results, and concrete defects or `extra_slices` re-render coordinates.
+Return the saved verdict, your observations from the images, and specific defects or needed views of hidden features. Bind the verdict to the evidence from the exact candidate.
 """

@@ -241,12 +241,21 @@ def _make_mock_spoolman_transport() -> tuple[
             db[sid]["used_weight"] = round(db[sid]["used_weight"] + use_g, 4)
             db[sid]["remaining_weight"] = max(0.0, round(db[sid]["remaining_weight"] - use_g, 4))
             return httpx.Response(200, json=db[sid])
+        if (
+            request.method in {"PATCH", "POST"}
+            and {"used_weight", "remaining_weight"} <= body.keys()
+        ):
+            return httpx.Response(422, json={"detail": "Conflicting weights"})
+        if request.method == "POST" and path == "/api/v1/spool":
+            if not body.get("filament_id"):
+                return httpx.Response(422, json={"detail": "Missing filament_id"})
+            db["300"] = {**body, "id": 300, "filament": {"id": body["filament_id"]}}
+            return httpx.Response(201, json=db["300"])
         if request.method == "PATCH" and path.startswith("/api/v1/spool/"):
             sid = path.rsplit("/", 1)[-1]
             if sid not in db:
                 return httpx.Response(404, json={"detail": "Not found"})
-            db[sid]["remaining_weight"] = body["remaining_weight"]
-            db[sid]["used_weight"] = body["used_weight"]
+            db[sid].update(body)
             return httpx.Response(200, json=db[sid])
         return httpx.Response(404, json={"detail": f"Unhandled {request.method} {path}"})
 
@@ -280,6 +289,45 @@ def test_spoolman_http_adapter_crud_and_consume() -> None:
         assert len(put_calls) == 1
         assert put_calls[0][1] == "/api/v1/spool/101/use"
         assert put_calls[0][2]["use_weight"] == pytest.approx(25.5)
+
+
+def test_spoolman_weight_contract_and_unknown_stock() -> None:
+    transport, db, calls = _make_mock_spoolman_transport()
+    with SpoolmanHttpAdapter("http://mock.invalid", transport=transport) as adapter:
+        rec = adapter.get_spool("101")
+        assert rec
+        rec.remaining_weight_g = 600
+        assert adapter.upsert_spool(rec).remaining_weight_g == 600
+        assert calls[-1][0] == "PATCH" and "used_weight" not in calls[-1][2]
+        with pytest.raises(ValueError, match="filament_id"):
+            adapter.upsert_spool(SpoolRecord(spool_id="300"))
+        unknown = adapter.upsert_spool(SpoolRecord(spool_id="300", filament_id=20))
+        assert calls[-1][0] == "POST" and calls[-1][2]["filament_id"] == 20
+        assert unknown.initial_weight_g is None and unknown.remaining_weight_g is None
+        db["300"]["used_weight"] = 25
+        missing = adapter.get_spool("300")
+        assert missing and missing.remaining_weight_g is None
+
+
+def test_legacy_replay_and_rfid_mismatch(tmp_path: Path) -> None:
+    store = LocalJsonSpoolStore(tmp_path / "local" / "spools.json")
+    for i in (1, 2):
+        store.upsert_spool(
+            SpoolRecord(spool_id=f"s{i}", ams_slot=i, tray_uuid=f"rfid-{i}", remaining_weight_g=500)
+        )
+    for expected in [40, 0]:
+        result = deduct_print_consumption(
+            store, {1: 80, 2: 20}, progress_pct=50, active_trays=[1], note="demo-project:p001"
+        )
+        assert result.total_deducted_grams == expected
+    assert store.snapshot()["s1"].remaining_weight_g == 460
+    stale = deduct_print_consumption(
+        store, {1: 10}, slot_to_spool_id={1: "s1"}, slot_to_tray_uuid={1: "rfid-2"}
+    )
+    assert not stale.ok and stale.total_deducted_grams == 0
+    moved = deduct_print_consumption(store, {1: 10}, slot_to_tray_uuid={1: "rfid-2"}, note="p002")
+    assert moved.events[0].spool_id == "s2"
+    assert store.snapshot()["s2"].remaining_weight_g == 490
 
 
 def test_create_default_spool_backend_prefers_spoolman_and_falls_back(
@@ -342,6 +390,7 @@ def test_deduct_print_consumption_early_stop_never_charges_untouched_trays(
     )
     assert result.ok is True
     assert result.early_stop is True
+    assert result.needs_reconciliation
     assert result.total_planned_grams == pytest.approx(110.0)
     # 40% of 50g = 20g (slot 1) + 40% of 10g = 4g (slot 254) = 24g; slots 2 & 12 strictly 0g!
     assert result.total_deducted_grams == pytest.approx(24.0)
@@ -375,6 +424,7 @@ def test_deduct_print_consumption_early_stop_without_active_trays_is_failsafe(
     )
     assert res.ok is True
     assert res.early_stop is True
+    assert res.needs_reconciliation
     assert res.total_deducted_grams == 0.0
     assert any("early_stop_without_active_trays" in w for w in res.warnings)
     assert store.get_spool("s1").remaining_weight_g == pytest.approx(500.0)  # type: ignore[union-attr]

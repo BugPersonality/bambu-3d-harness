@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Final, final
 
 from harness.contracts import (
+    AMS_2_PRO_MAX_TEMP_C,
+    MAX_AMS_SLOT,
     VT_TRAY_SLOT,
     AmsTrayInfo,
     CalibrationProfile,
@@ -43,6 +45,157 @@ _LISTENER_INIT_LOCK = threading.Lock()
 _PLATE_SUFFIX: Final[str] = ".gcode.3mf"
 _MAX_REMOTE_PLATE_NAME_LEN: Final[int] = 64
 _SAFE_ASCII_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+_AMS_HT_UNVERIFIED_MIN_ID: Final[int] = 128
+
+
+def build_positional_ams_mapping(
+    staged_ticket: StagedPrintTicket,
+    telemetry: PrinterTelemetrySnapshot,
+    *,
+    ams_id: int | None = None,
+) -> list[int]:
+    """Build Bambu MQTT positional ``ams_mapping`` from 1-based slicer filament slots.
+
+    Creates ``[-1] * max_slot`` and places ``(ams_id * 4) + tray_id`` at index ``slot - 1``
+    for each used 1-based slicer filament slot (supporting multi-AMS slots ``1..16`` across
+    AMS units ``0..3``). Fails closed when ``vt_tray=254`` is requested under AMS mapping,
+    when ``ams_id >= 128`` (AMS HT / unverified mapping), or when any required tray is missing
+    or empty.
+    """
+    if (
+        VT_TRAY_SLOT in staged_ticket.required_ams_slots
+        or VT_TRAY_SLOT in staged_ticket.filament_slots
+    ):
+        raise ValueError(
+            "FAIL-CLOSED: External spool (vt_tray slot 254) cannot be mapped via AMS "
+            "build_positional_ams_mapping; use use_ams=False"
+        )
+
+    raw_slots = (
+        list(staged_ticket.filament_slots)
+        if staged_ticket.filament_slots
+        else list(staged_ticket.required_ams_slots)
+    )
+    if not raw_slots and staged_ticket.filament_usage:
+        raw_slots = sorted({u.slot for u in staged_ticket.filament_usage})
+    if not raw_slots:
+        raise ValueError("Cannot determine the AMS filament slots for this ticket.")
+
+    clean_slots: list[int] = []
+    for raw_slot in raw_slots:
+        if (
+            isinstance(raw_slot, bool)
+            or not isinstance(raw_slot, int)
+            or not (1 <= raw_slot <= MAX_AMS_SLOT)
+        ):
+            raise ValueError(
+                f"FAIL-CLOSED: Invalid 1-based AMS filament slot {raw_slot!r} "
+                f"(expected 1..{MAX_AMS_SLOT})"
+            )
+        if raw_slot not in clean_slots:
+            clean_slots.append(raw_slot)
+    clean_slots.sort()
+
+    resolved_ams_id = ams_id
+    if resolved_ams_id is None:
+        if telemetry.primary_ams_id is not None:
+            resolved_ams_id = telemetry.primary_ams_id
+        elif telemetry.ams_trays:
+            resolved_ams_id = telemetry.ams_trays[0].ams_id
+        else:
+            resolved_ams_id = 0
+
+    if (
+        isinstance(resolved_ams_id, bool)
+        or not isinstance(resolved_ams_id, int)
+        or resolved_ams_id < 0
+    ):
+        raise ValueError(f"Invalid AMS unit id: {resolved_ams_id!r}")
+    if resolved_ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+        raise ValueError(
+            f"FAIL-CLOSED: AMS unit id {resolved_ams_id} (>= {_AMS_HT_UNVERIFIED_MIN_ID}, "
+            "AMS HT / unverified mapping) cannot be mapped automatically to ams_mapping"
+        )
+
+    max_slot = max(clean_slots)
+    is_multi_ams = max_slot > 4
+    low_slot_ams_id = 0 if (is_multi_ams and ams_id is None) else resolved_ams_id
+    scoped_trays = {
+        tray.tray_id: tray for tray in telemetry.ams_trays if tray.ams_id == low_slot_ams_id
+    }
+    mapping = [-1] * max_slot
+    for slot in clean_slots:
+        if slot <= 4:
+            tray = scoped_trays.get(slot - 1)
+            if tray is None or not tray.present:
+                raise ValueError(
+                    f"FAIL-CLOSED: Required AMS slot {slot} on AMS unit {low_slot_ams_id} "
+                    "is missing or empty in live telemetry"
+                )
+            if tray.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+                raise ValueError(
+                    f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {tray.ams_id} "
+                    f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
+                )
+            tray_id = tray.tray_id if tray.tray_id is not None else (slot - 1)
+            if not (0 <= tray_id <= 3):
+                raise ValueError(
+                    f"FAIL-CLOSED: Unsupported tray_id {tray_id} for AMS slot {slot} "
+                    f"on AMS unit {low_slot_ams_id}"
+                )
+            mapping[slot - 1] = (low_slot_ams_id * 4) + tray_id
+            continue
+
+        target_ams_id = (slot - 1) // 4
+        target_tray_id = (slot - 1) % 4
+        target_local_slot = target_tray_id + 1
+        matched = next(
+            (
+                t
+                for t in telemetry.ams_trays
+                if 0 <= t.ams_id <= 3
+                and t.ams_id == target_ams_id
+                and (t.slot == slot or t.slot == target_local_slot or t.tray_id == target_tray_id)
+            ),
+            None,
+        )
+        if matched is None or not matched.present:
+            raise ValueError(
+                f"FAIL-CLOSED: Required AMS slot {slot} (AMS {target_ams_id} slot "
+                f"{target_local_slot}) is missing or empty in live telemetry"
+            )
+        if matched.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
+            raise ValueError(
+                f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {matched.ams_id} "
+                f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
+            )
+        resolved_tray_id = matched.tray_id if matched.tray_id is not None else target_tray_id
+        if not (0 <= resolved_tray_id <= 3):
+            raise ValueError(
+                f"FAIL-CLOSED: Unsupported tray_id {resolved_tray_id} for AMS slot {slot} "
+                f"on AMS unit {target_ams_id}"
+            )
+        mapping[slot - 1] = (target_ams_id * 4) + resolved_tray_id
+    return mapping
+
+
+def submitted_job_name(ticket: StagedPrintTicket) -> str:
+    """A local pNNN alone is ambiguous across projects and repeated print attempts."""
+    identity = f"{ticket.project_id}/{ticket.iteration}/{ticket.created_at}/{ticket.plate_sha256}"
+    return f"{ticket.ticket_id}-{hashlib.sha256(identity.encode()).hexdigest()[:20]}"
+
+
+def valid_dry_settings(temp_c: float, duration_h: float) -> bool:
+    """Only accept cycles the AMS 2 Pro can receive without rounding."""
+    return (
+        isinstance(temp_c, (int, float))
+        and 30 <= temp_c <= AMS_2_PRO_MAX_TEMP_C
+        and temp_c % 1 == 0
+        and isinstance(duration_h, (int, float))
+        and not isinstance(duration_h, bool)
+        and 1 <= duration_h <= 24
+        and duration_h % 1 == 0
+    )
 
 
 def sanitize_remote_plate_name(
@@ -161,6 +314,15 @@ class PrinterAdapter(ABC):
         """Optional lock context around telemetry check + hardware actuation (e.g. mock state)."""
         return contextlib.nullcontext()
 
+    def _submission_pending(self) -> bool:
+        return False
+
+    def _pending_gate(self, raise_on_block: bool) -> SafetyGateResult:
+        reasons = ["Previous submission pending. Cannot verify IDLE or AMS 24V/4A power."]
+        if raise_on_block:
+            raise PrintGuardError(reasons)
+        return SafetyGateResult(allowed=False, reasons=reasons)
+
     def _on_start_print_blocked(
         self,
         staged_ticket: StagedPrintTicket,
@@ -179,8 +341,8 @@ class PrinterAdapter(ABC):
         remote_name: str,
         use_ams: bool,
         ams_mapping: list[int] | None,
-    ) -> None:
-        """Transmit verified ``plate_bytes`` and start the print after safety checks pass."""
+    ) -> Callable[[], None] | None:
+        """A slow uploader returns its publish callback for a second live safety check."""
 
     @final
     def start_print(
@@ -203,20 +365,14 @@ class PrinterAdapter(ABC):
             staged_ticket.iteration,
             plate_path.name,
         )
-        if use_ams is None:
-            effective_use_ams = not (
-                staged_ticket.required_ams_slots == [VT_TRAY_SLOT]
-                or (
-                    not staged_ticket.required_ams_slots
-                    and staged_ticket.filament_slots == [VT_TRAY_SLOT]
-                )
-            )
-        else:
-            effective_use_ams = bool(use_ams)
+        required = set(staged_ticket.required_ams_slots)
+        sliced = set(staged_ticket.filament_slots)
+        effective_use_ams = (required or sliced) != {VT_TRAY_SLOT}
+        if use_ams is not None and use_ams is not effective_use_ams:
+            raise ValueError("use_ams conflicts with the ticket's AMS or external (254) source.")
 
-        with self._actuation_lock():
-            telemetry = self.get_telemetry()
-            gate = verify_print_execution(
+        def verify(telemetry: PrinterTelemetrySnapshot) -> SafetyGateResult:
+            return verify_print_execution(
                 staged_ticket,
                 plate_path,
                 checklist_ack,
@@ -225,27 +381,53 @@ class PrinterAdapter(ABC):
                 tier3_waiver=tier3_waiver,
                 project_tier=project_tier,
             )
+
+        with self._actuation_lock():
+            if self._submission_pending():
+                return self._pending_gate(raise_on_block)
+            telemetry = self.get_telemetry()
+            gate = verify(telemetry)
             if not gate.allowed:
                 self._on_start_print_blocked(staged_ticket, gate)
             else:
-                if effective_use_ams and (
-                    VT_TRAY_SLOT in staged_ticket.required_ams_slots
-                    or VT_TRAY_SLOT in staged_ticket.filament_slots
+                if effective_use_ams:
+                    # The gate checked every required slot. Only sliced slots define the route.
+                    mapping = build_positional_ams_mapping(staged_ticket, telemetry)
+                else:
+                    if len(sliced) > 1:
+                        raise ValueError("External spool cannot supply multiple filament slots.")
+                    slot = next(iter(sliced), VT_TRAY_SLOT)
+                    mapping = [-1] * (slot - 1 if slot != VT_TRAY_SLOT else 0) + [VT_TRAY_SLOT]
+                if ams_mapping is not None and (
+                    ams_mapping != mapping or any(type(value) is not int for value in ams_mapping)
                 ):
-                    raise ValueError(
-                        "FAIL-CLOSED: External spool (vt_tray slot 254) ticket cannot execute "
-                        "with use_ams=True; pass use_ams=False (or omit use_ams to auto-select "
-                        "external spool)"
-                    )
+                    raise ValueError("ams_mapping conflicts with the verified spool assignment.")
                 assert plate_bytes is not None
-                self._execute_start_print(
+                publish = self._execute_start_print(
                     staged_ticket=staged_ticket,
                     plate_path=plate_path,
                     plate_bytes=plate_bytes,
                     remote_name=remote_name,
                     use_ams=effective_use_ams,
-                    ams_mapping=ams_mapping,
+                    ams_mapping=mapping,
                 )
+                if publish is not None:
+                    current = self.get_telemetry()
+                    gate = verify(current)
+                    if (
+                        current.primary_ams_id != telemetry.primary_ams_id
+                        or current.ams_trays != telemetry.ams_trays
+                        or current.vt_tray != telemetry.vt_tray
+                    ):
+                        gate = SafetyGateResult(
+                            allowed=False,
+                            reasons=[*gate.reasons, "Spool assignment changed during upload."],
+                            warnings=gate.warnings,
+                        )
+                    if gate.allowed:
+                        publish()
+                    else:
+                        self._on_start_print_blocked(staged_ticket, gate)
 
         if not gate.allowed and raise_on_block:
             raise PrintGuardError(gate.reasons)
@@ -255,15 +437,15 @@ class PrinterAdapter(ABC):
     def pause_print(self) -> bool:
         """Pause the currently running print (safe reversible intervention)."""
 
-    def resume_print(self) -> bool:
+    def resume_print(self, *, expected_job_name: str | None = None) -> bool:
         """Resume a paused print job (human-only actuation gate enforced by MCP app tool)."""
         raise NotImplementedError(f"{type(self).__name__} does not implement resume_print()")
 
-    def stop_print(self) -> bool:
+    def stop_print(self, *, expected_job_name: str | None = None) -> bool:
         """Cancel/stop an active or paused print job (human-only actuation gate)."""
         raise NotImplementedError(f"{type(self).__name__} does not implement stop_print()")
 
-    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+    def skip_objects(self, obj_ids: Sequence[int], *, expected_job_name: str | None = None) -> bool:
         """Skip one or more sliced objects by ``identify_id`` (cumulative union)."""
         _ = obj_ids
         raise NotImplementedError(f"{type(self).__name__} does not implement skip_objects()")
@@ -304,7 +486,17 @@ class PrinterAdapter(ABC):
     ) -> SafetyGateResult:
         """Verify AMS 2 Pro safety interlocks and start filament drying."""
         with self._actuation_lock():
-            if ams_id is not None and (
+            if self._submission_pending():
+                return self._pending_gate(raise_on_block)
+            if not valid_dry_settings(temp_c, duration_h):
+                gate = SafetyGateResult(
+                    allowed=False,
+                    reasons=["AMS 2 Pro requires whole degrees (30–65 °C) and hours (1–24)."],
+                )
+                self._on_start_ams_drying_blocked(
+                    temp_c=temp_c, duration_h=duration_h, gate=gate
+                )
+            elif ams_id is not None and (
                 isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0
             ):
                 gate = SafetyGateResult(
@@ -379,4 +571,10 @@ class PrinterAdapter(ABC):
         """Capture a single bed camera frame to ``output_path``."""
 
 
-__all__ = ["PrinterAdapter", "TelemetryListener", "sanitize_remote_plate_name"]
+__all__ = [
+    "PrinterAdapter",
+    "TelemetryListener",
+    "sanitize_remote_plate_name",
+    "submitted_job_name",
+    "valid_dry_settings",
+]

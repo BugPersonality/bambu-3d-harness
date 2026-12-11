@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 from mcp import types
 from pydantic import Field, ValidationError
@@ -16,17 +18,20 @@ from harness.config import (
     STAGED_AMS_DRY_FILENAME,
     VERSION_RE,
     IterationFiles,
-    PrintFiles,
     ProjectFiles,
     get_cache_dir,
     get_projects_dir,
 )
 from harness.contracts import (
+    AMS_2_PRO_MAX_TEMP_C,
     CeremonyTier,
     CriticReviewRecord,
     LedgerEntry,
+    LockedItem,
     PrintChecklistAck,
+    PrinterConnectionMode,
     PrinterRunState,
+    PrinterTelemetrySnapshot,
     PrintMonitorStatus,
     ProjectPhase,
     ProjectState,
@@ -43,6 +48,7 @@ from harness.guards.print_guard import (
     verify_pause_print,
     verify_resume_print,
     verify_skip_objects,
+    verify_staged_evidence,
     verify_stop_print,
 )
 from harness.guards.print_guard import stage_ams_dry as guard_stage_ams_dry
@@ -52,16 +58,22 @@ from harness.mcp.runtime import (
     APP_ONLY_META,
     HarnessFastMCP,
     error_result,
-    staged_ams_dry_matches,
     tool_result,
 )
-from harness.printer.watchdog import load_persisted_print_monitor_status
+from harness.printer.base import submitted_job_name, valid_dry_settings
+from harness.printer.submission import (
+    TicketError,
+    blocked,
+    dispatch_ticket,
+    read_print_ticket,
+    submit_print,
+)
+from harness.printer.watchdog import load_persisted_print_monitor_status, matches_print_job
 from harness.project import (
     ProjectError,
     append_ledger,
     get_iteration_dir,
     load_project_state,
-    lock_iteration,
     update_project_state,
 )
 from harness.studio_state import (
@@ -69,9 +81,13 @@ from harness.studio_state import (
     sanitize_bed_snapshot_url,
     sanitize_print_monitor_status,
 )
-from harness.validators.slicer_qa import extract_plate_objects_from_3mf
 
 PauseEvidenceKind = Literal["visual", "hms_critical", "thermal"]
+DryTemperature = Annotated[
+    float, Field(ge=30.0, le=AMS_2_PRO_MAX_TEMP_C, multiple_of=1, strict=True)
+]
+DryDuration = Annotated[float, Field(ge=1.0, le=24.0, multiple_of=1, strict=True)]
+_GLOBAL_DRY_LOCK = threading.Lock()
 
 
 def _fmt_num(val: Any) -> str:
@@ -119,153 +135,39 @@ def normalize_checklist_ack(raw: dict[str, Any]) -> tuple[PrintChecklistAck | No
     return ack, []
 
 
-def _record_blocked_print(
-    proj_dir: Path,
-    ticket: StagedPrintTicket,
-    *,
-    summary: str,
-    message_prefix: str,
-    reasons: list[str],
-    warnings: list[str] | None = None,
-) -> types.CallToolResult:
-    """Append a ``print_blocked`` ledger record and return a fail-closed blocked result."""
-    warn_list = list(warnings) if warnings else []
-    details: dict[str, Any] = {"reasons": reasons}
-    if warnings is not None:
-        details["warnings"] = warn_list
-    append_ledger(
-        proj_dir,
-        LedgerEntry(
-            event_type="print_blocked",
-            project_id=proj_dir.name,
-            actor="user",
-            iteration=ticket.iteration,
-            ticket_id=ticket.ticket_id,
-            status="blocked",
-            artifact_sha256=ticket.plate_sha256,
-            summary=summary,
-            details=details,
-        ),
-    )
-    return tool_result(
-        f"{message_prefix}: " + "; ".join(reasons),
-        {
-            "ok": False,
-            "allowed": False,
-            "started": False,
-            "ticket_id": ticket.ticket_id,
-            "reasons": reasons,
-            "warnings": warn_list,
-        },
-        is_error=True,
-        enforce_model_cap=False,
-    )
+def _mark_preflight(project: Path, ticket: StagedPrintTicket, actor: str) -> LockedItem:
+    """Staging an older iteration must never advance the active iteration's phase."""
+    previous: ProjectPhase | None = None
 
+    def _advance(st: ProjectState) -> ProjectState:
+        nonlocal previous
+        if st.active_version != ticket.iteration or st.phase in {
+            ProjectPhase.PREFLIGHT,
+            ProjectPhase.PRINT,
+            ProjectPhase.RETRO,
+            ProjectPhase.DONE,
+        }:
+            return st
+        previous = st.phase
+        return st.model_copy(update={"phase": ProjectPhase.PREFLIGHT})
 
-def _persist_staged_dry_status(
-    server: HarnessFastMCP,
-    proj_dir: Path | None,
-    new_status: Literal["started", "blocked"],
-    *,
-    pla_confirmed: bool,
-    ams_id: int,
-    temp_c: float,
-    duration_h: float,
-) -> None:
-    """Update matching staged AMS dry ticket in memory and on disk atomically per project."""
-    target_project_id = proj_dir.name if proj_dir is not None else None
-    if proj_dir is None:
-        server.update_staged_ams_dry_status(
-            new_status,
-            human_pla_removed_confirmed=pla_confirmed,
-            project_id=None,
-            ams_id=ams_id,
-            temp_c=temp_c,
-            duration_h=duration_h,
-        )
-        return
-
-    staged_dry_path = proj_dir / ProjectFiles.PRINTS_DIR / STAGED_AMS_DRY_FILENAME
-    with flock_directory(proj_dir):
-        if staged_dry_path.is_file():
-            try:
-                existing = StagedAmsDryTicket.model_validate_json(
-                    staged_dry_path.read_text(encoding="utf-8")
-                )
-                if (
-                    existing.project_id in {None, target_project_id}
-                    and staged_ams_dry_matches(
-                        existing,
-                        ams_id=ams_id,
-                        temp_c=temp_c,
-                        duration_h=duration_h,
-                    )
-                ):
-                    updated = existing.model_copy(
-                        update={
-                            "status": new_status,
-                            "human_pla_removed_confirmed": pla_confirmed,
-                        }
-                    )
-                    atomic_write_text(staged_dry_path, updated.model_dump_json(indent=2) + "\n")
-            except (OSError, ValidationError, ValueError):
-                pass
-        server.update_staged_ams_dry_status(
-            new_status,
-            human_pla_removed_confirmed=pla_confirmed,
-            project_id=target_project_id,
-            ams_id=ams_id,
-            temp_c=temp_c,
-            duration_h=duration_h,
-        )
-
-
-def _record_blocked_ams_dry(
-    server: HarnessFastMCP,
-    proj_dir: Path | None,
-    *,
-    pla_confirmed: bool,
-    ams_id: int,
-    temp_c: float,
-    duration_h: float,
-    summary: str,
-    message_prefix: str,
-    reasons: list[str],
-    warnings: list[str],
-) -> types.CallToolResult:
-    """Update matching staged dry status to blocked, log ledger event, and return blocked result."""
-    _persist_staged_dry_status(
-        server,
-        proj_dir,
-        "blocked",
-        pla_confirmed=pla_confirmed,
-        ams_id=ams_id,
-        temp_c=temp_c,
-        duration_h=duration_h,
-    )
-    if proj_dir is not None:
+    state = update_project_state(project, _advance)
+    if previous is not None:
         append_ledger(
-            proj_dir,
+            project,
             LedgerEntry(
-                event_type="ams_dry_blocked",
-                project_id=proj_dir.name,
-                actor="user",
-                status="blocked",
-                summary=summary,
-                details={"reasons": reasons, "warnings": warnings},
+                event_type="phase_changed",
+                project_id=state.project_id,
+                actor=actor,
+                iteration=ticket.iteration,
+                status="ok",
+                summary=f"Staged print ticket {ticket.ticket_id} for {ticket.iteration}",
+                details={"from": previous.value, "to": ProjectPhase.PREFLIGHT.value},
             ),
         )
-    return tool_result(
-        f"{message_prefix}: " + "; ".join(reasons),
-        {
-            "ok": False,
-            "allowed": False,
-            "started": False,
-            "reasons": reasons,
-            "warnings": warnings,
-        },
-        is_error=True,
-        enforce_model_cap=False,
+    return next(
+        item for item in state.locked
+        if item.kind == "iteration" and item.target == ticket.iteration
     )
 
 
@@ -299,46 +201,7 @@ def handle_stage_print_job(
     except (ProjectError, ValueError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="print_staging_error")
 
-    lock_item = lock_iteration(
-        proj_dir,
-        ticket.iteration,
-        locked_by="mcp",
-        reason=f"Auto-locked upon staging print ticket {ticket.ticket_id}",
-        actor="mcp",
-    )
-
-    phase_changed_from: ProjectPhase | None = None
-
-    def _advance_to_preflight(st: ProjectState) -> ProjectState:
-        nonlocal phase_changed_from
-        if st.phase in {
-            ProjectPhase.PREFLIGHT,
-            ProjectPhase.PRINT,
-            ProjectPhase.RETRO,
-            ProjectPhase.DONE,
-        }:
-            phase_changed_from = None
-            return st
-        phase_changed_from = st.phase
-        return st.model_copy(update={"phase": ProjectPhase.PREFLIGHT})
-
-    updated_state = update_project_state(proj_dir, _advance_to_preflight)
-    if phase_changed_from is not None:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="phase_changed",
-                project_id=updated_state.project_id,
-                actor="mcp",
-                iteration=updated_state.active_version,
-                status="ok",
-                summary=f"Staged print ticket {ticket.ticket_id} for {iteration}",
-                details={
-                    "from": phase_changed_from.value,
-                    "to": ProjectPhase.PREFLIGHT.value,
-                },
-            ),
-        )
+    lock_item = _mark_preflight(proj_dir, ticket, "mcp")
 
     return tool_result(
         f"Staged print ticket {ticket.ticket_id} for {proj_dir.name}/{iteration} "
@@ -440,7 +303,6 @@ def handle_app_waive_tier3_review(
                 details={"waived": False, "verdict": review.verdict.value},
             )
 
-    staged_fresh = False
     if print_id is not None and print_id.strip():
         clean_pid = print_id.strip()
         if not PRINT_ID_RE.fullmatch(clean_pid):
@@ -449,23 +311,10 @@ def handle_app_waive_tier3_review(
                 error_code="invalid_print_id",
                 details={"waived": False},
             )
-        staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_pid / PrintFiles.STAGED_JSON
-        if not staged_path.is_file():
-            return error_result(
-                f"Staged print ticket not found: {clean_pid}",
-                error_code="ticket_not_found",
-                details={"waived": False},
-            )
         try:
-            ticket = StagedPrintTicket.model_validate_json(
-                staged_path.read_text(encoding="utf-8")
-            )
-        except (OSError, ValidationError, ValueError) as exc:
-            return error_result(
-                f"Corrupt staged print ticket: {exc}",
-                error_code="corrupt_ticket",
-                details={"waived": False},
-            )
+            ticket = read_print_ticket(proj_dir, clean_pid)
+        except TicketError as exc:
+            return error_result(str(exc), error_code=exc.code, details={"waived": False})
         if ticket.project_id != proj_dir.name or ticket.iteration != clean_iter:
             return error_result(
                 f"Staged ticket {clean_pid} does not match {proj_dir.name}/{clean_iter}.",
@@ -507,28 +356,6 @@ def handle_app_waive_tier3_review(
                 error_code="print_staging_error",
                 details={"waived": False, "staged": False},
             )
-        staged_fresh = True
-
-    lock_item = lock_iteration(
-        proj_dir,
-        ticket.iteration,
-        locked_by="user",
-        reason=f"Auto-locked upon T1_express Tier 3 waiver ({ticket.ticket_id})",
-        actor="user",
-    )
-
-    if staged_fresh:
-        def _advance_to_preflight(st: ProjectState) -> ProjectState:
-            if st.phase in {
-                ProjectPhase.PREFLIGHT,
-                ProjectPhase.PRINT,
-                ProjectPhase.RETRO,
-                ProjectPhase.DONE,
-            }:
-                return st
-            return st.model_copy(update={"phase": ProjectPhase.PREFLIGHT})
-
-        update_project_state(proj_dir, _advance_to_preflight)
 
     waiver = Tier3ReviewWaiver(
         project_id=proj_dir.name,
@@ -541,7 +368,15 @@ def handle_app_waive_tier3_review(
         waived_by="user",
         issued_by_tool="app_waive_tier3_review",
     )
-    server.register_tier3_waiver(waiver)
+    try:
+        with flock_directory(proj_dir):
+            if read_print_ticket(proj_dir, ticket.ticket_id) != ticket:
+                raise ValueError("Staged ticket changed. Review it again.")
+            verify_staged_evidence(proj_dir, ticket, tier3_waiver=waiver)
+            server.register_tier3_waiver(waiver)
+    except (OSError, ValueError, ProjectError) as exc:
+        return error_result(str(exc), error_code="waiver_blocked", details={"waived": False})
+    lock_item = _mark_preflight(proj_dir, ticket, "user")
 
     append_ledger(
         proj_dir,
@@ -606,6 +441,10 @@ def handle_stage_ams_dry(
     has_external_24v_adapter: bool = False,
 ) -> types.CallToolResult:
     """Create a validated ``StagedAmsDryTicket`` for human confirmation in 3D Studio."""
+    if not valid_dry_settings(temp_c, duration_h):
+        return error_result(
+            "Use whole degrees (30–65 °C) and hours (1–24).", error_code="invalid_ams_dry_ticket"
+        )
     proj_dir: Path | None = None
     resolved_pid: str | None = None
     if project_id is not None and project_id.strip():
@@ -623,6 +462,7 @@ def handle_stage_ams_dry(
 
     try:
         ticket = guard_stage_ams_dry(
+            ticket_id=f"dry-{uuid4().hex}",
             target_material=target_material,
             temp_c=temp_c,
             duration_h=duration_h,
@@ -638,8 +478,9 @@ def handle_stage_ams_dry(
 
     if proj_dir is not None:
         prints_dir = proj_dir / ProjectFiles.PRINTS_DIR
-        prints_dir.mkdir(parents=True, exist_ok=True)
         with flock_directory(proj_dir):
+            if prints_dir.is_symlink():
+                return error_result("Unsafe AMS ticket path.", error_code="invalid_ams_dry_ticket")
             atomic_write_text(
                 prints_dir / STAGED_AMS_DRY_FILENAME,
                 ticket.model_dump_json(indent=2) + "\n",
@@ -666,7 +507,8 @@ def handle_stage_ams_dry(
             ),
         )
     else:
-        server.set_staged_ams_dry(ticket)
+        with _GLOBAL_DRY_LOCK:
+            server.set_staged_ams_dry(ticket)
 
     return tool_result(
         f"Staged AMS 2 Pro drying ticket {ticket.ticket_id} "
@@ -737,10 +579,6 @@ def handle_get_print_monitor_status(
                 print_id=clean_pid,
                 health=WatchdogHealth.IDLE,
                 can_pause=live_tel.online and live_tel.state is PrinterRunState.RUNNING,
-                can_resume=live_tel.online and live_tel.state is PrinterRunState.PAUSE,
-                can_stop=live_tel.online
-                and live_tel.state
-                in {PrinterRunState.PREPARE, PrinterRunState.RUNNING, PrinterRunState.PAUSE},
             )
 
     sanitized_monitor = sanitize_print_monitor_status(projects_dir, status_model)
@@ -844,7 +682,9 @@ def handle_pause_print(
         )
 
     try:
-        paused = server.adapter.pause_print()
+        sent = server.adapter.pause_print()
+        submitted = sent and snap.mode is not PrinterConnectionMode.MOCK
+        paused = sent and not submitted
         after_snap = server.adapter.get_telemetry()
     except (RuntimeError, OSError, OverflowError, ValueError) as exc:
         if proj_dir is not None:
@@ -869,7 +709,7 @@ def handle_pause_print(
         append_ledger(
             proj_dir,
             LedgerEntry(
-                event_type="print_paused",
+                event_type="print_submission" if submitted else "print_paused",
                 project_id=proj_dir.name,
                 actor="mcp",
                 status="ok" if paused else "warn",
@@ -877,7 +717,9 @@ def handle_pause_print(
                 summary=(
                     f"Paused active print ({reason.strip() or evidence_kind or 'verified'})"
                     if paused
-                    else "Pause requested (printer did not transition to PAUSE)"
+                    else "Pause request sent. Waiting for printer confirmation."
+                    if submitted
+                    else "Pause declined."
                 ),
                 details={
                     "printer_state": after_snap.state.value,
@@ -888,9 +730,12 @@ def handle_pause_print(
             ),
         )
     return tool_result(
-        f"pause_print -> paused={paused}, printer state={after_snap.state.value}.",
+        "Pause request sent. Waiting for printer confirmation."
+        if submitted
+        else f"Paused={paused}, printer state={after_snap.state.value}.",
         {
-            "ok": True,
+            "ok": sent,
+            "submission_status": "submitted" if submitted else "simulated" if paused else "blocked",
             "paused": paused,
             "state": after_snap.state.value,
             "verified_evidence_count": len(verified_digests),
@@ -945,7 +790,9 @@ def handle_app_pause_print(
         )
 
     try:
-        paused = server.adapter.pause_print()
+        sent = server.adapter.pause_print()
+        submitted = sent and snap.mode is not PrinterConnectionMode.MOCK
+        paused = sent and not submitted
         after_snap = server.adapter.get_telemetry()
     except (RuntimeError, OSError, OverflowError, ValueError) as exc:
         if proj_dir is not None:
@@ -971,14 +818,16 @@ def handle_app_pause_print(
         append_ledger(
             proj_dir,
             LedgerEntry(
-                event_type="print_paused",
+                event_type="print_submission" if submitted else "print_paused",
                 project_id=proj_dir.name,
                 actor="user",
                 status="ok" if paused else "warn",
                 summary=(
                     f"Paused active print ({clean_reason or 'human UI request'})"
                     if paused
-                    else "Pause requested (printer did not transition to PAUSE)"
+                    else "Pause request sent. Waiting for printer confirmation."
+                    if submitted
+                    else "Pause declined."
                 ),
                 details={
                     "printer_state": after_snap.state.value,
@@ -987,9 +836,12 @@ def handle_app_pause_print(
             ),
         )
     return tool_result(
-        f"app_pause_print -> paused={paused}, printer state={after_snap.state.value}.",
+        "Pause request sent. Waiting for printer confirmation."
+        if submitted
+        else f"Paused={paused}, printer state={after_snap.state.value}.",
         {
-            "ok": True,
+            "ok": sent,
+            "submission_status": "submitted" if submitted else "simulated" if paused else "blocked",
             "paused": paused,
             "state": after_snap.state.value,
             "telemetry": after_snap.model_dump(mode="json"),
@@ -998,191 +850,59 @@ def handle_app_pause_print(
     )
 
 
+def _submission_result(result: dict[str, Any]) -> types.CallToolResult:
+    return tool_result(
+        result["message"], result, is_error=not result["ok"], enforce_model_cap=False
+    )
+
+
 def handle_app_start_print(
     server: HarnessFastMCP,
     project_id: str,
     print_id: str,
     checklist_ack: dict[str, Any],
+    *,
+    iteration: str = "",
+    view_id: str = "",
+    view_revision: str = "",
+    plate_sha256: str = "",
 ) -> types.CallToolResult:
-    """Human-only physical print execution gate (app-only)."""
+    """Only submit the exact version, view and slice the human just reviewed."""
+    if not isinstance(project_id, str) or not isinstance(print_id, str):
+        return _submission_result(blocked("invalid_arguments", "Invalid project or ticket ID."))
     try:
-        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
+        project = resolve_strict_project_dir(server.repo_root, project_id)
     except (AssetSecurityError, FileNotFoundError) as exc:
         return error_result(str(exc), error_code="project_not_found")
-
-    clean_print_id = print_id.strip()
-    if not PRINT_ID_RE.fullmatch(clean_print_id):
-        return error_result(
-            f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001).",
-            error_code="invalid_print_id",
-        )
-
-    staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_print_id / PrintFiles.STAGED_JSON
-    blocked_args: dict[str, Any] | None = None
-    adapter_error: tuple[StagedPrintTicket, str] | None = None
-    old_phase: ProjectPhase | None = None
-
-    with flock_directory(proj_dir):
-        if not staged_path.is_file():
-            return error_result(
-                f"Staged print ticket not found: {clean_print_id}",
-                error_code="ticket_not_found",
-            )
-
-        try:
-            ticket = StagedPrintTicket.model_validate_json(
-                staged_path.read_text(encoding="utf-8")
-            )
-        except (OSError, ValidationError, ValueError) as exc:
-            return error_result(f"Corrupt staged print ticket: {exc}", error_code="corrupt_ticket")
-
-        if ticket.project_id != proj_dir.name:
-            return error_result(
-                f"Ticket project_id mismatch ({ticket.project_id!r} != {proj_dir.name!r})",
-                error_code="ticket_project_mismatch",
-            )
-
-        plate_path = (proj_dir / ticket.plate_rel_path).resolve()
-        if not plate_path.is_relative_to(proj_dir.resolve()):
-            return error_result(
-                f"Staged plate path escapes project root: {ticket.plate_rel_path!r}",
-                error_code="plate_path_escape",
-            )
-
-        ack, ack_errors = normalize_checklist_ack(checklist_ack)
-        if ack is None or ack_errors:
-            blocked_args = {
-                "ticket": ticket,
-                "summary": f"Blocked print {ticket.ticket_id}: invalid checklist_ack",
-                "message_prefix": "Print blocked",
-                "reasons": ack_errors,
-                "warnings": None,
-            }
-        elif ticket.status != "staged":
-            blocked_args = {
-                "ticket": ticket,
-                "summary": f"Blocked print {ticket.ticket_id}: status is {ticket.status!r}",
-                "message_prefix": "Print blocked by safety gate",
-                "reasons": [
-                    f"Ticket {ticket.ticket_id} is in status {ticket.status!r}; "
-                    "only 'staged' tickets may be executed"
-                ],
-                "warnings": None,
-            }
-        else:
-            # Single verification + zero-TOCTOU upload & execution via PrinterAdapter.start_print
-            cur_state = load_project_state(proj_dir)
-            tier3_waiver = server.get_tier3_waiver(proj_dir.name, ticket.ticket_id)
-            try:
-                gate = server.adapter.start_print(
-                    ticket,
-                    plate_path,
-                    ack,
-                    raise_on_block=False,
-                    tier3_waiver=tier3_waiver,
-                    project_tier=cur_state.tier,
-                )
-            except (RuntimeError, OSError, OverflowError, ValueError) as exc:
-                adapter_error = (ticket, str(exc))
-            else:
-                if not gate.allowed:
-                    blocked_args = {
-                        "ticket": ticket,
-                        "summary": f"Blocked physical print {ticket.ticket_id}",
-                        "message_prefix": "Print blocked by safety gate",
-                        "reasons": gate.reasons,
-                        "warnings": gate.warnings,
-                    }
-                else:
-                    started_ticket = ticket.model_copy(update={"status": "started"})
-                    atomic_write_text(
-                        staged_path, started_ticket.model_dump_json(indent=2) + "\n"
-                    )
-                    old_phase = cur_state.phase
-                    if old_phase is not ProjectPhase.PRINT:
-                        updated_state = cur_state.model_copy(
-                            update={"phase": ProjectPhase.PRINT, "updated_at": utc_now()}
-                        )
-                        atomic_write_text(
-                            proj_dir / ProjectFiles.STATE,
-                            updated_state.model_dump_json(indent=2) + "\n",
-                        )
-
-    if blocked_args is not None:
-        return _record_blocked_print(
-            proj_dir,
-            blocked_args["ticket"],
-            summary=blocked_args["summary"],
-            message_prefix=blocked_args["message_prefix"],
-            reasons=blocked_args["reasons"],
-            warnings=blocked_args["warnings"],
-        )
-
-    if adapter_error is not None:
-        err_ticket, err_msg = adapter_error
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="print_failed",
-                project_id=proj_dir.name,
-                actor="user",
-                iteration=err_ticket.iteration,
-                ticket_id=err_ticket.ticket_id,
-                status="fail",
-                artifact_sha256=err_ticket.plate_sha256,
-                summary=f"Printer adapter failed starting print {err_ticket.ticket_id}",
-                details={"error": err_msg},
-            ),
-        )
-        return error_result(
-            f"Printer adapter failed starting print {err_ticket.ticket_id}: {err_msg}",
-            error_code="printer_adapter_error",
-            details={"allowed": False, "started": False, "ticket_id": err_ticket.ticket_id},
-        )
-
-    if old_phase is not None and old_phase is not ProjectPhase.PRINT:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="phase_changed",
-                project_id=proj_dir.name,
-                actor="user",
-                iteration=started_ticket.iteration,
-                status="ok",
-                summary=f"Started physical print {started_ticket.ticket_id}",
-                details={"from": old_phase.value, "to": ProjectPhase.PRINT.value},
-            ),
-        )
-    append_ledger(
-        proj_dir,
-        LedgerEntry(
-            event_type="print_started",
-            project_id=proj_dir.name,
-            actor="user",
-            iteration=started_ticket.iteration,
-            ticket_id=started_ticket.ticket_id,
-            status="ok",
-            artifact_sha256=started_ticket.plate_sha256,
-            summary=f"Started print {started_ticket.ticket_id} ({started_ticket.iteration})",
-            details={"warnings": gate.warnings},
-        ),
-    )
-    post_start_tel = server.adapter.get_telemetry()
-    server.start_watchdog(proj_dir, started_ticket, initial_telemetry=post_start_tel)
-    return tool_result(
-        f"Print {started_ticket.ticket_id} started on Bambu P2S (SHA-256 verified).",
-        {
-            "ok": True,
-            "allowed": True,
-            "started": True,
-            "ticket_id": started_ticket.ticket_id,
-            "reasons": [],
-            "warnings": gate.warnings,
-            "ticket": started_ticket.model_dump(mode="json"),
-            "telemetry": post_start_tel.model_dump(mode="json"),
+    ack, errors = normalize_checklist_ack(checklist_ack)
+    if ack is None:
+        return _submission_result(blocked("invalid_checklist", *errors))
+    result = submit_print(
+        project,
+        lambda: server.adapter,
+        print_id,
+        ack,
+        selection={
+            "iteration": iteration,
+            "view_id": view_id,
+            "view_revision": view_revision,
+            "plate_sha256": plate_sha256,
         },
-        enforce_model_cap=False,
+        waiver=server.get_tier3_waiver(project.name, print_id),
     )
+    if result["ok"]:
+        try:
+            server.start_watchdog(
+                project,
+                StagedPrintTicket.model_validate(result["ticket"]),
+                initial_telemetry=(
+                    PrinterTelemetrySnapshot.model_validate(result["telemetry"])
+                    if "telemetry" in result else None
+                ),
+            )
+        except Exception:
+            result["warnings"].append("Monitoring unavailable. Check the device directly.")
+    return _submission_result(result)
 
 
 def handle_app_start_ams_drying(
@@ -1194,136 +914,77 @@ def handle_app_start_ams_drying(
     rotate_tray: bool = False,
     ams_id: int | None = None,
     project_id: str | None = None,
+    *,
+    ticket_id: str = "",
 ) -> types.CallToolResult:
-    """Human-only AMS 2 Pro active drying command with >48 C PLA-melt & 24V interlocks."""
+    """Match the exact staged cycle before consulting any adapter or changing state."""
+    if project_id is not None and not isinstance(project_id, str):
+        return _submission_result(blocked("invalid_arguments", "Invalid project ID."))
     if ams_id is not None and (
         isinstance(ams_id, bool) or not isinstance(ams_id, int) or ams_id < 0
     ):
-        return error_result(
-            f"Invalid ams_id {ams_id!r}; expected non-negative integer >= 0.",
-            error_code="invalid_ams_id",
-            details={"allowed": False, "started": False, "reasons": ["ams_id must be >= 0"]},
-        )
+        return _submission_result(blocked("invalid_ams_id", "ams_id must be >= 0."))
     if not isinstance(rotate_tray, bool):
-        return error_result(
-            f"Invalid rotate_tray {rotate_tray!r}; expected boolean.",
-            error_code="invalid_rotate_tray",
-            details={
-                "allowed": False,
-                "started": False,
-                "reasons": ["rotate_tray must be a boolean"],
-            },
+        return _submission_result(blocked("invalid_rotate_tray", "Expected a boolean."))
+    if not valid_dry_settings(temp_c, duration_h):
+        return _submission_result(
+            blocked("invalid_ams_dry_ticket", "Use whole degrees (30–65 °C) and hours (1–24).")
         )
-    rotate_flag = rotate_tray is True
-
-    proj_dir: Path | None = None
-    if project_id is not None and project_id.strip():
-        try:
-            proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
-        except (AssetSecurityError, FileNotFoundError) as exc:
-            return error_result(str(exc), error_code="project_not_found")
-
-    pla_confirmed = human_pla_removed_confirmed is True
-    caller_24v = has_external_24v_adapter is True
-    cal_profile = load_calibration_profile(repo_root=server.repo_root)
-
-    if ams_id is not None:
-        resolved_ams_id = ams_id
-    else:
-        try:
-            tel_snap = server.adapter.get_telemetry()
-            resolved_ams_id = (
-                tel_snap.primary_ams_id if tel_snap.primary_ams_id is not None else 0
-            )
-        except Exception:
-            resolved_ams_id = 0
-
     try:
-        gate = server.adapter.start_ams_drying(
-            temp_c,
-            duration_h,
-            human_pla_removed_confirmed=pla_confirmed,
-            has_external_24v_adapter=caller_24v,
-            rotate_tray=rotate_flag,
-            ams_id=ams_id,
-            profile=cal_profile,
-            raise_on_block=False,
+        project = (
+            resolve_strict_project_dir(server.repo_root, project_id)
+            if project_id is not None else None
         )
-    except (RuntimeError, OSError, OverflowError, ValueError) as exc:
-        if proj_dir is not None:
-            append_ledger(
-                proj_dir,
-                LedgerEntry(
-                    event_type="ams_dry_blocked",
-                    project_id=proj_dir.name,
-                    actor="user",
-                    status="fail",
-                    summary=(
-                        f"Printer adapter failed starting AMS dry "
-                        f"{_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h"
-                    ),
-                    details={"ams_id": resolved_ams_id, "error": str(exc)},
-                ),
+        with flock_directory(project) if project is not None else _GLOBAL_DRY_LOCK:
+            path = (
+                project / ProjectFiles.PRINTS_DIR / STAGED_AMS_DRY_FILENAME
+                if project is not None else None
             )
-        return error_result(
-            f"Printer adapter failed starting AMS 2 Pro drying: {exc}",
-            error_code="printer_adapter_error",
-            details={"allowed": False, "started": False},
-        )
+            if path is not None and path.resolve() != path.absolute():
+                raise ValueError("Unsafe AMS ticket path.")
+            ticket = (
+                StagedAmsDryTicket.model_validate_json(path.read_bytes())
+                if path is not None else server.get_staged_ams_dry()
+            )
+            if (
+                ticket is None
+                or ticket.ticket_id != ticket_id
+                or ticket.project_id != project_id
+                or ticket.temp_c != temp_c
+                or ticket.duration_h != duration_h
+                or ticket.rotate_tray != rotate_tray
+                or (ams_id is not None and ticket.ams_id != ams_id)
+            ):
+                return _submission_result(
+                    blocked("ticket_mismatch", "AMS ticket changed. Refresh Studio.")
+                )
 
-    if not gate.allowed:
-        return _record_blocked_ams_dry(
-            server,
-            proj_dir,
-            pla_confirmed=pla_confirmed,
-            ams_id=resolved_ams_id,
-            temp_c=temp_c,
-            duration_h=duration_h,
-            summary=f"Blocked AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
-            message_prefix="AMS 2 Pro drying blocked",
-            reasons=gate.reasons,
-            warnings=gate.warnings,
-        )
+            def save(updated: StagedAmsDryTicket) -> None:
+                if path is not None:
+                    atomic_write_text(path, updated.model_dump_json(indent=2) + "\n")
+                server.set_staged_ams_dry(updated)
 
-    _persist_staged_dry_status(
-        server,
-        proj_dir,
-        "started",
-        pla_confirmed=pla_confirmed,
-        ams_id=resolved_ams_id,
-        temp_c=temp_c,
-        duration_h=duration_h,
-    )
-    if proj_dir is not None:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="ams_dry_started",
-                project_id=proj_dir.name,
-                actor="user",
-                status="ok",
-                summary=f"Started AMS 2 Pro dry {_fmt_num(temp_c)} C / {_fmt_num(duration_h)} h",
-                details={
-                    "ams_id": resolved_ams_id,
-                    "temp_c": temp_c,
-                    "duration_h": duration_h,
-                    "rotate_tray": rotate_flag,
-                    "warnings": gate.warnings,
-                },
-            ),
-        )
-    return tool_result(
-        f"Started AMS 2 Pro drying cycle: {_fmt_num(temp_c)} C for {_fmt_num(duration_h)} h.",
-        {
-            "ok": True,
-            "allowed": True,
-            "started": True,
-            "reasons": [],
-            "warnings": gate.warnings,
-            "telemetry": server.adapter.get_telemetry().model_dump(mode="json"),
-        },
-        enforce_model_cap=False,
-    )
+            profile = load_calibration_profile(repo_root=server.repo_root)
+            confirmed = human_pla_removed_confirmed is True
+            return _submission_result(
+                dispatch_ticket(
+                    project,
+                    ticket.model_copy(update={"human_pla_removed_confirmed": confirmed}),
+                    server.adapter,
+                    save,
+                    lambda: server.adapter.start_ams_drying(
+                        ticket.temp_c,
+                        ticket.duration_h,
+                        human_pla_removed_confirmed=confirmed,
+                        has_external_24v_adapter=has_external_24v_adapter is True,
+                        rotate_tray=ticket.rotate_tray,
+                        ams_id=ticket.ams_id,
+                        profile=profile,
+                    ),
+                )
+            )
+    except (OSError, ValueError, AssetSecurityError) as exc:
+        return _submission_result(blocked("ticket_unavailable", str(exc)))
 
 
 def handle_app_capture_bed_snapshot(
@@ -1394,105 +1055,146 @@ def handle_app_capture_bed_snapshot(
     )
 
 
+def _control_print(
+    server: HarnessFastMCP,
+    project_id: str,
+    print_id: str,
+    action: Literal["resume", "stop", "skip"],
+    confirmed: bool,
+    *,
+    reason: str = "",
+    object_ids: list[int] | None = None,
+) -> types.CallToolResult:
+    """Bind every job-specific control to a confirmed, uniquely named attempt."""
+    key = {"resume": "resumed", "stop": "stopped", "skip": "skipped"}[action]
+    denied = {"allowed": False, key: False}
+    try:
+        project = resolve_strict_project_dir(server.repo_root, project_id)
+    except (AssetSecurityError, FileNotFoundError) as exc:
+        return error_result(str(exc), error_code="project_not_found", details=denied)
+    if not isinstance(confirmed, bool):
+        return error_result(
+            "Expected a boolean.", error_code="invalid_confirmation", details=denied
+        )
+    if action == "skip" and not isinstance(object_ids, list):
+        return error_result("Expected a list.", error_code="invalid_object_ids", details=denied)
+
+    try:
+        ticket = read_print_ticket(project, print_id)
+        tel = server.adapter.get_telemetry()
+        if not matches_print_job(ticket, tel):
+            raise TicketError("job_mismatch", "The printer has not confirmed this print job.")
+    except TicketError as exc:
+        return error_result(str(exc), error_code=exc.code, details=denied)
+
+    wd = server.get_watchdog(project_id=project.name, print_id=print_id)
+    cumulative: list[int] = []
+    if action == "resume":
+        gate = verify_resume_print(tel, human_issue_resolved_confirmed=confirmed)
+        event: Literal["print_resumed", "print_stopped", "objects_skipped"] = "print_resumed"
+    elif action == "stop":
+        gate = verify_stop_print(tel, confirm_cancel=confirmed)
+        event = "print_stopped"
+    else:
+        event = "objects_skipped"
+        gate, cumulative = verify_skip_objects(
+            tel,
+            ticket.plate_objects,
+            ticket.label_object_enabled,
+            object_ids or [],
+            human_skip_confirmed=confirmed,
+            already_skipped_ids=wd.get_status(live_telemetry=tel).skipped_object_ids if wd else [],
+        )
+    if not gate.allowed:
+        append_ledger(
+            project,
+            LedgerEntry(
+                event_type="print_blocked",
+                project_id=project.name,
+                actor="user",
+                ticket_id=print_id,
+                status="blocked",
+                summary=f"Blocked {action} for {print_id}",
+                details={"reasons": gate.reasons},
+            ),
+        )
+        return error_result(
+            "; ".join(gate.reasons),
+            error_code="print_control_blocked",
+            details={**denied, "ticket_id": print_id, "reasons": gate.reasons},
+        )
+
+    name = submitted_job_name(ticket)
+    try:
+        with flock_directory(project):
+            if read_print_ticket(project, print_id) != ticket:
+                raise TicketError("ticket_mismatch", "The ticket changed before dispatch.")
+            if action == "resume":
+                sent = server.adapter.resume_print(expected_job_name=name)
+            elif action == "stop":
+                sent = server.adapter.stop_print(expected_job_name=name)
+            else:
+                sent = server.adapter.skip_objects(cumulative, expected_job_name=name)
+    except TicketError as exc:
+        return error_result(str(exc), error_code=exc.code, details=denied)
+    except (RuntimeError, OSError, ValueError) as exc:
+        return error_result(
+            f"Check printer before retrying {action}: {exc}",
+            error_code="printer_adapter_error",
+            details=denied,
+        )
+
+    simulated = tel.mode is PrinterConnectionMode.MOCK
+    applied = simulated and sent
+    if applied and wd is not None:
+        if action == "resume":
+            wd.notify_resumed()
+        elif action == "stop":
+            wd.notify_stopped(reason=reason)
+        else:
+            wd.notify_objects_skipped(cumulative)
+
+    message = (
+        f"Simulated {action} for {print_id}."
+        if applied
+        else f"{action.capitalize()} request sent. Waiting for printer confirmation."
+        if sent
+        else f"{action.capitalize()} request declined. Check the printer."
+    )
+    append_ledger(
+        project,
+        LedgerEntry(
+            event_type=event if applied else "print_submission" if sent else "print_blocked",
+            project_id=project.name,
+            actor="user",
+            iteration=ticket.iteration,
+            ticket_id=print_id,
+            status="ok" if sent else "blocked",
+            summary=message,
+            details={"action": action, "reason": reason, "requested_object_ids": object_ids},
+        ),
+    )
+    result: dict[str, Any] = {
+        "ok": sent,
+        "allowed": sent,
+        key: applied,
+        "ticket_id": print_id,
+        "submission_status": "simulated" if applied else "submitted" if sent else "blocked",
+    }
+    if applied:
+        result["telemetry"] = server.adapter.get_telemetry().model_dump(mode="json")
+        if action == "skip":
+            result["skipped_object_ids"] = cumulative
+    return tool_result(message, result, is_error=not sent, enforce_model_cap=False)
+
+
 def handle_app_resume_print(
     server: HarnessFastMCP,
     project_id: str,
     print_id: str,
     human_issue_resolved_confirmed: bool = False,
 ) -> types.CallToolResult:
-    """Human-only physical print resume gate (app-only)."""
-    try:
-        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
-    except (AssetSecurityError, FileNotFoundError) as exc:
-        return error_result(str(exc), error_code="project_not_found")
-
-    clean_pid = print_id.strip()
-    if not PRINT_ID_RE.fullmatch(clean_pid):
-        return error_result(
-            f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001).",
-            error_code="invalid_print_id",
-        )
-    if not isinstance(human_issue_resolved_confirmed, bool):
-        return error_result(
-            "human_issue_resolved_confirmed must be a boolean.",
-            error_code="invalid_confirmation",
-            details={"allowed": False, "resumed": False},
-        )
-
-    tel = server.adapter.get_telemetry()
-    gate = verify_resume_print(
-        tel, human_issue_resolved_confirmed=human_issue_resolved_confirmed
-    )
-    if not gate.allowed:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="print_blocked",
-                project_id=proj_dir.name,
-                actor="user",
-                ticket_id=clean_pid,
-                status="blocked",
-                summary=f"Blocked print resume for {clean_pid}",
-                details={"reasons": gate.reasons},
-            ),
-        )
-        return tool_result(
-            "Print resume blocked: " + "; ".join(gate.reasons),
-            {
-                "ok": False,
-                "allowed": False,
-                "resumed": False,
-                "ticket_id": clean_pid,
-                "reasons": gate.reasons,
-            },
-            is_error=True,
-            enforce_model_cap=False,
-        )
-
-    try:
-        resumed = server.adapter.resume_print()
-    except (RuntimeError, OSError, ValueError, NotImplementedError) as exc:
-        return error_result(
-            f"Printer adapter failed resuming print: {exc}",
-            error_code="printer_adapter_error",
-            details={"allowed": False, "resumed": False, "ticket_id": clean_pid},
-        )
-
-    if resumed:
-        wd = server.get_watchdog(project_id=proj_dir.name, print_id=clean_pid)
-        if wd is not None:
-            wd.notify_resumed()
-
-    after_tel = server.adapter.get_telemetry()
-    append_ledger(
-        proj_dir,
-        LedgerEntry(
-            event_type="print_resumed",
-            project_id=proj_dir.name,
-            actor="user",
-            ticket_id=clean_pid,
-            status="ok" if resumed else "warn",
-            summary=(
-                f"Resumed print {clean_pid} after human confirmation"
-                if resumed
-                else f"Resume declined by printer for {clean_pid}"
-            ),
-            details={"printer_state": after_tel.state.value},
-        ),
-    )
-    return tool_result(
-        f"Print {clean_pid} resumed={resumed} (state={after_tel.state.value}).",
-        {
-            "ok": resumed,
-            "allowed": True,
-            "resumed": resumed,
-            "ticket_id": clean_pid,
-            "reasons": [],
-            "telemetry": after_tel.model_dump(mode="json"),
-        },
-        is_error=not resumed,
-        enforce_model_cap=False,
-    )
+    return _control_print(server, project_id, print_id, "resume", human_issue_resolved_confirmed)
 
 
 def handle_app_stop_print(
@@ -1502,109 +1204,7 @@ def handle_app_stop_print(
     confirm_cancel: bool = False,
     reason: str = "",
 ) -> types.CallToolResult:
-    """Human-only destructive print stop/cancel gate (app-only; requires confirm_cancel=True)."""
-    try:
-        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
-    except (AssetSecurityError, FileNotFoundError) as exc:
-        return error_result(str(exc), error_code="project_not_found")
-
-    clean_pid = print_id.strip()
-    if not PRINT_ID_RE.fullmatch(clean_pid):
-        return error_result(
-            f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001).",
-            error_code="invalid_print_id",
-        )
-    if not isinstance(confirm_cancel, bool):
-        return error_result(
-            "confirm_cancel must be a boolean.",
-            error_code="invalid_confirmation",
-            details={"allowed": False, "stopped": False},
-        )
-
-    tel = server.adapter.get_telemetry()
-    gate = verify_stop_print(tel, confirm_cancel=confirm_cancel)
-    if not gate.allowed:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="print_blocked",
-                project_id=proj_dir.name,
-                actor="user",
-                ticket_id=clean_pid,
-                status="blocked",
-                summary=f"Blocked print stop/cancel for {clean_pid}",
-                details={"reasons": gate.reasons},
-            ),
-        )
-        return tool_result(
-            "Print stop blocked: " + "; ".join(gate.reasons),
-            {
-                "ok": False,
-                "allowed": False,
-                "stopped": False,
-                "ticket_id": clean_pid,
-                "reasons": gate.reasons,
-            },
-            is_error=True,
-            enforce_model_cap=False,
-        )
-
-    try:
-        stopped = server.adapter.stop_print()
-    except (RuntimeError, OSError, ValueError, NotImplementedError) as exc:
-        return error_result(
-            f"Printer adapter failed stopping print: {exc}",
-            error_code="printer_adapter_error",
-            details={"allowed": False, "stopped": False, "ticket_id": clean_pid},
-        )
-
-    if stopped:
-        staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_pid / PrintFiles.STAGED_JSON
-        with flock_directory(proj_dir):
-            if staged_path.is_file():
-                try:
-                    existing = StagedPrintTicket.model_validate_json(
-                        staged_path.read_text(encoding="utf-8")
-                    )
-                    updated = existing.model_copy(update={"status": "cancelled"})
-                    atomic_write_text(staged_path, updated.model_dump_json(indent=2) + "\n")
-                except (OSError, ValidationError, ValueError):
-                    pass
-
-        wd = server.get_watchdog(project_id=proj_dir.name, print_id=clean_pid)
-        if wd is not None:
-            wd.notify_stopped(reason=reason)
-
-    after_tel = server.adapter.get_telemetry()
-    append_ledger(
-        proj_dir,
-        LedgerEntry(
-            event_type="print_stopped",
-            project_id=proj_dir.name,
-            actor="user",
-            ticket_id=clean_pid,
-            status="ok" if stopped else "warn",
-            summary=(
-                f"Stopped/cancelled print {clean_pid}"
-                if stopped
-                else f"Stop declined by printer for {clean_pid}"
-            ),
-            details={"reason": reason.strip(), "printer_state": after_tel.state.value},
-        ),
-    )
-    return tool_result(
-        f"Print {clean_pid} stopped={stopped} (state={after_tel.state.value}).",
-        {
-            "ok": stopped,
-            "allowed": True,
-            "stopped": stopped,
-            "ticket_id": clean_pid,
-            "reasons": [],
-            "telemetry": after_tel.model_dump(mode="json"),
-        },
-        is_error=not stopped,
-        enforce_model_cap=False,
-    )
+    return _control_print(server, project_id, print_id, "stop", confirm_cancel, reason=reason)
 
 
 def handle_app_skip_objects(
@@ -1614,142 +1214,8 @@ def handle_app_skip_objects(
     object_ids: list[int],
     human_skip_confirmed: bool = False,
 ) -> types.CallToolResult:
-    """Human-only plate object skip gate validated against ``slice_info.config`` (app-only)."""
-    try:
-        proj_dir = resolve_strict_project_dir(server.repo_root, project_id)
-    except (AssetSecurityError, FileNotFoundError) as exc:
-        return error_result(str(exc), error_code="project_not_found")
-
-    clean_pid = print_id.strip()
-    if not PRINT_ID_RE.fullmatch(clean_pid):
-        return error_result(
-            f"Invalid print_id {print_id!r}; expected pNNN (e.g. p001).",
-            error_code="invalid_print_id",
-        )
-    if not isinstance(human_skip_confirmed, bool):
-        return error_result(
-            "human_skip_confirmed must be a boolean.",
-            error_code="invalid_confirmation",
-            details={"allowed": False, "skipped": False},
-        )
-    if not isinstance(object_ids, list):
-        return error_result(
-            "object_ids must be a list of integer identify_id values.",
-            error_code="invalid_object_ids",
-            details={"allowed": False, "skipped": False},
-        )
-
-    staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_pid / PrintFiles.STAGED_JSON
-    if not staged_path.is_file():
-        return error_result(
-            f"Staged print ticket not found: {clean_pid}",
-            error_code="ticket_not_found",
-            details={"allowed": False, "skipped": False},
-        )
-    try:
-        ticket = StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-    except (OSError, ValidationError, ValueError) as exc:
-        return error_result(f"Corrupt staged print ticket: {exc}", error_code="corrupt_ticket")
-
-    if ticket.project_id != proj_dir.name:
-        return error_result(
-            f"Ticket project_id mismatch ({ticket.project_id!r} != {proj_dir.name!r})",
-            error_code="ticket_project_mismatch",
-            details={"allowed": False, "skipped": False},
-        )
-
-    label_enabled = ticket.label_object_enabled
-    plate_objects = list(ticket.plate_objects)
-    if not plate_objects:
-        plate_path = (proj_dir / ticket.plate_rel_path).resolve()
-        if plate_path.is_relative_to(proj_dir.resolve()) and plate_path.is_file():
-            extracted_label, extracted_objs = extract_plate_objects_from_3mf(plate_path)
-            if extracted_objs:
-                label_enabled = label_enabled or extracted_label
-                plate_objects = extracted_objs
-
-    tel = server.adapter.get_telemetry()
-    wd = server.get_watchdog(project_id=proj_dir.name, print_id=clean_pid)
-    wd_skipped = wd.get_status(live_telemetry=tel).skipped_object_ids if wd is not None else []
-    gate, cumulative_ids = verify_skip_objects(
-        tel,
-        plate_objects,
-        label_enabled,
-        object_ids,
-        human_skip_confirmed=human_skip_confirmed,
-        already_skipped_ids=wd_skipped,
-    )
-    if not gate.allowed:
-        append_ledger(
-            proj_dir,
-            LedgerEntry(
-                event_type="print_blocked",
-                project_id=proj_dir.name,
-                actor="user",
-                iteration=ticket.iteration,
-                ticket_id=clean_pid,
-                status="blocked",
-                summary=f"Blocked skip_objects for {clean_pid}",
-                details={"requested_object_ids": object_ids, "reasons": gate.reasons},
-            ),
-        )
-        return tool_result(
-            "Skip objects blocked: " + "; ".join(gate.reasons),
-            {
-                "ok": False,
-                "allowed": False,
-                "skipped": False,
-                "ticket_id": clean_pid,
-                "reasons": gate.reasons,
-            },
-            is_error=True,
-            enforce_model_cap=False,
-        )
-
-    try:
-        skipped = server.adapter.skip_objects(cumulative_ids)
-    except (RuntimeError, OSError, ValueError, NotImplementedError) as exc:
-        return error_result(
-            f"Printer adapter failed skipping objects: {exc}",
-            error_code="printer_adapter_error",
-            details={"allowed": False, "skipped": False, "ticket_id": clean_pid},
-        )
-
-    if skipped:
-        wd = server.get_watchdog(project_id=proj_dir.name, print_id=clean_pid)
-        if wd is not None:
-            wd.notify_objects_skipped(cumulative_ids)
-
-    after_tel = server.adapter.get_telemetry()
-    append_ledger(
-        proj_dir,
-        LedgerEntry(
-            event_type="objects_skipped",
-            project_id=proj_dir.name,
-            actor="user",
-            iteration=ticket.iteration,
-            ticket_id=clean_pid,
-            status="ok" if skipped else "warn",
-            summary=f"Skipped plate object(s) {sorted(set(object_ids))} on {clean_pid}",
-            details={
-                "requested_object_ids": sorted(set(object_ids)),
-                "skipped_object_ids": cumulative_ids,
-            },
-        ),
-    )
-    return tool_result(
-        f"Skipped plate objects {cumulative_ids} on {clean_pid}.",
-        {
-            "ok": skipped,
-            "allowed": True,
-            "skipped": skipped,
-            "ticket_id": clean_pid,
-            "skipped_object_ids": cumulative_ids,
-            "reasons": [],
-            "telemetry": after_tel.model_dump(mode="json"),
-        },
-        is_error=not skipped,
-        enforce_model_cap=False,
+    return _control_print(
+        server, project_id, print_id, "skip", human_skip_confirmed, object_ids=object_ids
     )
 
 
@@ -1890,8 +1356,8 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
     )
     def tool_stage_ams_dry(
         target_material: str,
-        temp_c: float,
-        duration_h: float,
+        temp_c: DryTemperature,
+        duration_h: DryDuration,
         ams_id: int | None = None,
         project_id: str | None = None,
         rotate_tray: bool = False,
@@ -2009,12 +1475,20 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         project_id: str,
         print_id: str,
         checklist_ack: dict[str, Any],
+        iteration: str,
+        view_id: str,
+        view_revision: str,
+        plate_sha256: str,
     ) -> types.CallToolResult:
         return handle_app_start_print(
             server,
             project_id=project_id,
             print_id=print_id,
             checklist_ack=checklist_ack,
+            iteration=iteration,
+            view_id=view_id,
+            view_revision=view_revision,
+            plate_sha256=plate_sha256,
         )
 
     @server.tool(
@@ -2027,16 +1501,18 @@ def register_printer_tools(server: HarnessFastMCP) -> None:
         meta=APP_ONLY_META,
     )
     def tool_app_start_ams_drying(
-        temp_c: float,
-        duration_h: float,
-        human_pla_removed_confirmed: bool = False,
-        has_external_24v_adapter: bool = False,
-        rotate_tray: bool = False,
-        ams_id: int | None = None,
+        ticket_id: str,
+        temp_c: DryTemperature,
+        duration_h: DryDuration,
+        human_pla_removed_confirmed: Annotated[bool, Field(strict=True)] = False,
+        has_external_24v_adapter: Annotated[bool, Field(strict=True)] = False,
+        rotate_tray: Annotated[bool, Field(strict=True)] = False,
+        ams_id: Annotated[int, Field(strict=True)] | None = None,
         project_id: str | None = None,
     ) -> types.CallToolResult:
         return handle_app_start_ams_drying(
             server,
+            ticket_id=ticket_id,
             temp_c=temp_c,
             duration_h=duration_h,
             human_pla_removed_confirmed=human_pla_removed_confirmed,

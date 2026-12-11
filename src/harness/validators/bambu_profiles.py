@@ -30,6 +30,7 @@ from harness.contracts import (
     MAX_AMS_SLOT,
     CalibrationProfile,
     MaterialCalibration,
+    is_valid_ams_slot,
     normalize_material_id,
 )
 from harness.mesh.threemf import MAX_XML_BYTES as _MAX_XML_BYTES
@@ -578,22 +579,20 @@ def select_bambu_filament_profile(
     """Choose the matching bundled P2S filament profile name for ``material_label``."""
     prof_index = index if index is not None else index_bambu_profiles(profiles_root)
     norm = normalize_material_id(material_label)
-    candidates: list[str]
-    if norm == "petg_cf" or ("petg" in norm and "cf" in norm):
-        candidates = [P2S_FILAMENT_PETG_CF_PROFILE, P2S_FILAMENT_PETG_PROFILE]
-    elif "petg" in norm:
-        candidates = [P2S_FILAMENT_PETG_PROFILE, P2S_FILAMENT_PETG_CF_PROFILE]
-    elif "tpu" in norm:
-        candidates = [P2S_FILAMENT_TPU_PROFILE, "Bambu TPU 95A @BBL P2S"]
-    elif "pla" in norm and "cf" in norm:
-        candidates = [P2S_FILAMENT_PLA_CF_PROFILE, P2S_FILAMENT_PLA_PROFILE]
-    else:
-        candidates = [P2S_FILAMENT_PLA_PROFILE]
-
+    candidates = {
+        "pla_basic": (P2S_FILAMENT_PLA_PROFILE,),
+        "pla_cf": (P2S_FILAMENT_PLA_CF_PROFILE,),
+        "petg": (P2S_FILAMENT_PETG_PROFILE,),
+        "petg_basic": (P2S_FILAMENT_PETG_PROFILE,),
+        "petg_cf": (P2S_FILAMENT_PETG_CF_PROFILE,),
+        "tpu": (P2S_FILAMENT_TPU_PROFILE, "Bambu TPU 95A @BBL P2S"),
+    }.get(norm)
+    if not candidates:
+        raise ValueError(f"Unsupported P2S filament material: {material_label!r}")
     for cand in candidates:
         if prof_index.contains("filament", cand):
             return cand
-    return P2S_FILAMENT_PLA_PROFILE
+    raise FileNotFoundError(f"No matching P2S filament profile for {material_label!r}")
 
 
 def resolve_bambu_bed_type(plate_type: str | None) -> tuple[str, str, str]:
@@ -625,15 +624,17 @@ def normalize_hex_color(raw: str | None) -> str | None:
 def inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list[str]]:
     """Inspect ``model_settings.config`` & ``project_settings.config`` for AMS slot hints."""
     if not threemf_path.is_file() or not zipfile.is_zipfile(threemf_path):
-        return 1, [], []
+        raise ValueError(f"Invalid 3MF input: {threemf_path.name}")
     max_slot = 1
     fil_types: list[str] = []
     fil_colors: list[str] = []
     try:
         with zipfile.ZipFile(threemf_path, "r") as zf:
             names = zf.namelist()
-            if any(not _is_safe_zip_member(n) for n in names):
-                return 1, [], []
+            if any(not _is_safe_zip_member(n) for n in names) or len(
+                {name.lower() for name in names}
+            ) != len(names):
+                raise ValueError("Unsafe or duplicate 3MF member")
             ms_name = next(
                 (n for n in names if n.lower() == "metadata/model_settings.config"), None
             )
@@ -647,10 +648,9 @@ def inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list
                 for meta in ms_root.iter("metadata"):
                     if (meta.attrib.get("key") or "").strip().lower() == "extruder":
                         raw_val = meta.attrib.get("value")
-                        try:
-                            slot = round(float(raw_val.strip())) if raw_val is not None else 0
-                        except ValueError:
-                            slot = 0
+                        slot = int(raw_val or "0")
+                        if not is_valid_ams_slot(slot):
+                            raise ValueError(f"Invalid extruder index {raw_val!r}")
                         # Only multi-AMS slots 1..16 expand filament profile counts;
                         # external vt_tray=254 maps onto filament index 1 inside Bambu Studio.
                         if 1 <= slot <= MAX_AMS_SLOT and slot > max_slot:
@@ -670,26 +670,21 @@ def inspect_3mf_filament_hints(threemf_path: Path) -> tuple[int, list[str], list
                 ps_data = json.loads(
                     _read_zip_member_bounded(zf, ps_name, _MAX_XML_BYTES).decode("utf-8")
                 )
-                if isinstance(ps_data, dict):
-                    raw_types = ps_data.get("filament_type")
-                    if isinstance(raw_types, list):
-                        fil_types = [
-                            str(v).strip() for v in raw_types[:MAX_AMS_SLOT] if str(v).strip()
-                        ]
-                    raw_colors = ps_data.get("filament_colour")
-                    if isinstance(raw_colors, list):
-                        fil_colors = [
-                            str(v).strip() for v in raw_colors[:MAX_AMS_SLOT] if str(v).strip()
-                        ]
-    except (
-        ET.ParseError,
-        zipfile.BadZipFile,
-        zlib.error,
-        ValueError,
-        OSError,
-        json.JSONDecodeError,
-    ):
-        return 1, [], []
+                if not isinstance(ps_data, dict):
+                    raise ValueError("Invalid 3MF project settings")
+                if "filament_type" in ps_data:
+                    raw_types = ps_data["filament_type"]
+                    if not isinstance(raw_types, list) or not (
+                        max_slot <= len(raw_types) <= MAX_AMS_SLOT
+                    ):
+                        raise ValueError("Missing or invalid filament_type assignment")
+                    # Preserve indices even when a slot is empty.
+                    fil_types = [str(v or "").strip() for v in raw_types]
+                raw_colors = ps_data.get("filament_colour")
+                if isinstance(raw_colors, list):
+                    fil_colors = [str(v or "").strip() for v in raw_colors[:MAX_AMS_SLOT]]
+    except (ET.ParseError, zipfile.BadZipFile, zlib.error) as exc:
+        raise ValueError(f"Invalid 3MF material settings: {exc}") from exc
     return max_slot, fil_types, fil_colors
 
 
@@ -703,8 +698,6 @@ def _lookup_material_calibration(
     norm = normalize_material_id(material_label)
     if norm in profile.materials:
         return profile.materials[norm]
-    if norm == "pla_plus" and "pla_basic" in profile.materials:
-        return profile.materials["pla_basic"]
     return None
 
 
@@ -897,12 +890,8 @@ def prepare_bambu_p2s_profile_args(
 
     filament_cfgs: list[dict[str, Any]] = []
     for slot_idx in range(1, slot_count + 1):
-        default_mat, default_col = profile_slots.get(slot_idx, ("PLA", "#94A3B8"))
-        mat_label = (
-            model_types[slot_idx - 1]
-            if slot_idx - 1 < len(model_types) and model_types[slot_idx - 1]
-            else default_mat
-        )
+        default_mat, default_col = profile_slots.get(slot_idx, ("", "#94A3B8"))
+        mat_label = model_types[slot_idx - 1] if slot_idx - 1 < len(model_types) else default_mat
         raw_col = (
             model_colors[slot_idx - 1]
             if slot_idx - 1 < len(model_colors) and model_colors[slot_idx - 1]
@@ -977,6 +966,17 @@ def prepare_bambu_p2s_profile_args(
         if overrides is not None:
             for extra_k, extra_v in overrides.extra_filament.items():
                 _set_profile_value(fil_cfg, extra_k, extra_v, as_list=True)
+
+        expected = normalize_material_id(mat_label).removesuffix("_basic")
+        raw_types = fil_cfg.get("filament_type")
+        actual = raw_types if isinstance(raw_types, list) else [raw_types]
+        if not actual or any(
+            normalize_material_id(str(token)).removesuffix("_basic") != expected for token in actual
+        ):
+            raise ValueError(
+                f"Slot {slot_idx}: expected {mat_label!r}, profile {fil_profile_name!r} "
+                f"declares {raw_types!r}."
+            )
 
         filament_cfgs.append(fil_cfg)
 

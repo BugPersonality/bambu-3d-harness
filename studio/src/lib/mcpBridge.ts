@@ -12,6 +12,9 @@ import type {
   StudioStatePayload,
 } from "../types/studio";
 
+import { isDigest, type ViewSelection } from "../state/selection";
+import { validDryDuration, validDryTemperature } from "./amsInterlock";
+
 export interface StandaloneQueryConfig {
   mode: "studio" | "render-pack";
   assetBase: string;
@@ -179,7 +182,8 @@ export class StandaloneHttpTransport {
       throw new Error(`StandaloneHttpTransport requires loopback http origin, got: ${baseUrl}`);
     }
     this.baseUrl = normalized;
-    this.fetchFn = options?.fetchImpl ?? fetch;
+    // Native browser fetch rejects a transport instance as its receiver.
+    this.fetchFn = options?.fetchImpl ?? fetch.bind(globalThis);
     this.onAuthChange = options?.onAuthChange;
   }
 
@@ -209,8 +213,8 @@ export class StandaloneHttpTransport {
         expires_in_s?: number;
       };
       this.setAuthStatus({
-        available: Boolean(data.standalone_auth_available),
-        unlocked: Boolean(data.unlocked),
+        available: data.standalone_auth_available === true,
+        unlocked: data.unlocked === true,
         expiresInS: typeof data.expires_in_s === "number" ? data.expires_in_s : 0,
       });
       return this.getAuthStatus();
@@ -393,7 +397,7 @@ function applyHostContextStyles(ctx: McpUiHostContext | undefined): void {
 }
 
 export function extractStructuredPayload(result: unknown): StudioStatePayload | null {
-  if (!result || typeof result !== "object") return null;
+  if (!result || typeof result !== "object" || ("isError" in result && result.isError)) return null;
   const obj = result as Record<string, unknown>;
   const sc = obj.structuredContent;
   if (sc && typeof sc === "object" && "artifacts" in (sc as Record<string, unknown>)) {
@@ -466,7 +470,34 @@ interface RawAppToolCallResult {
   structuredContent?: Record<string, unknown>;
 }
 
+function printControlResult(
+  call: RawAppToolCallResult,
+  flag: "paused" | "resumed" | "stopped" | "skipped",
+  ticketId?: string
+) {
+  const sc = call.structuredContent;
+  const accepted = call.called && !call.isError && sc?.ok === true &&
+    (ticketId === undefined || (sc.allowed === true && sc.ticket_id === ticketId));
+  if (accepted && sc.submission_status === "submitted" && sc[flag] === false) {
+    return { ok: true, message: "Request sent. Waiting for printer confirmation.", structuredContent: sc };
+  }
+  if (accepted && sc.submission_status === "simulated" && sc[flag] === true) {
+    return { ok: true, message: "Simulation only. No hardware action.", structuredContent: sc };
+  }
+  return {
+    ok: false,
+    message: (call.isError && call.text) || "Request unconfirmed. Check printer status before retrying.",
+    structuredContent: sc,
+  };
+}
+
+function matchesView(sc: Record<string, unknown> | undefined, target: ViewSelection) {
+  return sc?.iteration === target.iteration && sc.view_id === target.view_id &&
+    sc.view_revision === target.view_revision;
+}
+
 export class StudioMcpBridge {
+  private readonly submissions = new Set<string>();
   private app: App | null = null;
   private connected = false;
   private initSeq = 0;
@@ -624,9 +655,6 @@ export class StudioMcpBridge {
       if (seq !== this.initSeq) return;
       const payload = extractStructuredPayload(result);
       if (payload) {
-        if (payload.asset_base_url) {
-          this.lastAssetBase = payload.asset_base_url.replace(/\/+$/, "");
-        }
         callbacks.onStatePayload(payload);
       }
     };
@@ -703,6 +731,21 @@ export class StudioMcpBridge {
     name: string,
     args: Record<string, unknown>
   ): Promise<RawAppToolCallResult> {
+    try {
+      return await this.invokeTool(name, args);
+    } catch (error) {
+      return {
+        called: true,
+        isError: true,
+        text: error instanceof Error ? error.message : "Server response unavailable",
+      };
+    }
+  }
+
+  private async invokeTool(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<RawAppToolCallResult> {
     if (this.customToolCaller) {
       const params = this.iframeTransport.buildToolCallParams(name, args);
       const res = await this.customToolCaller({ name: params.name, arguments: params.arguments });
@@ -720,6 +763,10 @@ export class StudioMcpBridge {
       return this.standaloneTransport.callAppTool(name, args);
     }
     return { called: false, isError: true, text: "" };
+  }
+
+  acceptAssetBase(payload: StudioStatePayload) {
+    if (payload.asset_base_url) this.lastAssetBase = payload.asset_base_url.replace(/\/+$/, "");
   }
 
   resolveAssetUrl(
@@ -752,11 +799,8 @@ export class StudioMcpBridge {
         "app_get_studio_state",
         args
       );
-      const payload = extractStructuredPayload(result);
-      if (payload?.asset_base_url) {
-        this.lastAssetBase = payload.asset_base_url.replace(/\/+$/, "");
-      }
-      return payload;
+      signal?.throwIfAborted();
+      return extractStructuredPayload(result);
     }
 
     const base = this.lastAssetBase || this.queryConfig.assetBase;
@@ -770,9 +814,7 @@ export class StudioMcpBridge {
       throw new Error(`GET /api/studio-state failed (${res.status})`);
     }
     const data = (await res.json()) as StudioStatePayload;
-    if (data.asset_base_url) {
-      this.lastAssetBase = data.asset_base_url.replace(/\/+$/, "");
-    }
+    signal?.throwIfAborted();
     return data;
   }
 
@@ -812,7 +854,7 @@ export class StudioMcpBridge {
         rel_path: relPath,
       });
       const dataB64 = call.structuredContent?.data_b64;
-      if (call.called && typeof dataB64 === "string" && dataB64.length > 0) {
+      if (call.called && !call.isError && typeof dataB64 === "string" && dataB64.length > 0) {
         const binaryStr = atob(dataB64);
         const bytes = new Uint8Array(binaryStr.length);
         for (let i = 0; i < binaryStr.length; i++) {
@@ -828,114 +870,100 @@ export class StudioMcpBridge {
   async saveFeedbackPin(params: {
     project_id: string;
     iteration: string;
-    pin: FeedbackPin;
+    pin: Omit<FeedbackPin, "pin_number">;
     screenshot_png_b64?: string | null;
     summary?: string;
-  }): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    const args: Record<string, unknown> = {
-      project_id: params.project_id,
-      iteration: params.iteration,
-      pin: params.pin,
-    };
-    if (params.screenshot_png_b64) args.screenshot_png_b64 = params.screenshot_png_b64;
-    if (params.summary) args.summary = params.summary;
-
-    const call = await this.callAppTool("app_save_feedback_pin", args);
-    if (!call.called) {
-      return {
-        ok: true,
-        message: "Pin recorded locally (standalone preview — connect via Antigravity MCP to persist).",
-      };
-    }
-    return {
-      ok: !call.isError,
-      message: call.text || (call.isError ? "Failed to save feedback pin" : "Feedback pin saved"),
-      structuredContent: call.structuredContent,
-    };
-  }
-
-  async openInBambuStudio(
-    projectId: string,
-    iteration: string,
-    filename = "model.3mf"
-  ): Promise<{ ok: boolean; message: string }> {
-    const call = await this.callAppTool("app_open_in_bambu_studio", {
-      project_id: projectId,
-      iteration,
-      filename,
-    });
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Bambu Studio launch requires Antigravity MCP connection.",
-      };
-    }
-    const sc = call.structuredContent as { ok?: boolean; opened?: boolean } | undefined;
-    const ok = !call.isError && sc?.ok !== false && sc?.opened !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "Opened in Bambu Studio" : "Bambu Studio unavailable"),
-    };
-  }
-
-  async startPrint(
-    projectId: string,
-    printId: string,
-    checklistAck: PrintChecklistAck
-  ): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    const call = await this.callAppTool("app_start_print", {
-      project_id: projectId,
-      print_id: printId,
-      checklist_ack: checklistAck,
-    });
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Physical print execution requires Antigravity MCP host connection.",
-      };
-    }
+  }) {
+    const call = await this.callAppTool("app_save_feedback_pin", { ...params });
     const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false;
+    const n = sc?.pin_number;
+    const pinNumber = !call.isError && sc?.ok === true &&
+      sc.iteration === params.iteration && sc.view_id === params.pin.view_id &&
+      sc.view_revision === params.pin.view_revision &&
+      typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : null;
+    return {
+      pinNumber,
+      message: pinNumber
+        ? `Saved pin #${pinNumber} · ${params.iteration} · ${params.pin.view_id}`
+        : (call.isError && call.text) || "Pin save unconfirmed. Unlock Studio and refresh before retrying.",
+    };
+  }
+
+  async openInBambuStudio(target: ViewSelection) {
+    if (!isDigest(target.view_revision) || target.view_id === "assembly") {
+      return { ok: false, message: "Choose an individual plate and refresh its preview." };
+    }
+    const call = await this.callAppTool("app_open_in_bambu_studio", { ...target });
+    const sc = call.structuredContent;
+    const ok = !call.isError && sc?.opened === true && sc.ok === true && matchesView(sc, target);
     return {
       ok,
-      message: call.text || (ok ? "Print started" : "Print blocked"),
-      structuredContent: sc,
+      message: ok ? `Opened ${target.iteration} · ${target.view_id} in Bambu Studio`
+        : (call.isError && call.text) || "Opening unconfirmed. Refresh the selected plate.",
     };
+  }
+
+  private async submit(
+    name: "app_start_print" | "app_start_ams_drying",
+    args: Record<string, unknown>,
+    ticketId: string,
+    target?: ViewSelection,
+  ) {
+    if (!ticketId) return { ok: false, message: "Stage a ticket first." };
+    const key = JSON.stringify([name, args.project_id, ticketId]);
+    if (this.submissions.has(key)) {
+      return { ok: false, message: "Already requested. Check device status before doing anything else." };
+    }
+    this.submissions.add(key);
+    const call = await this.callAppTool(name, args);
+    const sc = call.structuredContent;
+    if (!call.called || sc?.error === "ui_session_locked" ||
+        (sc?.allowed === false && !sc.submission_status)) {
+      this.submissions.delete(key);
+      return { ok: false, message: (call.isError && call.text) || "Request blocked. Check the connection and ticket." };
+    }
+    if (!call.isError && sc?.ok === true && sc.allowed === true && sc.ticket_id === ticketId &&
+        (!target || (matchesView(sc, target) && sc.plate_sha256 === args.plate_sha256))) {
+      if (sc.submission_status === "submitted") {
+        return { ok: true, message: `${ticketId} submitted. Verify the start on the device.` };
+      }
+      if (sc.submission_status === "simulated") {
+        return { ok: true, message: `${ticketId} simulated. No hardware action.` };
+      }
+    }
+    // A timeout or incomplete response can follow a successful dispatch. Never replay it.
+    return {
+      ok: false,
+      message: `${ticketId} unconfirmed. Check device status before retrying. ${call.isError ? call.text : ""}`,
+    };
+  }
+
+  async startPrint(target: ViewSelection, printId: string, plateHash: string, checklist: PrintChecklistAck) {
+    if (target.view_id !== "default" || !target.project_id || !target.iteration || !printId ||
+        !isDigest(plateHash) || !isDigest(target.view_revision) ||
+        checklist.bed_clear_confirmed !== true || checklist.plate_clean_and_correct !== true ||
+        checklist.material_and_ventilation_ok !== true || checklist.nozzle_and_preview_verified !== true) {
+      return { ok: false, message: "Select a single plate prepared for direct printing." };
+    }
+    return this.submit("app_start_print", {
+      ...target, print_id: printId, plate_sha256: plateHash, checklist_ack: checklist,
+    }, printId, target);
   }
 
   async startAmsDrying(params: {
+    ticket_id: string;
     temp_c: number;
     duration_h: number;
     human_pla_removed_confirmed: boolean;
     has_external_24v_adapter: boolean;
     rotate_tray: boolean;
     ams_id?: number;
-    project_id?: string | null;
-  }): Promise<{ ok: boolean; message: string; structuredContent?: Record<string, unknown> }> {
-    const args: Record<string, unknown> = {
-      temp_c: params.temp_c,
-      duration_h: params.duration_h,
-      human_pla_removed_confirmed: params.human_pla_removed_confirmed,
-      has_external_24v_adapter: params.has_external_24v_adapter,
-      rotate_tray: params.rotate_tray,
-      ams_id: params.ams_id ?? 0,
-    };
-    if (params.project_id) args.project_id = params.project_id;
-
-    const call = await this.callAppTool("app_start_ams_drying", args);
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "AMS 2 Pro drying requires Antigravity MCP host connection.",
-      };
+    project_id: string | null;
+  }) {
+    if (!validDryTemperature(params.temp_c) || !validDryDuration(params.duration_h)) {
+      return { ok: false, message: "Use whole degrees (30–65 °C) and hours (1–24 h)." };
     }
-    const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "AMS drying started" : "AMS drying blocked"),
-      structuredContent: sc,
-    };
+    return this.submit("app_start_ams_drying", { ...params }, params.ticket_id);
   }
 
   async captureBedSnapshot(
@@ -951,9 +979,9 @@ export class StudioMcpBridge {
       return { ok: false, message: "Bed snapshot requires Antigravity MCP host connection." };
     }
     const sc = call.structuredContent as
-      | { ok?: boolean; rel_url?: string; snapshot_url?: string; url?: string }
+      | { ok?: boolean; captured?: boolean; rel_url?: string; snapshot_url?: string; url?: string }
       | undefined;
-    const ok = !call.isError && sc?.ok !== false;
+    const ok = !call.isError && sc?.ok === true && sc.captured === true;
     return {
       ok,
       message: call.text || (ok ? "Bed snapshot updated" : "Failed to capture bed snapshot"),
@@ -971,19 +999,7 @@ export class StudioMcpBridge {
     if (projectId) args.project_id = projectId;
 
     const call = await this.callAppTool("app_pause_print", args);
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Pausing an active print requires Antigravity MCP or Touch ID standalone session.",
-      };
-    }
-    const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.paused !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "Print paused" : "Failed to pause print"),
-      structuredContent: sc,
-    };
+    return printControlResult(call, "paused");
   }
 
   async resumePrint(
@@ -1002,19 +1018,7 @@ export class StudioMcpBridge {
       print_id: printId,
       human_issue_resolved_confirmed: true,
     });
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Resuming a physical print requires Antigravity MCP host connection.",
-      };
-    }
-    const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.resumed !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "Print resumed" : "Print resume blocked"),
-      structuredContent: sc,
-    };
+    return printControlResult(call, "resumed", printId);
   }
 
   async stopPrint(
@@ -1035,19 +1039,7 @@ export class StudioMcpBridge {
       confirm_cancel: true,
       reason,
     });
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Stopping a physical print requires Antigravity MCP host connection.",
-      };
-    }
-    const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.stopped !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "Print stopped" : "Print stop blocked"),
-      structuredContent: sc,
-    };
+    return printControlResult(call, "stopped", printId);
   }
 
   async skipObjects(
@@ -1077,19 +1069,7 @@ export class StudioMcpBridge {
       object_ids: cleanIds,
       human_skip_confirmed: true,
     });
-    if (!call.called) {
-      return {
-        ok: false,
-        message: "Skipping plate objects requires Antigravity MCP host connection.",
-      };
-    }
-    const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.allowed !== false && sc?.skipped !== false;
-    return {
-      ok,
-      message: call.text || (ok ? "Selected objects skipped" : "Skip objects blocked"),
-      structuredContent: sc,
-    };
+    return printControlResult(call, "skipped", printId);
   }
 
   async setChamberLight(
@@ -1107,7 +1087,7 @@ export class StudioMcpBridge {
       };
     }
     const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false;
+    const ok = !call.isError && sc?.ok === true && sc.chamber_light_on === on;
     return {
       ok,
       message:
@@ -1139,7 +1119,7 @@ export class StudioMcpBridge {
       };
     }
     const sc = call.structuredContent;
-    const ok = !call.isError && sc?.ok !== false && sc?.acknowledged !== false;
+    const ok = !call.isError && sc?.ok !== false && sc?.acknowledged === true;
     return {
       ok,
       message: call.text || (ok ? "Watchdog alert dismissed" : "Failed to dismiss alert"),

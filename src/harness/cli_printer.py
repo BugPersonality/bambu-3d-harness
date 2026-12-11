@@ -30,24 +30,18 @@ from pathlib import Path
 from typing import Any
 
 from PIL import Image
-from pydantic import ValidationError
 
 from harness.config import (
     KEYCHAIN_SERVICE_NAME,
     P2S_FTPS_PORT,
-    PRINT_ID_RE,
     STUDIO_LOOPBACK_HOST,
-    PrintFiles,
-    ProjectFiles,
 )
 from harness.contracts import (
     LedgerEntry,
     PrintChecklistAck,
-    ProjectPhase,
-    StagedPrintTicket,
-    utc_now,
 )
-from harness.io_atomic import atomic_write_text, flock_directory
+from harness.io_atomic import atomic_write_text
+from harness.printer.base import PrinterAdapter
 from harness.printer.ftps import ImplicitFTP_TLS, probe_emmc_upload_dir
 from harness.printer.keychain import CredentialStore, MacOSKeychainStore, PrinterCredentials
 from harness.printer.local_auth import (
@@ -55,8 +49,15 @@ from harness.printer.local_auth import (
     LocalAuthVerifier,
     default_local_auth_verifier,
 )
+from harness.printer.submission import (
+    TicketError,
+    blocked,
+    print_selection,
+    read_print_ticket,
+    submit_print,
+)
 from harness.printer.telemetry import redact_secrets
-from harness.project import append_ledger, load_project_state, resolve_project_dir
+from harness.project import append_ledger, resolve_project_dir
 
 InputPromptFn = Callable[[str], str]
 SecretPromptFn = Callable[[str], str]
@@ -742,26 +743,11 @@ def run_printer_execute(
     """Touch-ID-gated CLI execution of a staged print ticket using canonical safety gates."""
     proj_dir = resolve_project_dir(args.project, repo_root=repo_root)
     clean_pid = str(args.print_id).strip()
-    if not PRINT_ID_RE.fullmatch(clean_pid):
-        raise ValueError(f"Invalid print_id {args.print_id!r}; expected pNNN (e.g. p001)")
-
-    staged_path = proj_dir / ProjectFiles.PRINTS_DIR / clean_pid / PrintFiles.STAGED_JSON
-    if not staged_path.is_file():
-        raise FileNotFoundError(f"Staged print ticket not found: {staged_path}")
-
     try:
-        ticket = StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-    except (OSError, ValidationError, ValueError) as exc:
-        raise ValueError(f"Corrupt staged print ticket {staged_path}: {exc}") from None
-
-    if ticket.project_id != proj_dir.name:
-        raise ValueError(
-            f"Ticket project_id mismatch ({ticket.project_id!r} != {proj_dir.name!r})"
-        )
-
-    plate_path = (proj_dir / ticket.plate_rel_path).resolve()
-    if not plate_path.is_relative_to(proj_dir.resolve()):
-        raise ValueError(f"Staged plate path escapes project root: {ticket.plate_rel_path!r}")
+        ticket = read_print_ticket(proj_dir, clean_pid)
+    except TicketError as exc:
+        _emit(blocked(exc.code, str(exc)), as_json=args.as_json, text=str(exc))
+        return 2
 
     if ticket.status != "staged":
         not_staged_msg = (
@@ -858,6 +844,9 @@ def run_printer_execute(
         action="cli_execute_print",
         project_id=proj_dir.name,
         ticket_id=ticket.ticket_id,
+        iteration=ticket.iteration,
+        view_id=ticket.view_id,
+        view_revision=ticket.view_revision,
         material=material_str,
         estimated_time_s=ticket.estimated_time_s,
         total_weight_g=ticket.total_weight_g,
@@ -891,8 +880,10 @@ def run_printer_execute(
         _emit(payload, as_json=args.as_json, text=f"Touch ID approval failed: {auth_res.reason}")
         return 2
 
-    adapter: Any = None
-    try:
+    adapter: PrinterAdapter | None = None
+
+    def open_adapter() -> PrinterAdapter:
+        nonlocal adapter
         if adapter_factory is not None:
             adapter = adapter_factory()
         elif args.mock:
@@ -914,123 +905,21 @@ def run_printer_execute(
                 if adapter.get_telemetry().online:
                     break
                 time.sleep(0.05)
+        if adapter is None:
+            raise RuntimeError("Adapter unavailable")
+        return adapter
 
-        old_phase: ProjectPhase | None = None
-        started_ticket: StagedPrintTicket | None = None
-        with flock_directory(proj_dir):
-            cur_ticket = StagedPrintTicket.model_validate_json(
-                staged_path.read_text(encoding="utf-8")
-            )
-            if cur_ticket.status != "staged":
-                reasons = [
-                    f"Ticket {cur_ticket.ticket_id} changed status to {cur_ticket.status!r}."
-                ]
-                payload = {
-                    "ok": False,
-                    "allowed": False,
-                    "started": False,
-                    "ticket_id": cur_ticket.ticket_id,
-                    "error": "ticket_not_staged",
-                    "reasons": reasons,
-                }
-                _emit(payload, as_json=args.as_json, text=f"Print blocked: {reasons[0]}")
-                return 2
-
-            gate = adapter.start_print(cur_ticket, plate_path, ack, raise_on_block=False)
-            if not gate.allowed:
-                append_ledger(
-                    proj_dir,
-                    LedgerEntry(
-                        event_type="print_blocked",
-                        project_id=proj_dir.name,
-                        actor="user",
-                        iteration=cur_ticket.iteration,
-                        ticket_id=cur_ticket.ticket_id,
-                        status="blocked",
-                        artifact_sha256=cur_ticket.plate_sha256,
-                        summary=f"CLI execute blocked by safety gate for {cur_ticket.ticket_id}",
-                        details={"reasons": gate.reasons, "warnings": gate.warnings},
-                    ),
-                )
-                payload = {
-                    "ok": False,
-                    "allowed": False,
-                    "started": False,
-                    "ticket_id": cur_ticket.ticket_id,
-                    "error": "safety_gate_blocked",
-                    "reasons": gate.reasons,
-                    "warnings": gate.warnings,
-                }
-                _emit(
-                    payload,
-                    as_json=args.as_json,
-                    text="Print blocked by safety gate: " + "; ".join(gate.reasons),
-                )
-                return 2
-
-            started_ticket = cur_ticket.model_copy(update={"status": "started"})
-            atomic_write_text(staged_path, started_ticket.model_dump_json(indent=2) + "\n")
-            cur_state = load_project_state(proj_dir)
-            old_phase = cur_state.phase
-            if old_phase is not ProjectPhase.PRINT:
-                updated_state = cur_state.model_copy(
-                    update={"phase": ProjectPhase.PRINT, "updated_at": utc_now()}
-                )
-                atomic_write_text(
-                    proj_dir / ProjectFiles.STATE,
-                    updated_state.model_dump_json(indent=2) + "\n",
-                )
-
-        assert started_ticket is not None
-        if old_phase is not None and old_phase is not ProjectPhase.PRINT:
-            append_ledger(
-                proj_dir,
-                LedgerEntry(
-                    event_type="phase_changed",
-                    project_id=proj_dir.name,
-                    actor="user",
-                    iteration=started_ticket.iteration,
-                    status="ok",
-                    summary=f"Started physical print {started_ticket.ticket_id} via CLI (Touch ID)",
-                    details={"from": old_phase.value, "to": ProjectPhase.PRINT.value},
-                ),
-            )
-        append_ledger(
+    try:
+        result = submit_print(
             proj_dir,
-            LedgerEntry(
-                event_type="print_started",
-                project_id=proj_dir.name,
-                actor="user",
-                iteration=started_ticket.iteration,
-                ticket_id=started_ticket.ticket_id,
-                status="ok",
-                artifact_sha256=started_ticket.plate_sha256,
-                summary=(
-                    f"Started print {started_ticket.ticket_id} ({started_ticket.iteration}) "
-                    "via Touch-ID CLI"
-                ),
-                details={"warnings": gate.warnings, "via": "cli_execute"},
-            ),
+            open_adapter,
+            clean_pid,
+            ack,
+            selection=print_selection(ticket),
+            approved_ticket=ticket,
         )
-        post_tel = adapter.get_telemetry()
-        payload = {
-            "ok": True,
-            "allowed": True,
-            "started": True,
-            "ticket_id": started_ticket.ticket_id,
-            "warnings": gate.warnings,
-            "ticket": started_ticket.model_dump(mode="json"),
-            "telemetry": post_tel.model_dump(mode="json"),
-        }
-        _emit(
-            payload,
-            as_json=args.as_json,
-            text=(
-                f"Print {started_ticket.ticket_id} started on Bambu P2S "
-                f"(SHA-256 & Touch ID verified, state={post_tel.state.value})."
-            ),
-        )
-        return 0
+        _emit(result, as_json=args.as_json, text=result["message"])
+        return 0 if result["ok"] else 2
     finally:
         if adapter is not None:
             with contextlib.suppress(Exception):

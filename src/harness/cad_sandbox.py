@@ -840,12 +840,18 @@ def run_cad_subprocess(
     part_slots: list[int] | None = None,
     center_xy: bool = True,
     part_colors_hex: list[str] | None = None,
+    parameters: Mapping[str, Any] | None = None,
     timeout_s: int = 120,
     max_rss_mib: int = WORKER_MAX_RSS_MIB,
     use_seatbelt: bool | None = None,
 ) -> CadSubprocessResult:
     """Execute ``model_py`` inside the OS-sandboxed ``harness.cad_subprocess_worker`` process."""
     clamped_timeout = max(5, min(int(timeout_s), 300))
+    try:
+        parameters_json = json.dumps(dict(parameters or {}), allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        message = f"CAD parameters must be a JSON object with finite values: {exc}"
+        return CadSubprocessResult(ok=False, returncode=1, stderr=message, exec_error=message)
 
     shared_dir, shared_err = validate_project_shared_dir(proj_dir)
     if shared_err is not None:
@@ -922,6 +928,7 @@ def run_cad_subprocess(
                 "HARNESS_ITER_DIR": str(real_iter_dir),
                 "HARNESS_MODEL_PY": str(real_model_py),
                 "HARNESS_MATERIAL": material,
+                "HARNESS_CAD_PARAMETERS": parameters_json,
                 "HARNESS_PART_MATERIALS": json.dumps(part_materials),
                 "HARNESS_PART_SLOTS": json.dumps(part_slots),
                 "HARNESS_CENTER_XY": "1" if center_xy else "0",

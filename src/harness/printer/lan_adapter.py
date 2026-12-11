@@ -22,15 +22,18 @@ import paho.mqtt.client as mqtt
 
 from harness.config import P2S_FTPS_PORT, P2S_MQTT_PORT, P2S_RTSPS_PORT
 from harness.contracts import (
-    MAX_AMS_SLOT,
-    VT_TRAY_SLOT,
     PrinterConnectionMode,
     PrinterRunState,
     PrinterTelemetrySnapshot,
     StagedPrintTicket,
 )
 from harness.io_atomic import atomic_write_bytes
-from harness.printer.base import PrinterAdapter
+from harness.printer.base import (
+    PrinterAdapter,
+    build_positional_ams_mapping,
+    submitted_job_name,
+    valid_dry_settings,
+)
 from harness.printer.ftps import (
     ImplicitFTP_TLS,
     _create_bambu_tls_context,
@@ -54,7 +57,6 @@ _HARNESS_TO_BAMBU_BED_TYPE: Final[dict[str, str]] = {
     "engineering_plate": "eng_plate",
     "cool_plate": "cool_plate",
 }
-_AMS_HT_UNVERIFIED_MIN_ID: Final[int] = 128
 
 
 def _to_bambu_bed_type(plate_type: str | None) -> str:
@@ -79,141 +81,6 @@ def _extract_plate_md5_from_3mf_bytes(
     except (zipfile.BadZipFile, OSError, ValueError):
         pass
     return ""
-
-
-def build_positional_ams_mapping(
-    staged_ticket: StagedPrintTicket,
-    telemetry: PrinterTelemetrySnapshot,
-    *,
-    ams_id: int | None = None,
-) -> list[int]:
-    """Build Bambu MQTT positional ``ams_mapping`` from 1-based slicer filament slots.
-
-    Creates ``[-1] * max_slot`` and places ``(ams_id * 4) + tray_id`` at index ``slot - 1``
-    for each used 1-based slicer filament slot (supporting multi-AMS slots ``1..16`` across
-    AMS units ``0..3``). Fails closed when ``vt_tray=254`` is requested under AMS mapping,
-    when ``ams_id >= 128`` (AMS HT / unverified mapping), or when any required tray is missing
-    or empty.
-    """
-    if (
-        VT_TRAY_SLOT in staged_ticket.required_ams_slots
-        or VT_TRAY_SLOT in staged_ticket.filament_slots
-    ):
-        raise ValueError(
-            "FAIL-CLOSED: External spool (vt_tray slot 254) cannot be mapped via AMS "
-            "build_positional_ams_mapping; use use_ams=False"
-        )
-
-    raw_slots = (
-        list(staged_ticket.filament_slots)
-        if staged_ticket.filament_slots
-        else list(staged_ticket.required_ams_slots)
-    )
-    if not raw_slots and staged_ticket.filament_usage:
-        raw_slots = sorted({u.slot for u in staged_ticket.filament_usage})
-    if not raw_slots:
-        raw_slots = [1]
-
-    clean_slots: list[int] = []
-    for raw_slot in raw_slots:
-        if (
-            isinstance(raw_slot, bool)
-            or not isinstance(raw_slot, int)
-            or not (1 <= raw_slot <= MAX_AMS_SLOT)
-        ):
-            raise ValueError(
-                f"FAIL-CLOSED: Invalid 1-based AMS filament slot {raw_slot!r} "
-                f"(expected 1..{MAX_AMS_SLOT})"
-            )
-        if raw_slot not in clean_slots:
-            clean_slots.append(raw_slot)
-    clean_slots.sort()
-
-    resolved_ams_id = ams_id
-    if resolved_ams_id is None:
-        if telemetry.primary_ams_id is not None:
-            resolved_ams_id = telemetry.primary_ams_id
-        elif telemetry.ams_trays:
-            resolved_ams_id = telemetry.ams_trays[0].ams_id
-        else:
-            resolved_ams_id = 0
-
-    if (
-        isinstance(resolved_ams_id, bool)
-        or not isinstance(resolved_ams_id, int)
-        or resolved_ams_id < 0
-    ):
-        raise ValueError(f"Invalid AMS unit id: {resolved_ams_id!r}")
-    if resolved_ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
-        raise ValueError(
-            f"FAIL-CLOSED: AMS unit id {resolved_ams_id} (>= {_AMS_HT_UNVERIFIED_MIN_ID}, "
-            "AMS HT / unverified mapping) cannot be mapped automatically to ams_mapping"
-        )
-
-    max_slot = max(clean_slots)
-    is_multi_ams = max_slot > 4
-    low_slot_ams_id = 0 if (is_multi_ams and ams_id is None) else resolved_ams_id
-    scoped_trays = {
-        tray.slot: tray for tray in telemetry.ams_trays if tray.ams_id == low_slot_ams_id
-    }
-    mapping = [-1] * max_slot
-    for slot in clean_slots:
-        if slot <= 4:
-            tray = scoped_trays.get(slot)
-            if tray is None or not tray.present:
-                raise ValueError(
-                    f"FAIL-CLOSED: Required AMS slot {slot} on AMS unit {low_slot_ams_id} "
-                    "is missing or empty in live telemetry"
-                )
-            if tray.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
-                raise ValueError(
-                    f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {tray.ams_id} "
-                    f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
-                )
-            tray_id = tray.tray_id if tray.tray_id is not None else (slot - 1)
-            if not (0 <= tray_id <= 3):
-                raise ValueError(
-                    f"FAIL-CLOSED: Unsupported tray_id {tray_id} for AMS slot {slot} "
-                    f"on AMS unit {low_slot_ams_id}"
-                )
-            mapping[slot - 1] = (low_slot_ams_id * 4) + tray_id
-            continue
-
-        target_ams_id = (slot - 1) // 4
-        target_tray_id = (slot - 1) % 4
-        target_local_slot = target_tray_id + 1
-        matched = next(
-            (
-                t
-                for t in telemetry.ams_trays
-                if 0 <= t.ams_id <= 3
-                and t.ams_id == target_ams_id
-                and (
-                    t.slot == slot
-                    or t.slot == target_local_slot
-                    or t.tray_id == target_tray_id
-                )
-            ),
-            None,
-        )
-        if matched is None or not matched.present:
-            raise ValueError(
-                f"FAIL-CLOSED: Required AMS slot {slot} (AMS {target_ams_id} slot "
-                f"{target_local_slot}) is missing or empty in live telemetry"
-            )
-        if matched.ams_id >= _AMS_HT_UNVERIFIED_MIN_ID:
-            raise ValueError(
-                f"FAIL-CLOSED: Tray in slot {slot} belongs to AMS unit {matched.ams_id} "
-                f"(>= {_AMS_HT_UNVERIFIED_MIN_ID})"
-            )
-        resolved_tray_id = matched.tray_id if matched.tray_id is not None else target_tray_id
-        if not (0 <= resolved_tray_id <= 3):
-            raise ValueError(
-                f"FAIL-CLOSED: Unsupported tray_id {resolved_tray_id} for AMS slot {slot} "
-                f"on AMS unit {target_ams_id}"
-            )
-        mapping[slot - 1] = (target_ams_id * 4) + resolved_tray_id
-    return mapping
 
 
 def _validate_bed_snapshot_image(raw: bytes) -> None:
@@ -310,6 +177,10 @@ class BambuP2SLanAdapter(PrinterAdapter):
         self._camera_lock = threading.Lock()
         self._seq_counter = 0
         self._merged_state: dict[str, Any] = {}
+        self._pending_job: str | None = None
+        self._pending_dry_unit: int | None = None
+        self._drying_seen = False
+        self._pending_skip: set[int] = set()
         self._online = False
         self._awaiting_fresh_pushall = True
         self._client: mqtt.Client | None = None
@@ -326,6 +197,48 @@ class BambuP2SLanAdapter(PrinterAdapter):
 
     def _actuation_lock(self) -> contextlib.AbstractContextManager[object]:
         return self._actuation_rlock
+
+    def _submission_pending(self) -> bool:
+        with self._state_lock:
+            return self._pending_job is not None or self._pending_dry_unit is not None
+
+    def _observe_action_report(
+        self, payload: Mapping[str, Any], snapshot: PrinterTelemetrySnapshot
+    ) -> None:
+        """Only explicit fields from this report can acknowledge an outstanding request."""
+        report = payload.get("print", payload)
+        if not snapshot.online or not isinstance(report, Mapping):
+            return
+        if (
+            self._pending_job is not None
+            and report.get("subtask_name") == self._pending_job
+            and report.get("gcode_state") == PrinterRunState.RUNNING.value
+        ):
+            self._pending_job = None
+        if self._pending_skip and (
+            ("s_obj" in report and self._pending_skip.issubset(snapshot.skipped_object_ids))
+            or report.get("gcode_state") in ("IDLE", "FINISH", "FAILED")
+        ):
+            self._pending_skip.clear()
+
+        # An idle print engine says nothing about a dryer. Require a positive countdown
+        # followed by an explicit zero for the same unit, never the parser's default zero.
+        ams = report.get("ams")
+        units = ams.get("ams") if isinstance(ams, Mapping) else None
+        if self._pending_dry_unit is None or not isinstance(units, list):
+            return
+        remaining = [
+            str(unit.get("dry_time"))
+            for unit in units
+            if isinstance(unit, Mapping) and str(unit.get("id")) == str(self._pending_dry_unit)
+        ]
+        if len(remaining) != 1:
+            return
+        minutes = remaining[0]
+        if minutes == "0" and self._drying_seen:
+            self._pending_dry_unit = None
+        elif len(minutes) <= 4 and minutes.isdecimal() and 0 < int(minutes) <= 1440:
+            self._drying_seen = True
 
     def _next_seq(self) -> str:
         with self._state_lock:
@@ -432,7 +345,9 @@ class BambuP2SLanAdapter(PrinterAdapter):
         ams_id: int = 0,
     ) -> dict[str, Any]:
         """Build MQTT ``ams_filament_drying`` payload for AMS 2 Pro (fw >= 01.02.00.00)."""
-        temp_int = round(temp_c)
+        if not valid_dry_settings(temp_c, duration_h):
+            raise ValueError("AMS 2 Pro requires whole degrees (30–65 °C) and hours (1–24).")
+        temp_int = int(temp_c)
         return {
             "print": {
                 "sequence_id": self._next_seq(),
@@ -441,7 +356,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 "mode": mode,
                 "temp": temp_int,
                 "cooling_temp": min(temp_int, 45),
-                "duration": max(1, round(duration_h)),
+                "duration": int(duration_h),
                 "humidity": 0,
                 "rotate_tray": bool(rotate_tray),
             }
@@ -558,6 +473,16 @@ class BambuP2SLanAdapter(PrinterAdapter):
         """Merge an incoming MQTT JSON report (``pushall`` or delta) into local state cache."""
         with self._state_lock:
             self._merged_state = deep_merge_bambu_state(self._merged_state, payload)
+            # A fresh run-state report must establish its own job identity. Temperature
+            # and other incremental updates may still refer to the current job.
+            report = payload.get("print", payload)
+            merged = self._merged_state.get("print", self._merged_state)
+            if isinstance(report, Mapping) and isinstance(merged, dict) and "gcode_state" in report:
+                for field in ("subtask_name", "gcode_file"):
+                    if field not in report:
+                        merged.pop(field, None)
+                if report["gcode_state"] == "FINISH" and "bed_temper" not in report:
+                    merged.pop("bed_temper", None)
             if self._awaiting_fresh_pushall:
                 if _payload_has_live_run_state(payload):
                     self._awaiting_fresh_pushall = False
@@ -570,6 +495,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
                 online=self._online,
                 has_external_24v_adapter=self._has_external_24v_adapter,
             )
+            self._observe_action_report(payload, snapshot)
         if async_notify or self._is_mqtt_network_thread():
             self._dispatch_telemetry_async(snapshot)
         else:
@@ -781,70 +707,30 @@ class BambuP2SLanAdapter(PrinterAdapter):
         remote_name: str,
         use_ams: bool,
         ams_mapping: list[int] | None,
-    ) -> None:
+    ) -> Callable[[], None]:
         _ = plate_path
-        if use_ams and (
-            VT_TRAY_SLOT in staged_ticket.required_ams_slots
-            or VT_TRAY_SLOT in staged_ticket.filament_slots
-        ):
-            raise ValueError(
-                "FAIL-CLOSED: External spool (vt_tray slot 254) ticket cannot execute with "
-                "use_ams=True; pass use_ams=False (or omit use_ams to auto-select external spool)"
-            )
-        if ams_mapping is not None:
-            mapping = list(ams_mapping)
-        elif use_ams:
-            mapping = build_positional_ams_mapping(staged_ticket, self.get_telemetry())
-        else:
-            raw_slots = (
-                list(staged_ticket.filament_slots)
-                if staged_ticket.filament_slots
-                else list(staged_ticket.required_ams_slots)
-            )
-            valid_slots = sorted(
-                {
-                    s
-                    for s in raw_slots
-                    if not isinstance(s, bool)
-                    and isinstance(s, int)
-                    and 1 <= s <= MAX_AMS_SLOT
-                }
-            )
-            if valid_slots:
-                mapping = [-1] * max(valid_slots)
-                for s in valid_slots:
-                    mapping[s - 1] = VT_TRAY_SLOT
-            else:
-                mapping = [VT_TRAY_SLOT]
+        if ams_mapping is None:
+            raise ValueError("Missing verified spool assignment.")
 
         plate_md5 = _extract_plate_md5_from_3mf_bytes(plate_bytes)
         remote_uri = self._upload_plate_bytes(plate_bytes, remote_name)
         cmd = self.build_project_file_command(
             remote_uri,
-            subtask_name=staged_ticket.ticket_id,
+            subtask_name=submitted_job_name(staged_ticket),
             use_ams=use_ams,
-            ams_mapping=mapping,
+            ams_mapping=ams_mapping,
             file=remote_name,
             md5=plate_md5,
             bed_type=staged_ticket.expected_plate_type,
             layer_inspect=True,
         )
-        self._publish(cmd)
-        # Optimistically mark PREPARE under lock until live MQTT reflects RUNNING,
-        # preventing concurrent start_print/start_ams_drying from racing past IDLE.
-        with self._state_lock:
-            p_raw = self._merged_state.get("print")
-            if isinstance(p_raw, Mapping):
-                updated_print = dict(p_raw)
-                updated_print["gcode_state"] = PrinterRunState.PREPARE.value
-                updated_print["subtask_name"] = staged_ticket.ticket_id
-                self._merged_state = {**self._merged_state, "print": updated_print}
-            else:
-                self._merged_state = {
-                    **self._merged_state,
-                    "gcode_state": PrinterRunState.PREPARE.value,
-                    "subtask_name": staged_ticket.ticket_id,
-                }
+
+        def publish() -> None:
+            with self._state_lock:
+                self._pending_job = cmd["print"]["subtask_name"]
+            self._publish(cmd)
+
+        return publish
 
     def pause_print(self) -> bool:
         with self._actuation_lock():
@@ -857,17 +743,21 @@ class BambuP2SLanAdapter(PrinterAdapter):
             self._publish(self.build_pause_command())
             return True
 
-    def resume_print(self) -> bool:
+    def resume_print(self, *, expected_job_name: str | None = None) -> bool:
         with self._actuation_lock():
             telemetry = self.get_telemetry()
+            if expected_job_name is not None and telemetry.active_job_name != expected_job_name:
+                return False
             if not telemetry.online or telemetry.state is not PrinterRunState.PAUSE:
                 return False
             self._publish(self.build_resume_command())
             return True
 
-    def stop_print(self) -> bool:
+    def stop_print(self, *, expected_job_name: str | None = None) -> bool:
         with self._actuation_lock():
             telemetry = self.get_telemetry()
+            if expected_job_name is not None and telemetry.active_job_name != expected_job_name:
+                return False
             if not telemetry.online or telemetry.state not in {
                 PrinterRunState.PREPARE,
                 PrinterRunState.RUNNING,
@@ -877,7 +767,7 @@ class BambuP2SLanAdapter(PrinterAdapter):
             self._publish(self.build_stop_command())
             return True
 
-    def skip_objects(self, obj_ids: Sequence[int]) -> bool:
+    def skip_objects(self, obj_ids: Sequence[int], *, expected_job_name: str | None = None) -> bool:
         clean_ids: list[int] = []
         for raw_id in obj_ids:
             if isinstance(raw_id, bool) or not isinstance(raw_id, int) or raw_id < 0:
@@ -887,21 +777,19 @@ class BambuP2SLanAdapter(PrinterAdapter):
             return False
         with self._actuation_lock():
             telemetry = self.get_telemetry()
+            if expected_job_name is not None and telemetry.active_job_name != expected_job_name:
+                return False
             if not telemetry.online or telemetry.state not in {
                 PrinterRunState.RUNNING,
                 PrinterRunState.PAUSE,
             }:
                 return False
             cumulative = sorted(set(telemetry.skipped_object_ids) | set(clean_ids))
-            self._publish(self.build_skip_objects_command(cumulative))
             with self._state_lock:
-                p_raw = self._merged_state.get("print")
-                if isinstance(p_raw, Mapping):
-                    updated_print = dict(p_raw)
-                    updated_print["s_obj"] = list(cumulative)
-                    self._merged_state = {**self._merged_state, "print": updated_print}
-                else:
-                    self._merged_state = {**self._merged_state, "s_obj": list(cumulative)}
+                if self._pending_skip:
+                    return False
+                self._pending_skip = set(cumulative)
+            self._publish(self.build_skip_objects_command(cumulative))
             return True
 
     def _execute_start_ams_drying(
@@ -919,6 +807,9 @@ class BambuP2SLanAdapter(PrinterAdapter):
             rotate_tray=rotate_tray,
             ams_id=ams_id,
         )
+        with self._state_lock:
+            self._pending_dry_unit = ams_id
+            self._drying_seen = False
         self._publish(cmd)
 
     def stop_ams_drying(self, ams_id: int = 0) -> bool:

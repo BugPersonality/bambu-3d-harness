@@ -134,9 +134,12 @@ def resolve_project_dir(
 
 def get_iteration_dir(project_dir: Path, version: str) -> Path:
     """Return ``<project_dir>/iterations/<version>`` after validating version syntax."""
-    if not _VERSION_RE.match(version):
+    if not _VERSION_RE.fullmatch(version):
         raise ProjectError(f"Invalid iteration version {version!r}; expected vNNN (e.g. v001)")
-    return project_dir / ProjectFiles.ITERATIONS_DIR / version
+    directory = project_dir / ProjectFiles.ITERATIONS_DIR / version
+    if directory.parent.is_symlink() or directory.is_symlink():
+        raise ProjectError("Linked iteration directories are not supported")
+    return directory
 
 
 def load_project_state(project_dir: Path) -> ProjectState:
@@ -144,7 +147,12 @@ def load_project_state(project_dir: Path) -> ProjectState:
     state_path = project_dir / ProjectFiles.STATE
     if not state_path.is_file():
         raise FileNotFoundError(f"Missing {ProjectFiles.STATE} in {project_dir}")
-    return ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
+    if state_path.is_symlink():
+        raise ProjectError("Linked project state is not supported")
+    state = ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
+    if state.project_id != project_dir.name:
+        raise ProjectError("Project identity does not match directory")
+    return state
 
 
 def _assert_lock_immutability(existing: ProjectState, state: ProjectState) -> None:
@@ -196,6 +204,8 @@ def save_project_state(project_dir: Path, state: ProjectState) -> ProjectState:
 def update_project_state(
     project_dir: Path,
     mutator: Callable[[ProjectState], ProjectState],
+    *,
+    after_save: Callable[[], None] | None = None,
 ) -> ProjectState:
     """Atomically load, transform, lock-verify, and persist ``state.json`` under flock."""
     state_path = project_dir / ProjectFiles.STATE
@@ -205,6 +215,8 @@ def update_project_state(
         _assert_lock_immutability(existing, candidate)
         updated = candidate.model_copy(update={"updated_at": utc_now()})
         atomic_write_text(state_path, updated.model_dump_json(indent=2) + "\n")
+        if after_save is not None:
+            after_save()
     return updated
 
 
@@ -333,7 +345,6 @@ def next_iteration(
     the project directory so concurrent calls cannot allocate duplicate versions.
     """
     iterations_root = project_dir / ProjectFiles.ITERATIONS_DIR
-    iterations_root.mkdir(parents=True, exist_ok=True)
     material_str = str(material)
 
     cal_hash: str | None = None
@@ -344,6 +355,9 @@ def next_iteration(
     with flock_directory(project_dir):
         state = load_project_state(project_dir)
 
+        if iterations_root.is_symlink():
+            raise ProjectError("Linked iteration directories are not supported")
+        iterations_root.mkdir(exist_ok=True)
         max_num = 0
         for ref in state.iterations:
             match = _VERSION_RE.match(ref.version)
@@ -361,7 +375,7 @@ def next_iteration(
                 f"Iteration ceiling exceeded ({next_num} > 999); max supported tag is v999"
             )
         version = f"v{next_num:03d}"
-        iter_dir = iterations_root / version
+        iter_dir = get_iteration_dir(project_dir, version)
         iter_dir.mkdir(parents=True, exist_ok=False)
         (iter_dir / IterationFiles.RENDERS_DIR).mkdir(parents=True, exist_ok=True)
 
@@ -469,91 +483,99 @@ def lock_iteration(
     There is intentionally NO ``--force-unlock`` flag or unlock API. Surgical
     edits must always allocate a new iteration via ``next_iteration()``.
     """
+    with flock_directory(project_dir):
+        return lock_iteration_under_flock(
+            project_dir, version, locked_by=locked_by, reason=reason, actor=actor
+        )
+
+
+def lock_iteration_under_flock(
+    project_dir: Path,
+    version: str,
+    *,
+    locked_by: str = "user",
+    reason: str = "",
+    actor: str = "harness",
+) -> LockedItem:
+    """Freeze the verified version while the caller still owns the project lock."""
     iter_dir = get_iteration_dir(project_dir, version)
     if not iter_dir.is_dir():
         raise FileNotFoundError(f"Iteration directory does not exist: {iter_dir}")
-
+    if (iter_dir / ".build-incomplete").exists():
+        raise ProjectError(f"Cannot lock an incomplete build of {version}")
     rel_path = f"{ProjectFiles.ITERATIONS_DIR}/{version}"
-
     artifact_hash: str | None = None
-    newly_locked = False
-    with flock_directory(project_dir):
-        if not iter_dir.is_dir():
-            raise FileNotFoundError(f"Iteration directory does not exist: {iter_dir}")
-        state = load_project_state(project_dir)
-        ref_index = next(
-            (idx for idx, ref in enumerate(state.iterations) if ref.version == version), None
-        )
-        if ref_index is None:
-            raise ProjectError(f"Iteration {version} is not registered in {ProjectFiles.STATE}")
+    state = load_project_state(project_dir)
+    ref_index = next(
+        (idx for idx, ref in enumerate(state.iterations) if ref.version == version), None
+    )
+    if ref_index is None:
+        raise ProjectError(f"Iteration {version} is not registered in {ProjectFiles.STATE}")
 
-        existing_lock = next(
-            (
-                item
-                for item in state.locked
-                if item.kind == "iteration" and item.target == version
-            ),
-            None,
-        )
-        if existing_lock is not None:
-            _apply_readonly_permissions(iter_dir)
-            return existing_lock
-
-        for candidate_name in (
-            IterationFiles.MODEL_3MF,
-            IterationFiles.MODEL_STEP,
-            IterationFiles.MODEL_PY,
-            IterationFiles.PARAMS_JSON,
-        ):
-            candidate = iter_dir / candidate_name
-            if candidate.is_file():
-                artifact_hash = sha256_file(candidate)
-                break
-
-        now = utc_now()
-        lock_item = LockedItem(
-            kind="iteration",
-            target=version,
-            rel_path=rel_path,
-            locked_at=now,
-            locked_by=locked_by,
-            reason=reason,
-            artifact_sha256=artifact_hash,
-        )
-
-        updated_iterations = list(state.iterations)
-        updated_iterations[ref_index] = updated_iterations[ref_index].model_copy(
-            update={"is_locked": True, "locked_at": now}
-        )
-        updated_state = state.model_copy(
-            update={
-                "iterations": updated_iterations,
-                "locked": [*state.locked, lock_item],
-                "updated_at": now,
-            }
-        )
-        atomic_write_text(
-            project_dir / ProjectFiles.STATE,
-            updated_state.model_dump_json(indent=2) + "\n",
-        )
+    existing_lock = next(
+        (
+            item
+            for item in state.locked
+            if item.kind == "iteration" and item.target == version
+        ),
+        None,
+    )
+    if existing_lock is not None:
         _apply_readonly_permissions(iter_dir)
-        project_id = updated_state.project_id
-        newly_locked = True
+        return existing_lock
 
-    if newly_locked:
-        append_ledger(
-            project_dir,
-            LedgerEntry(
-                event_type="iteration_locked",
-                project_id=project_id,
-                actor=actor,
-                iteration=version,
-                status="ok",
-                artifact_sha256=artifact_hash,
-                summary=reason or f"Locked iteration {version}",
-                details={"locked_by": locked_by, "rel_path": rel_path},
-            ),
-        )
+    for candidate_name in (
+        IterationFiles.MODEL_3MF,
+        IterationFiles.MODEL_STEP,
+        IterationFiles.MODEL_PY,
+        IterationFiles.PARAMS_JSON,
+    ):
+        candidate = iter_dir / candidate_name
+        if candidate.is_file():
+            artifact_hash = sha256_file(candidate)
+            break
+
+    now = utc_now()
+    lock_item = LockedItem(
+        kind="iteration",
+        target=version,
+        rel_path=rel_path,
+        locked_at=now,
+        locked_by=locked_by,
+        reason=reason,
+        artifact_sha256=artifact_hash,
+    )
+
+    updated_iterations = list(state.iterations)
+    updated_iterations[ref_index] = updated_iterations[ref_index].model_copy(
+        update={"is_locked": True, "locked_at": now}
+    )
+    updated_state = state.model_copy(
+        update={
+            "iterations": updated_iterations,
+            "locked": [*state.locked, lock_item],
+            "updated_at": now,
+        }
+    )
+    atomic_write_text(
+        project_dir / ProjectFiles.STATE,
+        updated_state.model_dump_json(indent=2) + "\n",
+    )
+    _apply_readonly_permissions(iter_dir)
+    project_id = updated_state.project_id
+    append_ledger(
+        project_dir,
+        LedgerEntry(
+            event_type="iteration_locked",
+            project_id=project_id,
+            actor=actor,
+            iteration=version,
+            status="ok",
+            artifact_sha256=artifact_hash,
+            summary=reason or f"Locked iteration {version}",
+            details={"locked_by": locked_by, "rel_path": rel_path},
+        ),
+    )
 
     return lock_item
 
@@ -667,6 +689,7 @@ def list_projects(
     projects_dir: Path | None = None,
     *,
     repo_root: Path | None = None,
+    unavailable: list[str] | None = None,
 ) -> list[ProjectSummary]:
     """List all valid projects under ``projects/`` sorted by most recently updated."""
     base = (projects_dir or get_projects_dir(repo_root)).resolve()
@@ -680,7 +703,14 @@ def list_projects(
         state_path = child / ProjectFiles.STATE
         if not state_path.is_file():
             continue
-        state = ProjectState.model_validate_json(state_path.read_text(encoding="utf-8"))
+        try:
+            if child.is_symlink():
+                raise ValueError("Linked project or state")
+            state = load_project_state(child)
+        except (ValueError, OSError):
+            if unavailable is not None:
+                unavailable.append(child.name)
+            continue
         summaries.append(
             ProjectSummary(
                 project_id=state.project_id,
@@ -693,13 +723,35 @@ def list_projects(
                 active_version=state.active_version,
                 iteration_count=len(state.iterations),
                 locked_count=len(state.locked),
-                updated_at=state.updated_at,
+                updated_at=(
+                    state.updated_at
+                    if state.updated_at.tzinfo else state.updated_at.replace(tzinfo=UTC)
+                ),
                 project_dir=str(child),
             )
         )
 
     summaries.sort(key=lambda item: (item.updated_at, item.project_id), reverse=True)
     return summaries
+
+
+def read_print_history(project_dir: Path) -> list[StagedPrintTicket]:
+    """Return only well-formed tickets for this project, never following symlinks."""
+    root = project_dir / ProjectFiles.PRINTS_DIR
+    if root.is_symlink() or not root.is_dir():
+        return []
+    tickets = []
+    for folder in sorted(root.iterdir()):
+        path = folder / PrintFiles.STAGED_JSON
+        if folder.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            ticket = StagedPrintTicket.model_validate_json(path.read_bytes())
+        except (ValueError, OSError):
+            continue
+        if ticket.project_id == project_dir.name and ticket.ticket_id == folder.name:
+            tickets.append(ticket)
+    return tickets
 
 
 def get_project_snapshot(
@@ -709,6 +761,13 @@ def get_project_snapshot(
 ) -> ProjectSnapshot:
     """Return a rich snapshot of project state, active memory, QA, and artifacts."""
     resolved_dir = project_dir.resolve()
+    with flock_directory(resolved_dir):
+        return _snapshot_under_lock(resolved_dir, ledger_limit)
+
+
+def _snapshot_under_lock(resolved_dir: Path, ledger_limit: int) -> ProjectSnapshot:
+    from harness.selection import current_reports
+
     state = load_project_state(resolved_dir)
 
     brief_path = resolved_dir / ProjectFiles.BRIEF
@@ -727,8 +786,8 @@ def get_project_snapshot(
     available_artifacts: dict[str, str] = {}
 
     if state.active_version is not None:
-        iter_dir = resolved_dir / ProjectFiles.ITERATIONS_DIR / state.active_version
-        if iter_dir.is_dir():
+        iter_dir = get_iteration_dir(resolved_dir, state.active_version)
+        if iter_dir.is_dir() and not (iter_dir / ".build-incomplete").exists():
             for name in (
                 IterationFiles.MODEL_PY,
                 IterationFiles.PARAMS_JSON,
@@ -742,41 +801,21 @@ def get_project_snapshot(
                 IterationFiles.REVIEW_JSON,
             ):
                 candidate = iter_dir / name
-                if candidate.is_file():
+                if candidate.is_file() and not candidate.is_symlink():
                     available_artifacts[name] = str(candidate.relative_to(resolved_dir))
 
             renders_dir = iter_dir / IterationFiles.RENDERS_DIR
-            if renders_dir.is_dir():
+            if renders_dir.is_dir() and not renders_dir.is_symlink():
                 for png in sorted(renders_dir.glob("*.png")):
+                    if png.is_symlink() or not png.is_file():
+                        continue
                     available_artifacts[f"renders/{png.name}"] = str(png.relative_to(resolved_dir))
 
-            geom_path = iter_dir / IterationFiles.QA_GEOMETRY
-            if geom_path.is_file():
-                latest_geometry_qa = GeometryQAReport.model_validate_json(
-                    geom_path.read_text(encoding="utf-8")
-                )
-
-            slice_path = iter_dir / IterationFiles.QA_SLICE
-            if slice_path.is_file():
-                latest_slicer_qa = SlicerQAReport.model_validate_json(
-                    slice_path.read_text(encoding="utf-8")
-                )
-
-            review_path = iter_dir / IterationFiles.REVIEW_JSON
-            if review_path.is_file():
-                latest_review = CriticReviewRecord.model_validate_json(
-                    review_path.read_text(encoding="utf-8")
-                )
-
-    staged_prints: list[StagedPrintTicket] = []
-    prints_dir = resolved_dir / ProjectFiles.PRINTS_DIR
-    if prints_dir.is_dir():
-        for pdir in sorted(prints_dir.iterdir()):
-            staged_path = pdir / PrintFiles.STAGED_JSON
-            if pdir.is_dir() and staged_path.is_file():
-                staged_prints.append(
-                    StagedPrintTicket.model_validate_json(staged_path.read_text(encoding="utf-8"))
-                )
+            latest_geometry_qa, latest_slicer_qa, latest_review = current_reports(
+                resolved_dir, iter_dir, state
+            )
+            if not latest_slicer_qa or not latest_slicer_qa.ok:
+                available_artifacts.pop(IterationFiles.PLATE_GCODE_3MF, None)
 
     return ProjectSnapshot(
         project_dir=str(resolved_dir),
@@ -790,7 +829,7 @@ def get_project_snapshot(
         latest_slicer_qa=latest_slicer_qa,
         latest_review=latest_review,
         available_artifacts=available_artifacts,
-        staged_prints=staged_prints,
+        staged_prints=read_print_history(resolved_dir),
     )
 
 

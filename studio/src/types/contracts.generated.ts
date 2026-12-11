@@ -171,6 +171,7 @@ export interface ConceptSelection {
 export interface CriticReviewRecord {
   schema_version: string;
   iteration: string;
+  view_revision: string | null;
   reviewed_at: string;
   reviewer_role: string;
   verdict: ReviewVerdict;
@@ -253,6 +254,8 @@ export interface EscalationPacket {
 
 export interface FeedbackPin {
   pin_number: number;
+  view_id: string;
+  view_revision: string | null;
   cad_mm: Vec3;
   normal_cad: Vec3;
   brep_face_index: number | null;
@@ -347,6 +350,11 @@ export interface HmsAlert {
 
 export interface IterationParams {
   version: string;
+  plate_ids: string[] | null;
+  view_materials: Record<string, PlateMaterials>;
+  part_slots: number[] | null;
+  part_colors_hex: string[] | null;
+  center_xy: boolean;
   material: string;
   part_materials: string[];
   calibration_profile_sha256: string | null;
@@ -391,6 +399,7 @@ export interface LedgerEntry {
     | "opened_in_bambu_studio"
     | "bed_snapshot_captured"
     | "print_staged"
+    | "print_submission"
     | "print_started"
     | "print_blocked"
     | "print_paused"
@@ -403,6 +412,7 @@ export interface LedgerEntry {
     | "print_completed"
     | "print_failed"
     | "ams_dry_staged"
+    | "ams_dry_submission"
     | "ams_dry_started"
     | "ams_dry_blocked"
     | "circuit_breaker"
@@ -471,6 +481,11 @@ export interface OverhangSummary {
   high_risk_regions_cad_mm: Vec3[];
 }
 
+export interface PlateMaterials {
+  material: string;
+  part_materials: string[];
+}
+
 export interface PlateObjectInfo {
   identify_id: number;
   name: string;
@@ -524,7 +539,7 @@ export interface PrintTelemetryLog {
   print_id: string;
   iteration: string;
   material_ids: string[];
-  started_at: string;
+  started_at: string | null;
   finished_at: string | null;
   duration_s: number;
   final_health: WatchdogHealth;
@@ -680,6 +695,7 @@ export interface SafetyGateResult {
 
 export interface SlicerQAReport {
   schema_version: string;
+  source: "unknown" | "synthetic" | "bambu_cli";
   ok: boolean;
   status: "pass" | "warn" | "fail" | "slicer_unavailable";
   checked_at: string;
@@ -745,7 +761,16 @@ export interface StagedAmsDryTicket {
   human_pla_removed_confirmed: boolean;
   has_external_24v_adapter: boolean;
   warnings: string[];
-  status: "staged" | "started" | "blocked" | "completed" | "cancelled";
+  status:
+    | "staged"
+    | "dispatching"
+    | "submitted"
+    | "simulated"
+    | "unknown"
+    | "started"
+    | "blocked"
+    | "completed"
+    | "cancelled";
 }
 
 export interface StagedPrintTicket {
@@ -753,6 +778,9 @@ export interface StagedPrintTicket {
   ticket_id: string;
   project_id: string;
   iteration: string;
+  view_id: string;
+  view_revision: string | null;
+  evidence_sha256: string | null;
   created_at: string;
   plate_rel_path: string;
   plate_sha256: string;
@@ -773,15 +801,30 @@ export interface StagedPrintTicket {
   tier3_review_verdict: ReviewVerdict | null;
   air_quality_advisory: string;
   warnings: string[];
-  status: "staged" | "started" | "completed" | "cancelled" | "rejected";
+  status:
+    | "staged"
+    | "dispatching"
+    | "submitted"
+    | "simulated"
+    | "unknown"
+    | "started"
+    | "completed"
+    | "cancelled"
+    | "rejected";
 }
 
 export interface StudioArtifacts {
+  view_revision: string | null;
+  preview_sha256: string | null;
+  slice_verified: boolean;
+  preflight_ready: boolean;
+  material_cost_rub: number | null;
+  readiness_note: string;
+  plate_gcode_3mf_url: string | null;
   preview_glb_url: string | null;
   prev_preview_glb_url: string | null;
   model_stl_url: string | null;
   model_3mf_url: string | null;
-  plate_gcode_3mf_url: string | null;
   renders: StudioRenderLink[];
   view_assets: StudioViewAsset[];
 }
@@ -803,6 +846,7 @@ export interface StudioRenderLink {
 export interface StudioStatePayload {
   asset_base_url: string;
   projects: StudioProjectSummary[];
+  unavailable_projects: string[];
   active_project_id: string | null;
   active_iteration: string | null;
   prev_iteration: string | null;
@@ -823,12 +867,30 @@ export interface StudioStatePayload {
 }
 
 export interface StudioViewAsset {
+  view_revision: string | null;
+  preview_sha256: string | null;
+  slice_verified: boolean;
+  preflight_ready: boolean;
+  material_cost_rub: number | null;
+  readiness_note: string;
+  plate_gcode_3mf_url: string | null;
   id: string;
   label: string;
   kind: "default" | "assembly" | "plate";
   glb_url: string | null;
   stl_url: string | null;
   model_3mf_url: string | null;
+  qa_slice: SlicerQAReport | null;
+}
+
+export interface StudioViewStatus {
+  view_revision: string | null;
+  preview_sha256: string | null;
+  slice_verified: boolean;
+  preflight_ready: boolean;
+  material_cost_rub: number | null;
+  readiness_note: string;
+  plate_gcode_3mf_url: string | null;
 }
 
 export interface VqaCheckItem {

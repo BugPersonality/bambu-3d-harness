@@ -93,11 +93,14 @@ def test_sync_adapters_check_mode_and_drift_recovery(tmp_path: Path) -> None:
     claude_skill.write_text("# drifted\n", encoding="utf-8")
     stale_file = repo_copy / ".claude" / "skills" / "stale-orphan.md"
     stale_file.write_text("stale\n", encoding="utf-8")
+    codex_critic = repo_copy / ".codex" / "generated-agents" / "critic-reviewer.toml"
+    codex_critic.unlink()
 
     check_res = sync_adapters(repo_copy, check=True)
     assert not check_res.ok
     assert any("dfam-bambu-p2s/SKILL.md" in d for d in check_res.drifted)
     assert any("stale-orphan.md" in d for d in check_res.drifted)
+    assert ".codex/generated-agents/critic-reviewer.toml" in check_res.drifted
 
     qa_drifted = run_instruction_qa(repo_copy)
     assert not qa_drifted.ok
@@ -107,7 +110,64 @@ def test_sync_adapters_check_mode_and_drift_recovery(tmp_path: Path) -> None:
     fix_res = sync_adapters(repo_copy, check=False)
     assert fix_res.ok
     assert not stale_file.exists()
+    assert codex_critic.is_file()
     assert run_instruction_qa(repo_copy).ok
+
+
+@pytest.mark.parametrize(
+    ("role", "before", "after", "error"),
+    [
+        (
+            "design-architect",
+            "mcp__3d-harness__get_project_state",
+            "mcp__3d-harness__log_decision",
+            "invalid Harness MCP grants",
+        ),
+        (
+            "cad-worker",
+            "mcp__3d-harness__get_project_state",
+            "mcp__3d-harness__open_studio",
+            "invalid Harness MCP grants",
+        ),
+        (
+            "cad-worker",
+            "mcp__3d-harness__get_project_state",
+            "mcp__3d-harness__log_critic_review",
+            "invalid Harness MCP grants",
+        ),
+        (
+            "research-scout",
+            '"Read",',
+            '"Bash",',
+            "non-read-only Claude tools",
+        ),
+        (
+            "critic-reviewer",
+            'fork_turns = "none"',
+            'fork_turns = "inherit"',
+            "clean context",
+        ),
+        (
+            "critic-reviewer",
+            '  "mcp__3d-harness__get_iteration_evidence",\n',
+            "",
+            "missing required MCP tools",
+        ),
+    ],
+)
+def test_instruction_qa_checks_role_boundaries_even_when_mirrors_are_in_sync(
+    tmp_path: Path, role: str, before: str, after: str, error: str
+) -> None:
+    repo_copy = _copy_instruction_tree(tmp_path / "repo")
+    definition = repo_copy / ".agents" / "roles" / f"{role}.toml"
+    source = definition.read_text(encoding="utf-8")
+    assert source.count(before) == 1
+    definition.write_text(source.replace(before, after), encoding="utf-8")
+    assert sync_adapters(repo_copy).ok
+    assert sync_adapters(repo_copy, check=True).ok
+    report = run_instruction_qa(repo_copy)
+    assert not report.ok
+    assert any(role in message and error in message for message in report.errors)
 
 
 def test_instruction_qa_rejects_orphan_reference_and_agents_violations(tmp_path: Path) -> None:
@@ -268,7 +328,7 @@ def test_instruction_qa_rejects_unknown_plugin_key_calibration_ssot_and_personal
     orig_scout = scout_toml.read_text(encoding="utf-8")
     scout_toml.write_text(
         orig_scout.replace(
-            '"mcp__3d-harness__get_print_monitor_status",',
+            '"mcp__3d-harness__get_project_state",',
             '"mcp__3d-harness__app_pause_print",',
         ),
         encoding="utf-8",

@@ -30,6 +30,7 @@ from harness.mcp.runtime import (
 from harness.mcp_server import create_mcp_server
 from harness.printer.local_auth import CallbackLocalAuthVerifier, LocalAuthContext, LocalAuthResult
 from harness.printer.p2s_adapter import MockP2SAdapter
+from harness.printer.submission import print_selection, read_print_ticket
 from harness.project import read_ledger, sha256_file
 from tests.factories import (
     extract_ui_session_token_from_html,
@@ -306,7 +307,7 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
         adapter=adapter,
         studio_html_path=dummy_studio_html,
         local_auth_verifier=verifier,
-        ui_session_ttl_s=0.35,
+        ui_session_ttl_s=60,
     ) as server:
         port = server.asset_server.port
         base = server.asset_server.base_url
@@ -445,11 +446,21 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
             assert len(verifier.calls) == calls_before
 
             # 7. Physical actuation (app_start_print) triggers FRESH Touch ID with ticket context!
+            selection = print_selection(read_print_ticket(proj_dir, print_id))
+            stale = client.post(
+                "/api/ui-actions/app_start_print",
+                json={**selection, "iteration": "v011", "project_id": pid,
+                      "print_id": print_id, "checklist_ack": full_checklist_ack_dict()},
+                headers=ok_hdrs,
+            )
+            assert stale.status_code == 409
+            assert len(verifier.calls) == calls_before
             # First test denied per-action Touch ID -> printer stays IDLE!
             auth_mode["result"] = LocalAuthResult(False, "denied", "Touch ID cancelled on print")
             r_start_deny = client.post(
                 "/api/ui-actions/app_start_print",
                 json={
+                    **selection,
                     "project_id": pid,
                     "print_id": print_id,
                     "checklist_ack": full_checklist_ack_dict(),
@@ -461,6 +472,8 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
             last_ctx: LocalAuthContext = verifier.calls[-1]
             assert last_ctx.action == "app_start_print"
             assert last_ctx.ticket_id == print_id
+            assert last_ctx.iteration == "v001" and last_ctx.view_id == "default"
+            assert last_ctx.view_revision == selection["view_revision"]
             assert last_ctx.plate_sha256 == expected_plate_sha
             reason_str = last_ctx.format_localized_reason()
             assert print_id in reason_str
@@ -471,6 +484,7 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
             r_start_ok = client.post(
                 "/api/ui-actions/app_start_print",
                 json={
+                    **selection,
                     "project_id": pid,
                     "print_id": print_id,
                     "checklist_ack": full_checklist_ack_dict(),
@@ -479,7 +493,8 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
             )
             assert r_start_ok.status_code == 200
             assert r_start_ok.json()["ok"] is True
-            assert r_start_ok.json()["structuredContent"]["started"] is True
+            assert r_start_ok.json()["structuredContent"]["started"] is False
+            assert r_start_ok.json()["structuredContent"]["submission_status"] == "simulated"
             assert adapter.get_telemetry().state is PrinterRunState.RUNNING
 
             # 8. Every other physical actuation also triggers fresh per-action Touch ID!
@@ -542,9 +557,15 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
 
             adapter.set_state(PrinterRunState.IDLE)
             calls_before_dry = len(verifier.calls)
+            from harness.mcp.tools_printer import handle_stage_ams_dry
+
+            dry = handle_stage_ams_dry(server, "pla_basic", 45.0, 4.0, project_id=pid)
+            assert dry.structuredContent
             r_dry = client.post(
                 "/api/ui-actions/app_start_ams_drying",
-                json={"temp_c": 45.0, "duration_h": 4.0, "project_id": pid},
+                json={"temp_c": 45.0, "duration_h": 4.0, "project_id": pid,
+                      "ticket_id": dry.structuredContent["ticket"]["ticket_id"],
+                      "ams_id": dry.structuredContent["ticket"]["ams_id"]},
                 headers=ok_hdrs,
             )
             assert r_dry.status_code == 200
@@ -553,10 +574,13 @@ def test_standalone_http_csrf_cookie_ttl_and_per_action_touch_id(
 
             # Verify ledger recorded user actions
             events = {e.event_type for e in read_ledger(proj_dir)}
-            assert {"print_started", "print_paused", "print_resumed", "print_stopped"} <= events
+            assert {"print_submission", "print_paused", "print_resumed", "print_stopped"} <= events
+            assert "print_started" not in events
 
             # 9. Cookie TTL expiration fails closed with 401
-            time.sleep(0.45)
+            # Expire the issued session deterministically, independent of CPU load.
+            with server.asset_server._ui_auth_lock:
+                server.asset_server._ui_sessions[cookie_val] = time.monotonic() - 1
             r_expired = client.post(
                 "/api/ui-actions/app_get_studio_state",
                 json={"project_id": pid},

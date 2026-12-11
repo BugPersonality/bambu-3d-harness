@@ -51,7 +51,8 @@ DecisionCategoryLiteral = Literal[
 
 def handle_list_projects(server: HarnessFastMCP) -> types.CallToolResult:
     """List all durable projects under ``projects/`` sorted by most recently updated."""
-    summaries = ledger_list_projects(repo_root=server.repo_root)
+    unavailable: list[str] = []
+    summaries = ledger_list_projects(repo_root=server.repo_root, unavailable=unavailable)
     items = [s.model_dump(mode="json") for s in summaries]
     stale_info = server.check_server_staleness()
     text = (
@@ -61,7 +62,12 @@ def handle_list_projects(server: HarnessFastMCP) -> types.CallToolResult:
     )
     if stale_info.get("server_stale"):
         text += f" [WARN: {stale_info['server_stale_hint']}]"
-    return tool_result(text, {"count": len(items), "projects": items, **stale_info})
+    if unavailable:
+        text += f" Unavailable project records: {len(unavailable)}."
+    return tool_result(
+        text,
+        {"count": len(items), "projects": items, "unavailable_projects": unavailable, **stale_info},
+    )
 
 
 def handle_create_project(
@@ -114,7 +120,13 @@ def handle_get_project_state(
         return error_result(str(exc), error_code="project_not_found")
 
     clamped_limit = max(0, min(int(ledger_limit), 100))
-    snapshot = get_project_snapshot(proj_dir, ledger_limit=clamped_limit)
+    try:
+        snapshot = get_project_snapshot(proj_dir, ledger_limit=clamped_limit)
+    except (ValueError, OSError):
+        return error_result(
+            "Project records are unavailable. Check the saved state before editing.",
+            error_code="project_unavailable",
+        )
     st = snapshot.state
     slicer_available = detect_bambu_studio_cli() is not None
     stale_info = server.check_server_staleness()

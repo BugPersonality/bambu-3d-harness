@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CalibrationProfile,
-  FeedbackPin,
   HostCapabilitiesSummary,
   StudioStatePayload,
 } from "../types/studio";
@@ -30,10 +29,9 @@ export interface UseStudioBridgeResult {
   loadingState: boolean;
   autoPollingActive: boolean;
   statusBanner: StatusBannerState | null;
-  localPins: FeedbackPin[];
   showToast: (kind: "info" | "ok" | "error", text: string) => void;
   clearToast: () => void;
-  appendLocalPin: (pin: FeedbackPin) => void;
+  refreshCurrent: () => Promise<void>;
   refreshState: (projectId?: string | null, iteration?: string | null) => Promise<void>;
   resolveAssetUrl: (relUrl: string | null | undefined) => string | null;
   unlockStandalone: () => Promise<boolean>;
@@ -42,6 +40,50 @@ export interface UseStudioBridgeResult {
 
 function isAbortError(err: unknown): boolean {
   return err instanceof DOMException && err.name === "AbortError";
+}
+
+// The timeout is a provisional selection. Only user navigation takes priority over MCP.
+export function createStudioStartup(
+  config: StandaloneQueryConfig,
+  refresh: UseStudioBridgeResult["refreshState"],
+  accept: (payload: StudioStatePayload) => void,
+) {
+  let project = config.project;
+  let iteration = config.iteration;
+  let fallbackStarted = false;
+  let receivedResult = false;
+  let navigated = false;
+  // The renderer may already hold the project lock. A direct GLB needs no state lookup.
+  const directPreview = config.glbUrl && (config.mode === "render-pack" || !config.assetBase);
+  return {
+    fallback() {
+      fallbackStarted = true;
+      if (navigated || receivedResult || directPreview) return;
+      return refresh(project, iteration);
+    },
+    onToolInput(args: Record<string, unknown>) {
+      if (navigated || directPreview) return;
+      const nextProject = typeof args.project_id === "string" ? args.project_id : project;
+      const nextIteration = typeof args.iteration === "string" ? args.iteration
+        : nextProject === project ? iteration : null;
+      if (project === nextProject && iteration === nextIteration) return;
+      project = nextProject;
+      iteration = nextIteration;
+      receivedResult = false;
+      if (fallbackStarted) return refresh(project, iteration);
+    },
+    onStatePayload(next: StudioStatePayload) {
+      if (navigated || receivedResult ||
+          (project && next.active_project_id !== project) ||
+          (iteration && next.active_iteration !== iteration)) return;
+      receivedResult = true;
+      accept(next);
+    },
+    navigate(projectId?: string | null, version?: string | null) {
+      navigated = true;
+      return refresh(projectId, version);
+    },
+  };
 }
 
 export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudioBridgeResult {
@@ -64,9 +106,8 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
   const [payload, setPayload] = useState<StudioStatePayload | null>(null);
   const [loadingState, setLoadingState] = useState(false);
   const [statusBanner, setStatusBanner] = useState<StatusBannerState | null>(null);
-  const [localPins, setLocalPins] = useState<FeedbackPin[]>([]);
+  const current = useRef<StudioStatePayload | null>(null);
 
-  const receivedToolResultRef = useRef(false);
   const refreshAbortRef = useRef<AbortController | null>(null);
   const pollAbortRef = useRef<AbortController | null>(null);
   const pollInFlightRef = useRef(false);
@@ -80,14 +121,12 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     setStatusBanner(null);
   }, []);
 
-  const appendLocalPin = useCallback((pin: FeedbackPin) => {
-    setLocalPins((prev) => [...prev, pin]);
-  }, []);
-
   const applyPayload = useCallback(
     (next: StudioStatePayload) => {
+      bridge.acceptAssetBase(next);
       setPayload(next);
-      setLocalPins(Array.isArray(next.feedback_pins) ? next.feedback_pins : []);
+      current.current = next;
+      setLoadingState(false);
       const activeIterMat =
         next.state?.iterations?.find((it) => it.version === next.active_iteration)?.material ??
         null;
@@ -97,7 +136,7 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
         onPayloadMaterialRef.current?.(resolvedMaterial, next.calibration);
       }
     },
-    [queryConfig.material]
+    [bridge, queryConfig.material]
   );
 
   const refreshState = useCallback(
@@ -111,11 +150,17 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
       setLoadingState(true);
       try {
         const next = await bridge.fetchStudioState(projectId, iteration, controller.signal);
-        if (!controller.signal.aborted && next) {
-          applyPayload(next);
+        if (controller.signal.aborted) return;
+        if (!next || (projectId && next.active_project_id !== projectId) ||
+            (iteration && next.active_iteration !== iteration)) {
+          throw new Error("Requested version unavailable. Refresh or select another version.");
         }
+        applyPayload(next);
       } catch (err) {
         if (!controller.signal.aborted && !isAbortError(err)) {
+          // Invalidate stale files and actions after a failed manual refresh.
+          current.current = null;
+          setPayload(null);
           showToast(
             "error",
             err instanceof Error ? err.message : "Failed to load studio state"
@@ -131,12 +176,18 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     [bridge, applyPayload, showToast]
   );
 
+  // A slow action must never navigate back to the version that submitted it.
+  const refreshCurrent = useCallback(async () => {
+    if (manualRefreshInFlightRef.current || !current.current) return;
+    await refreshState(current.current.active_project_id, current.current.active_iteration);
+  }, [refreshState]);
+
   const pollProjectId = payload?.active_project_id ?? queryConfig.project;
   const pollIteration = payload?.active_iteration ?? queryConfig.iteration;
   const autoPollingActive = !renderPackMode && shouldAutoPollMonitor(payload);
 
   // Visibility-aware 5 s live polling while print or post-print purification is active.
-  // Never reloads the 3D GLB (useModelAssets keys strictly on primitive artifact URLs).
+  // useModelAssets only reloads when the source or revision changes.
   useEffect(() => {
     if (!autoPollingActive) {
       pollAbortRef.current?.abort();
@@ -165,7 +216,8 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
           pollIteration,
           controller.signal
         );
-        if (!disposed && !controller.signal.aborted && next) {
+        if (!disposed && !controller.signal.aborted && next &&
+            next.active_project_id === pollProjectId && next.active_iteration === pollIteration) {
           applyPayload(next);
         }
       } catch {
@@ -203,22 +255,31 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     };
   }, [autoPollingActive, pollProjectId, pollIteration, bridge, applyPayload]);
 
+  const startup = useMemo(() => createStudioStartup(queryConfig, refreshState, (next) => {
+    pollAbortRef.current?.abort();
+    refreshAbortRef.current?.abort();
+    manualRefreshInFlightRef.current = false;
+    applyPayload(next);
+  }), [queryConfig, refreshState, applyPayload]);
+
+  const navigate = useCallback((projectId?: string | null, iteration?: string | null) => {
+    const same = current.current && current.current.active_project_id === projectId &&
+      current.current.active_iteration === iteration;
+    return same ? refreshState(projectId, iteration) : startup.navigate(projectId, iteration);
+  }, [refreshState, startup]);
+
   // StrictMode-safe Antigravity MCP App bridge initialization with full teardown on unmount
   useEffect(() => {
     let active = true;
     let fallbackTimer: number | undefined;
-    receivedToolResultRef.current = false;
 
     void (async () => {
       const caps = await bridge.initialize({
         onStatePayload: (next) => {
-          if (!active) return;
-          receivedToolResultRef.current = true;
-          applyPayload(next);
+          if (active) startup.onStatePayload(next);
         },
-        onToolInput: () => {
-          if (!active) return;
-          setLoadingState(true);
+        onToolInput: (args) => {
+          if (active) void startup.onToolInput(args);
         },
         onHostThemeChange: (theme) => {
           if (!active) return;
@@ -236,17 +297,11 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
       if (!active) return;
       setCapabilities(caps);
 
-      // In standalone/render-pack mode, or if host did not push initial result within 250ms,
-      // fetch state via app_get_studio_state or GET /api/studio-state.
       if (caps.standalone) {
-        if (!queryConfig.glbUrl || queryConfig.assetBase) {
-          await refreshState(queryConfig.project, queryConfig.iteration);
-        }
+        await startup.fallback();
       } else {
         fallbackTimer = window.setTimeout(() => {
-          if (active && !receivedToolResultRef.current) {
-            void refreshState(queryConfig.project, queryConfig.iteration);
-          }
+          if (active) void startup.fallback();
         }, 250);
       }
     })();
@@ -260,7 +315,7 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
       refreshAbortRef.current?.abort();
       void bridge.dispose();
     };
-  }, [bridge, applyPayload, refreshState, queryConfig, showToast]);
+  }, [bridge, startup, showToast]);
 
   const resolveAssetUrl = useCallback(
     (relUrl: string | null | undefined) =>
@@ -288,11 +343,10 @@ export function useStudioBridge(options: UseStudioBridgeOptions = {}): UseStudio
     loadingState,
     autoPollingActive,
     statusBanner,
-    localPins,
     showToast,
     clearToast,
-    appendLocalPin,
-    refreshState,
+    refreshCurrent,
+    refreshState: navigate,
     resolveAssetUrl,
     unlockStandalone,
     lockStandalone,

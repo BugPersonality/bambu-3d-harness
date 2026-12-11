@@ -27,16 +27,18 @@ from pydantic import (
 )
 
 from harness.adapter_sync import (
-    IGNORED_MIRROR_NAMES as _IGNORED_MIRROR_NAMES,
-)
-from harness.adapter_sync import (
-    KEBAB_RE as _KEBAB_RE,
-)
-from harness.adapter_sync import (
+    CODEX_ROLE_DIR,
+    MCP_TOOL_PREFIX,
     PLUGIN_MCP_SERVER_KEY,
     ROOT_MCP_SERVER_KEY,
     load_canonical_roles,
     sync_adapters,
+)
+from harness.adapter_sync import (
+    IGNORED_MIRROR_NAMES as _IGNORED_MIRROR_NAMES,
+)
+from harness.adapter_sync import (
+    KEBAB_RE as _KEBAB_RE,
 )
 from harness.config import (
     AGENTS_MD_MAX_LINES,
@@ -84,7 +86,31 @@ SKILL_DESC_MAX_CHARS: Final[int] = 180
 SKILL_REF_POINTER_MAX_BODY_LINE: Final[int] = 15
 PLUGIN_NAME: Final[str] = "3d-harness"
 
-_MCP_TOOL_PREFIX: Final[str] = f"mcp__{ROOT_MCP_SERVER_KEY}__"
+_READ_ONLY_MCP_TOOLS: Final[frozenset[str]] = frozenset(
+    {
+        "list_projects",
+        "get_project_state",
+        "search_cad_library",
+        "get_cad_component",
+        "search_workshop_memory",
+        "get_iteration_evidence",
+    }
+)
+_CAD_MCP_TOOLS: Final[frozenset[str]] = _READ_ONLY_MCP_TOOLS | {
+    "build_cad_iteration",
+    "run_topology_optimization",
+    "run_structural_fea",
+    "run_geometry_qa",
+    "run_slicer_qa",
+    "generate_render_pack",
+}
+_CRITIC_MCP_TOOLS: Final[frozenset[str]] = frozenset(
+    {"get_iteration_evidence", "log_critic_review"}
+)
+_READ_ONLY_CLAUDE_TOOLS: Final[frozenset[str]] = frozenset(
+    {"Read", "Grep", "Glob", "WebSearch", "WebFetch"}
+)
+_READ_ONLY_ANTIGRAVITY_TOOLS: Final[frozenset[str]] = frozenset({"read_file", "search_web"})
 # Mirrors all 15 ``APP_ONLY_TOOL_NAMES`` in ``harness.mcp.runtime`` without importing MCP stack.
 _HUMAN_ONLY_TOOL_MARKERS: Final[tuple[str, ...]] = (
     "app_get_studio_state",
@@ -263,11 +289,17 @@ class PluginMcpConfigSchema(BaseModel):
         return self
 
 
+class CodexRoleRegistration(BaseModel):
+    description: str
+    config_file: str
+
+
 class CodexConfigSchema(BaseModel):
-    """Minimal schema for ``.codex/config.toml`` verifying canonical MCP server table."""
+    """Verify the generated Codex registration and MCP server tables."""
 
     model_config = ConfigDict(extra="allow")
     mcp_servers: dict[str, Any]
+    agents: dict[str, CodexRoleRegistration | int]
 
     @model_validator(mode="after")
     def _check_mcp_server_entry(self) -> CodexConfigSchema:
@@ -361,9 +393,19 @@ def _validate_plugin_and_client_configs(repo_root: Path, errors: list[str]) -> N
         errors.append("Missing .codex/config.toml")
     else:
         try:
-            CodexConfigSchema.model_validate(
+            config = CodexConfigSchema.model_validate(
                 tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
             )
+            for role in EXPECTED_ROLES:
+                registration = config.agents.get(role)
+                expected = repo_root / CODEX_ROLE_DIR / f"{role}.toml"
+                config_file = expected.relative_to(codex_cfg_path.parent).as_posix()
+                if (
+                    not isinstance(registration, CodexRoleRegistration)
+                    or registration.config_file != config_file
+                    or not expected.is_file()
+                ):
+                    errors.append(f".codex/config.toml must register {role} at {config_file}")
         except (OSError, tomllib.TOMLDecodeError) as exc:
             errors.append(f"Invalid TOML in .codex/config.toml: {exc}")
         except ValidationError as exc:
@@ -540,35 +582,43 @@ def _validate_roles(root: Path, errors: list[str]) -> None:
         for tool in (*role.claude_tools, *role.antigravity_tools):
             if any(marker in tool for marker in _HUMAN_ONLY_TOOL_MARKERS):
                 errors.append(f"{rel_role} must not allow human-only tool {tool!r}")
-        if not any(t.startswith(_MCP_TOOL_PREFIX) for t in role.claude_tools):
-            errors.append(
-                f"{rel_role} claude_tools must include least-privilege {_MCP_TOOL_PREFIX}* entries"
-            )
+        grants = set(role.mcp_tools)
+        ceiling = _READ_ONLY_MCP_TOOLS
+        if role.name == "cad-worker":
+            ceiling = _CAD_MCP_TOOLS
+        elif role.name == "critic-reviewer":
+            ceiling = _CRITIC_MCP_TOOLS
+        if not grants or grants - ceiling:
+            errors.append(f"{rel_role} has invalid Harness MCP grants: {sorted(grants - ceiling)}")
+        if blocked := set(role.claude_tools) & set(role.claude_disallowed_tools):
+            errors.append(f"{rel_role} both grants and denies tools: {sorted(blocked)}")
         if role.antigravity_command_policy == "off" and _ROLE_UV_RUN_RE.search(role.instructions):
             errors.append(
                 f"{rel_role} has antigravity_command_policy = 'off' "
                 "and must not instruct itself to run 'uv run' CLI commands"
             )
+        if role.name == "cad-worker":
+            if role.access != "read-write":
+                errors.append(f"{rel_role} must have access = 'read-write'")
+        else:
+            if role.access != "read-only" or role.antigravity_command_policy != "off":
+                errors.append(f"{rel_role} must be read-only with command policy off")
+            claude_native = {t for t in role.claude_tools if not t.startswith(MCP_TOOL_PREFIX)}
+            if claude_native - _READ_ONLY_CLAUDE_TOOLS:
+                errors.append(f"{rel_role} grants non-read-only Claude tools")
+            if set(role.antigravity_tools) - _READ_ONLY_ANTIGRAVITY_TOOLS:
+                errors.append(f"{rel_role} grants non-read-only Antigravity tools")
 
     critic = role_map.get("critic-reviewer")
     if critic is not None:
-        if critic.access != "read-only":
-            errors.append("critic-reviewer role must have access = 'read-only'")
         if critic.fork_turns != "none":
             errors.append("critic-reviewer role must have fork_turns = 'none' (clean context)")
-        if critic.antigravity_command_policy != "off":
-            errors.append("critic-reviewer role must have antigravity_command_policy = 'off'")
-        for req_mcp in (
-            f"{_MCP_TOOL_PREFIX}get_iteration_evidence",
-            f"{_MCP_TOOL_PREFIX}log_critic_review",
+        if missing := _CRITIC_MCP_TOOLS - set(critic.mcp_tools):
+            errors.append(f"critic-reviewer missing required MCP tools: {sorted(missing)}")
+        if {"WebSearch", "WebFetch"}.intersection(critic.claude_tools) or (
+            "search_web" in critic.antigravity_tools
         ):
-            if req_mcp not in critic.claude_tools:
-                errors.append(f"critic-reviewer claude_tools missing required {req_mcp!r}")
-
-    for ro_role in ("research-scout", "design-architect", "critic-reviewer"):
-        role_obj = role_map.get(ro_role)
-        if role_obj is not None and role_obj.access != "read-only":
-            errors.append(f"{ro_role} role must be read-only")
+            errors.append("critic-reviewer must judge local evidence in isolation")
 
 
 def run_instruction_qa(repo_root: Path | None = None) -> InstructionQAReport:

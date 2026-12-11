@@ -216,6 +216,12 @@ async def test_feedback_pin_persistence_and_studio_workflow_tools(
             assert not dec_res.isError
 
             # Save feedback pin #1 (canonical contracts.py schema + valid PNG screenshot)
+            snapshot = await session.call_tool("app_get_studio_state", {"project_id": pid})
+            assert snapshot.structuredContent
+            selection = {
+                "view_id": "default",
+                "view_revision": snapshot.structuredContent["artifacts"]["view_revision"],
+            }
             png_b64 = base64.b64encode(valid_png_bytes(32, 32)).decode("ascii")
             pin1_res = await session.call_tool(
                 "app_save_feedback_pin",
@@ -223,6 +229,7 @@ async def test_feedback_pin_persistence_and_studio_workflow_tools(
                     "project_id": pid,
                     "iteration": "v001",
                     "pin": {
+                        **selection,
                         "pin_number": 1,
                         "cad_mm": [12.0, 4.0, 8.0],
                         "normal_cad": [0.0, 0.0, 1.0],
@@ -248,6 +255,7 @@ async def test_feedback_pin_persistence_and_studio_workflow_tools(
                     "project_id": pid,
                     "iteration": "v001",
                     "pin": {
+                        **selection,
                         "pin_id": "ui-local-2",
                         "number": 2,
                         "iteration": "v001",
@@ -278,7 +286,7 @@ async def test_feedback_pin_persistence_and_studio_workflow_tools(
             # app_open_in_bambu_studio returns honest unavailable status when app absent
             bambu_res = await session.call_tool(
                 "app_open_in_bambu_studio",
-                {"project_id": pid, "iteration": "v001", "filename": "model.3mf"},
+                {"project_id": pid, "iteration": "v001", **selection},
             )
             assert not bambu_res.isError
             assert bambu_res.structuredContent is not None

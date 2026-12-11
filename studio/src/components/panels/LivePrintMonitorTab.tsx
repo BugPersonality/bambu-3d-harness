@@ -31,6 +31,7 @@ import {
   formatSpeedLevel,
   formatStageDisplay,
   getWatchdogHealthPresentation,
+  isPrinterStateActive,
   resolveEffectiveHealth,
   resolveSafeSnapshotUrl,
 } from "../../lib/printMonitor";
@@ -74,10 +75,15 @@ export function LivePrintMonitorTab({
   onAcknowledgeAlert,
 }: LivePrintMonitorTabProps) {
   const telemetry = payload?.telemetry ?? null;
-  const monitor = payload?.print_monitor ?? null;
-  const stagedPrint = payload?.staged_print ?? null;
+  const history = payload?.print_monitor;
+  const unbound = Boolean(telemetry?.online &&
+    isPrinterStateActive(telemetry.state) &&
+    (!history?.active || !telemetry.active_job_name || history.project_id !== payload?.active_project_id));
+  const monitor = unbound ? null : history ?? null;
+  const stagedPrint = monitor?.print_id && monitor.print_id === payload?.staged_print?.ticket_id
+    ? payload.staged_print : null;
 
-  const activePrintId = monitor?.print_id ?? stagedPrint?.ticket_id ?? null;
+  const activePrintId = monitor?.print_id ?? null;
 
   const [selectedMilestoneIdx, setSelectedMilestoneIdx] = useState<number | null>(null);
   const [resumeConfirmed, setResumeConfirmed] = useState(false);
@@ -88,7 +94,7 @@ export function LivePrintMonitorTab({
     setSelectedMilestoneIdx(null);
     setResumeConfirmed(false);
     setStopConfirmArmed(false);
-  }, [activePrintId, payload?.active_project_id]);
+  }, [activePrintId, payload?.active_project_id, telemetry?.active_job_name]);
 
   const effectiveHealth = useMemo(
     () => resolveEffectiveHealth(monitor, telemetry),
@@ -138,9 +144,9 @@ export function LivePrintMonitorTab({
       evaluateAirQualityCardState(
         monitor?.air_timers,
         telemetry,
-        stagedPrint?.material_ids ?? payload?.qa_geometry?.part_materials
+        stagedPrint?.material_ids
       ),
-    [monitor?.air_timers, telemetry, stagedPrint?.material_ids, payload?.qa_geometry?.part_materials]
+    [monitor?.air_timers, telemetry, stagedPrint?.material_ids]
   );
 
   const milestones: WatchdogMilestoneSnapshot[] = monitor?.milestones ?? [];
@@ -184,17 +190,11 @@ export function LivePrintMonitorTab({
     if (stagedPrint?.plate_objects && stagedPrint.plate_objects.length > 0) {
       return stagedPrint.plate_objects;
     }
-    if (payload?.qa_slice?.plate_objects && payload.qa_slice.plate_objects.length > 0) {
-      return payload.qa_slice.plate_objects;
-    }
     return [];
-  }, [monitor?.plate_objects, stagedPrint?.plate_objects, payload?.qa_slice?.plate_objects]);
+  }, [monitor?.plate_objects, stagedPrint?.plate_objects]);
 
   const labelObjectEnabled = Boolean(
-    monitor?.label_object_enabled ??
-      stagedPrint?.label_object_enabled ??
-      payload?.qa_slice?.label_object_enabled ??
-      false
+    monitor?.label_object_enabled ?? stagedPrint?.label_object_enabled
   );
 
   const edgeCv = monitor?.edge_cv ?? null;
@@ -271,8 +271,19 @@ export function LivePrintMonitorTab({
         </div>
       </div>
 
+      {unbound && (
+        <p role="status" className="text-amber-200">
+          This printer job is unverified for the selected project. Pause applies to the printer.
+        </p>
+      )}
+      {activePrintId && (
+        <div className="text-[11px] text-sky-200">
+          Monitored job · {monitor?.iteration ?? "Unknown version"} · {activePrintId}
+        </div>
+      )}
+
       {/* P6 Postmortem Ready Summary on Terminal State */}
-      {isTerminal && (monitor?.telemetry_log_rel_path || activePrintId) && (
+      {isTerminal && monitor?.telemetry_log_rel_path && (
         <div
           data-testid="p6-retro-handoff-banner"
           className="rounded-xl bg-sky-950/45 border border-sky-500/45 p-2.5 flex items-start gap-2 text-[11px] text-sky-100"
@@ -285,7 +296,7 @@ export function LivePrintMonitorTab({
             <p className="text-sky-100/85 mt-0.5 leading-snug">
               Saved{" "}
               <code className="text-[10px] text-sky-300">
-                {monitor?.telemetry_log_rel_path ?? `prints/${activePrintId}/telemetry.json`}
+                {monitor.telemetry_log_rel_path}
               </code>{" "}
               and {milestones.length} snapshot{milestones.length === 1 ? "" : "s"}. Inspect the
               part with calipers and run{" "}
@@ -890,8 +901,9 @@ export function LivePrintMonitorTab({
       </section>
 
       {/* 5. Interactive Skip Objects Plate Map (when >= 2 sliced objects) */}
-      {plateObjects.length >= 2 && (
+      {monitor?.active && monitor.can_skip_objects && plateObjects.length >= 2 && (
         <SkipObjectsPlateMap
+          key={telemetry?.active_job_name}
           plateObjects={plateObjects}
           telemetrySkippedIds={telemetry?.skipped_object_ids ?? []}
           monitorSkippedIds={monitor?.skipped_object_ids ?? []}
